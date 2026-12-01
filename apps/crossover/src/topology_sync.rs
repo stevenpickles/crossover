@@ -1346,7 +1346,15 @@ impl TopologySync {
     /// The cheap id query ([`live_monitor_ids`]), never the description
     /// sweep: see that function for the promise this keeps.
     fn refresh_own_ids(&mut self) {
-        if let Ok(ids) = live_monitor_ids(&*self.display) {
+        // An empty answer is evidence of nothing: a failed identity sweep
+        // reports every monitor unnamed (fail closed, ADR 0018's
+        // 2026-12-01 amendment), which would otherwise read as "this
+        // machine has no screens" and announce a false recovery. A machine
+        // that genuinely names none of its monitors has no half the health
+        // checks could judge either, so both stay unknown.
+        if let Ok(ids) = live_monitor_ids(&*self.display)
+            && !ids.is_empty()
+        {
             self.own_ids = Some(ids);
         }
     }
@@ -3905,6 +3913,34 @@ mod tests {
 
         a.feed(TopologyEvent::LocalDisplayChanged).await;
         assert_eq!(lines(&log.text(), "WARN", &[NO_EDGE_BACK]), 1);
+    }
+
+    /// A display change during which this machine's identity sweep fails
+    /// (every monitor unnamed) is not evidence the way back came back.
+    #[tokio::test]
+    async fn an_unnamed_display_never_announces_a_recovery() {
+        let sandbox = Sandbox::new("no-way-back-unnamed");
+        let mut a = engine(&sandbox, "a", A, Some(drawn(3, "a-SCREEN", "B-SCREEN")));
+        a.hub.first_health_check();
+        a.connect(B).await;
+
+        let (log, _guard) = capture();
+        peer_reports(&mut a, &["B-OTHER"]).await;
+        assert_eq!(lines(&log.text(), "WARN", &[NO_EDGE_BACK]), 1);
+
+        a.display.set_monitor_layout(vec![MonitorInfo {
+            id: None,
+            rect: MonitorRect {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            },
+        }]);
+        a.feed(TopologyEvent::LocalDisplayChanged).await;
+        let text = log.text();
+        assert!(!text.contains(RESOLVED), "{text}");
+        assert_eq!(lines(&text, "WARN", &[NO_EDGE_BACK]), 1, "{text}");
     }
 
     /// Before the peer's first `MonitorTopology`, nothing is known about
