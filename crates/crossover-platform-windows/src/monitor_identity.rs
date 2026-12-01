@@ -41,8 +41,11 @@
 //! [`IdentityCache`] holds the `szDevice → stable id` map from the last
 //! sweep together with the geometry it was read against, and answers from
 //! it until the geometry changes or the answer is [`IDENTITY_MAX_AGE`] old.
-//! It is pure — the sweep is a closure, the clock an argument — so its
-//! rules are tested on every CI OS.
+//! A sweep's answer is only filed under geometry that was the same before
+//! and after it ([`checked_sweep`], [`until_settled`]), and a slow sweep
+//! never overwrites a faster one that started after it. All of it is pure
+//! — the sweep and the enumeration are closures, the clock an argument —
+//! so its rules are tested on every CI OS.
 //!
 //! **Deliberately not Windows-gated**, like [`crate::edid`]: everything here
 //! is string-in / string-out or plain bookkeeping, and is exactly the code
@@ -279,7 +282,9 @@ struct Snapshot {
     /// failure, so a persistently failing sweep is retried at the refresh
     /// rules' cadence rather than on every poll.
     ids: Option<BTreeMap<String, String>>,
-    /// When the sweep ran.
+    /// When the sweep **started** — read before it, so it is a lower bound
+    /// on how fresh the map is, and two snapshots compare by it honestly
+    /// however long either sweep took.
     taken: Instant,
 }
 
@@ -290,7 +295,13 @@ struct Snapshot {
 /// The rules, all enforced in [`IdentityCache::resolve`] and
 /// [`IdentityCache::store`]:
 ///
-/// - A full sweep **replaces** the map unconditionally ([`Self::store`]).
+/// - A full sweep **replaces** the map ([`Self::store`]) — unless the map
+///   held was started later than it. The description sweep is slow (an
+///   EDID read per monitor) and runs outside the lock, so a hot-path
+///   refresh can land while it is still reading; a store that then
+///   overwrote it would put older data back under a fresher stamp. Every
+///   snapshot is stamped with when its sweep *started*, which is what makes
+///   the comparison honest.
 /// - A lookup against geometry that differs from the map's — a monitor
 ///   added, removed, resized, moved, or renumbered — **refreshes
 ///   synchronously before answering**. Renumbering is exactly the event
@@ -299,6 +310,11 @@ struct Snapshot {
 /// - A refresh that fails answers `None` for every monitor. **Never** the
 ///   previous map: a stale id is a confident wrong answer, and `None` is an
 ///   observable one.
+///
+/// What the cache cannot check is that a sweep's map belongs to the
+/// geometry it is filed under: the geometry is read first and the sweep
+/// after, and the display set can change in between. That is
+/// [`checked_sweep`]'s job, and the callers run every sweep through it.
 #[derive(Debug)]
 pub struct IdentityCache {
     /// The last sweep, if there has been one. A `Mutex` rather than a
@@ -325,8 +341,14 @@ impl IdentityCache {
         }
     }
 
-    /// Replace the map with a sweep taken against `geometry` at `now`, and
-    /// return the ids it gives each of `geometry`'s monitors.
+    /// Replace the map with a sweep taken against `geometry`, started at
+    /// `taken`, and return the ids it gives each of `geometry`'s monitors.
+    ///
+    /// `taken` must be read **before** the sweep ran, not after: it is what
+    /// orders this snapshot against one the hot path stored meanwhile. If
+    /// the held snapshot was started later than `taken`, it is kept and
+    /// this one is dropped — the answer returned is still this sweep's own,
+    /// which is consistent with `geometry` whatever the cache now holds.
     ///
     /// `ids` is `None` for a failed sweep, which is remembered as a failure:
     /// every monitor resolves to `None` until a later sweep succeeds.
@@ -334,15 +356,19 @@ impl IdentityCache {
         &self,
         geometry: &[(Option<String>, MonitorRect)],
         ids: Option<BTreeMap<String, String>>,
-        now: Instant,
+        taken: Instant,
     ) -> Vec<Option<String>> {
         let snapshot = Snapshot {
             geometry: geometry.to_vec(),
             ids,
-            taken: now,
+            taken,
         };
         let answer = Self::answer(&snapshot, geometry);
-        *self.lock() = Some(snapshot);
+        let mut held = self.lock();
+        let superseded = held.as_ref().is_some_and(|newer| newer.taken > taken);
+        if !superseded {
+            *held = Some(snapshot);
+        }
         answer
     }
 
@@ -352,6 +378,11 @@ impl IdentityCache {
     ///
     /// `sweep` returns the full `szDevice → id` map, or `None` if it could
     /// not be read. It runs at most once per call, under the cache's lock.
+    /// `now` is read by the caller before the call, so before the sweep;
+    /// the snapshot is stamped with it — or with the held snapshot's stamp,
+    /// if that is later (a store that landed while this call waited for
+    /// the lock) — so a refresh that ran under the lock is never filed as
+    /// older than the map it replaced.
     pub fn resolve<F>(
         &self,
         live: &[(Option<String>, MonitorRect)],
@@ -371,10 +402,16 @@ impl IdentityCache {
                     .is_some_and(|age| age < self.max_age)
         });
         if !fresh {
+            // This sweep starts after `now` and after the held snapshot's
+            // sweep started (that one finished before the lock was free),
+            // so the later of the two is still a lower bound on its start.
+            let taken = held
+                .as_ref()
+                .map_or(now, |snapshot| snapshot.taken.max(now));
             *held = Some(Snapshot {
                 geometry: live.to_vec(),
                 ids: sweep(),
-                taken: now,
+                taken,
             });
         }
         match held.as_ref() {
@@ -401,6 +438,96 @@ impl IdentityCache {
     }
 }
 
+/// The geometry enumeration as identity sees it: each monitor's `szDevice`
+/// (where `GetMonitorInfoW` gave one) and its rectangle, in canonical order.
+pub type Geometry = Vec<(Option<String>, MonitorRect)>;
+
+/// How many times [`until_settled`] enumerates and sweeps against a display
+/// set that keeps changing under it before giving up for this call.
+///
+/// Two: the second attempt catches the ordinary case — one change (a lid,
+/// a dock) landing between the first attempt's enumeration and its sweep —
+/// and anything still moving after that is a configuration in flux, which
+/// the next poll will see settled. More would only spin while it settles.
+pub const SETTLE_ATTEMPTS: usize = 2;
+
+/// What [`checked_sweep`] made of one sweep.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Checked<T> {
+    /// The sweep ran and the geometry was the same after it: its answer
+    /// belongs to the geometry it was keyed on.
+    Settled(T),
+    /// The sweep itself failed, for this reason.
+    Failed(String),
+    /// The sweep ran, but the geometry changed around it (or could not be
+    /// re-read to confirm it had not), so its answer may describe another
+    /// display set than the one it would be filed under.
+    Moved,
+}
+
+/// Run `sweep`, then re-read the geometry with `reenumerate`, and trust the
+/// sweep's answer only if the geometry is still `live`.
+///
+/// The ids are joined onto the geometry by `szDevice`, and `szDevice` is
+/// exactly what a display change renumbers. A geometry read before the
+/// sweep and a sweep taken after a renumbering would pair each rectangle
+/// with **another screen's** id — the defect this module exists to remove,
+/// reintroduced by a race. Reading the geometry again after the sweep
+/// closes that window: if nothing changed across both reads, nothing
+/// changed in between that geometry can see, and the rest is the max age's
+/// job (see [`IDENTITY_MAX_AGE`]).
+pub fn checked_sweep<T>(
+    live: &[(Option<String>, MonitorRect)],
+    sweep: impl FnOnce() -> Result<T, String>,
+    reenumerate: impl FnOnce() -> Option<Geometry>,
+) -> Checked<T> {
+    let answer = match sweep() {
+        Ok(answer) => answer,
+        Err(reason) => return Checked::Failed(reason),
+    };
+    match reenumerate() {
+        Some(after) if after == live => Checked::Settled(answer),
+        _ => Checked::Moved,
+    }
+}
+
+/// What one [`until_settled`] attempt reports.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Attempt<T> {
+    /// The attempt's answer stands.
+    Settled(T),
+    /// The geometry moved under the attempt; this is the answer to give if
+    /// no attempt is left — the caller's fail-closed value, never a guess.
+    Moved(T),
+}
+
+/// Enumerate the geometry and run `attempt` against it, again from a fresh
+/// enumeration if the geometry moved under it, up to [`SETTLE_ATTEMPTS`]
+/// times; return the geometry the final attempt ran against and its answer.
+///
+/// The retry starts from a **new** enumeration rather than re-sweeping
+/// against the old one: once the geometry has moved, the old one is not
+/// the desk any more, and an answer about it is worthless however
+/// consistent.
+///
+/// # Errors
+///
+/// Whatever `enumerate` fails with — no geometry, no answer.
+pub fn until_settled<T, E>(
+    mut enumerate: impl FnMut() -> Result<Geometry, E>,
+    mut attempt: impl FnMut(&[(Option<String>, MonitorRect)]) -> Attempt<T>,
+) -> Result<(Geometry, T), E> {
+    let mut tries = 1;
+    loop {
+        let live = enumerate()?;
+        match attempt(&live) {
+            Attempt::Settled(answer) => return Ok((live, answer)),
+            Attempt::Moved(answer) if tries >= SETTLE_ATTEMPTS => return Ok((live, answer)),
+            Attempt::Moved(_) => tries += 1,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -411,8 +538,9 @@ mod tests {
     use crossover_topology::{MAX_MONITOR_ID_BYTES, validate_monitor_id};
 
     use super::{
-        HASH_PREFIX, IdentityCache, MAX_ID_BYTES, PendingIdentities, TargetIdentity,
-        adapter_target_id, canonical_monitor_id, finish_identities, record_identity,
+        Attempt, Checked, HASH_PREFIX, IdentityCache, MAX_ID_BYTES, PendingIdentities,
+        SETTLE_ATTEMPTS, TargetIdentity, adapter_target_id, canonical_monitor_id, checked_sweep,
+        finish_identities, record_identity, until_settled,
     };
 
     const PATH: &str =
@@ -746,6 +874,119 @@ mod tests {
             Some(map(&[("D1", "B")]))
         });
         assert_eq!(ids, [Some("B".to_owned())]);
+    }
+
+    /// The race the stamp exists for: the description sweep starts, a
+    /// hot-path refresh starts later and stores first, then the slow
+    /// description sweep stores. The newer map stays; the late store still
+    /// answers its caller from its own sweep.
+    #[test]
+    fn a_slow_store_never_replaces_a_map_started_after_it() {
+        let cache = IdentityCache::new(Duration::from_secs(2));
+        let described_at = Instant::now();
+        let refreshed_at = described_at + Duration::from_millis(5);
+        let screens = live(&[("D1", 0)]);
+
+        cache.resolve(&screens, refreshed_at, || Some(map(&[("D1", "NEW")])));
+        let late = cache.store(&screens, Some(map(&[("D1", "OLD")])), described_at);
+        assert_eq!(late, [Some("OLD".to_owned())]);
+
+        let ids = cache.resolve(&screens, refreshed_at, || unreachable!("still fresh"));
+        assert_eq!(ids, [Some("NEW".to_owned())]);
+
+        // A store started later than what is held does replace it.
+        let later = refreshed_at + Duration::from_millis(5);
+        cache.store(&screens, Some(map(&[("D1", "NEWER")])), later);
+        let ids = cache.resolve(&screens, later, || unreachable!("still fresh"));
+        assert_eq!(ids, [Some("NEWER".to_owned())]);
+    }
+
+    /// A refresh that waited for the lock behind a later-stamped store is
+    /// filed no older than that store, so a description sweep started in
+    /// between cannot then overwrite the refresh — which read the OS last.
+    #[test]
+    fn a_refresh_is_never_stamped_older_than_the_map_it_replaces() {
+        let cache = IdentityCache::new(Duration::from_secs(2));
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let before = live(&[("D1", 0)]);
+        let after = live(&[("D1", 0), ("D2", 1920)]);
+
+        cache.store(&before, Some(map(&[("D1", "A")])), at(10));
+        // Read `now` at 5, got the lock after the store at 10: refreshes
+        // (other geometry) and must be stamped 10, not 5.
+        cache.resolve(&after, at(5), || Some(map(&[("D1", "A"), ("D2", "B")])));
+        // A description sweep started at 8 is older than that refresh.
+        cache.store(&before, Some(map(&[("D1", "STALE")])), at(8));
+        let ids = cache.resolve(&after, at(10), || unreachable!("still fresh"));
+        assert_eq!(ids, [Some("A".to_owned()), Some("B".to_owned())]);
+    }
+
+    #[test]
+    fn a_sweep_is_trusted_only_if_the_geometry_held_still_around_it() {
+        let screens = live(&[("D1", 0), ("D2", 1920)]);
+        let renumbered = live(&[("D2", 0), ("D1", 1920)]);
+
+        assert_eq!(
+            checked_sweep(&screens, || Ok(1), || Some(screens.clone())),
+            Checked::Settled(1)
+        );
+        // The renumbering landed between the enumeration and the sweep.
+        assert_eq!(
+            checked_sweep(&screens, || Ok(1), || Some(renumbered.clone())),
+            Checked::Moved
+        );
+        // Unable to re-read is unable to confirm: not trusted either.
+        assert_eq!(checked_sweep(&screens, || Ok(1), || None), Checked::Moved);
+        // A failed sweep is a failure, and nothing is re-read for it.
+        assert_eq!(
+            checked_sweep::<u8>(
+                &screens,
+                || Err("denied".to_owned()),
+                || unreachable!("no answer to check")
+            ),
+            Checked::Failed("denied".to_owned())
+        );
+    }
+
+    /// One move retries from a fresh enumeration and settles; a geometry
+    /// that keeps moving gives up after [`SETTLE_ATTEMPTS`] with the
+    /// attempt's fail-closed answer, against the last geometry read.
+    #[test]
+    fn until_settled_retries_from_a_fresh_enumeration_then_gives_up() {
+        let enumerations = Cell::new(0);
+        let enumerate = || -> Result<_, ()> {
+            enumerations.set(enumerations.get() + 1);
+            Ok(live(&[("D1", enumerations.get())]))
+        };
+
+        // Settles on the second attempt, against the second enumeration.
+        let (geometry, answer) = until_settled(enumerate, |screens| {
+            if screens[0].1.left == 1 {
+                Attempt::Moved("closed")
+            } else {
+                Attempt::Settled("ids")
+            }
+        })
+        .unwrap();
+        assert_eq!((geometry[0].1.left, answer), (2, "ids"));
+
+        // Never settles: exactly SETTLE_ATTEMPTS tries, then the fallback.
+        enumerations.set(0);
+        let attempts = Cell::new(0);
+        let (geometry, answer) = until_settled(enumerate, |_| {
+            attempts.set(attempts.get() + 1);
+            Attempt::Moved("closed")
+        })
+        .unwrap();
+        assert_eq!(attempts.get(), SETTLE_ATTEMPTS);
+        assert_eq!(answer, "closed");
+        assert_eq!(geometry[0].1.left, i32::try_from(SETTLE_ATTEMPTS).unwrap());
+
+        // An enumeration failure is the caller's error, not an answer.
+        let failed: Result<(_, ()), _> =
+            until_settled(|| Err("no desktop"), |_| unreachable!("nothing enumerated"));
+        assert_eq!(failed.unwrap_err(), "no desktop");
     }
 
     /// The cache is shared between the edge poll and the description sweep.
