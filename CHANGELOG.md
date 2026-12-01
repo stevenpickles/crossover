@@ -12,6 +12,36 @@ Builds that are not tagged releases identify themselves as such —
 `0.3.0-dev.7.gabc1234` — and say where they came from. Run
 `crossover version` on any binary to see exactly what it is.
 
+## [Unreleased]
+
+### Fixed
+
+- **A drawn layout no longer mis-maps onto the wrong monitor when Windows
+  reorders its displays.** Monitors were identified by Windows' `\\.\DISPLAYn`
+  names, which are assigned in enumeration order. After a lid or
+  display-set change the names could permute (laptop panel, U2720Q, U3225QE
+  becoming U2720Q, U3225QE, laptop panel) while every drawn id still
+  existed, so the other machine's edge silently landed on the wrong
+  screen, and with the lid closed the way back could vanish. A monitor id
+  now names the physical display connection, so it survives lid, sleep and
+  reboot; a monitor whose identity cannot be resolved is left out and
+  logged instead of being given an enumeration name. A crossing into the
+  peer with no way back from the peer's reported monitors now logs a
+  warning. See ADR 0018's 2026-12-01 amendment.
+
+### Upgrade notes
+
+- **Redraw your arrangement once** with `crossover layout`. Existing
+  layouts name monitors the old way, and mapping them automatically would
+  be the same unreliable guess that caused the defect; Crossover warns when
+  it finds one. A monitor moved to a different port or dock connector also
+  needs redrawing, by design.
+- **Upgrade both machines together.** The protocol version is unchanged
+  (the id bytes are the same; their meaning changed), so the handshake does
+  not enforce this: a pair with one upgraded machine still connects, but
+  each side finds the other's monitors unknown and nothing crosses by the
+  drawn layout until both are upgraded.
+
 ## [0.3.0] — 2026-10-02
 
 Two Windows machines get a tighter grip on what a paired peer may do —
