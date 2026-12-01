@@ -1423,11 +1423,19 @@ skipped:
    `crossover.exe`: `crossover layout` resolves the editor as a sibling of
    the running executable and never consults `PATH` (ADR 0019). A missing
    editor is a clear error naming the path it looked at.
-3. **Write down which physical screen is which device string**, on both
-   machines. Every diagnostic in this section names `\\.\DISPLAY1` and
-   friends, never "the left one", because the device string is what the
-   layout is keyed on (ADR 0018). `crossover layout`'s canvas labels each
-   rectangle with it; note them against the monitors on the desk.
+3. **Write down which physical screen is which monitor id**, on both
+   machines. Every diagnostic in this section names a monitor id, never
+   "the left one", because the id is what the layout is keyed on (ADR
+   0018). Since its 2026-12-01 amendment an id names the display's
+   physical *connection* (for example `DELA1C3#5&1A2B3C4D&0&UID4353`),
+   not an enumeration-order name like `\\.\DISPLAY1`, which hardware
+   showed can reshuffle across a lid or display-set change and silently
+   point a drawn edge at the wrong panel. `crossover layout`'s canvas
+   labels each rectangle with its caption; note the ids (from the log)
+   against the monitors on the desk. **A layout drawn before that
+   amendment is not migrated: redraw it once with `crossover layout`**,
+   and expect a "redraw" warning naming any legacy `\\.\DISPLAY` id until
+   you do.
 4. **NTP-sync both machines.** Carried forward from the files session: a
    ~0.9 s skew made cross-machine log correlation manual arithmetic, and
    this section correlates two logs constantly.
@@ -1715,6 +1723,7 @@ screen carries spans rather than the desktop carrying one edge.
 | 2.3 | **Monitor power-off instead of unplug.** Power the monitor off, wait a minute, power it on | Record what *this* hardware does, per link type: over DisplayPort the monitor usually leaves the layout (same as unplug); over HDMI Windows often keeps it, in which case the desktop genuinely still extends there and the spans staying put is correct. The Phase 6 residual, now re-measured against a drawn layout |
 | 2.4 | **The editor reflects it live.** Leave `crossover layout` open on A throughout 2.1 | The new screen appears within a second or two, and an unplugged one disappears the same way — **alongside** an unsaved drag, not instead of it (E-6c, here against a real second machine) |
 | 2.5 | **A partially unmatched arrangement.** Power off or unplug the monitor a drawn span depends on, and leave it off | The drawn-but-absent monitor **keeps its place** on the canvas but loses its native-resolution line from the label — the mirror of the ghosted `(unplaced)` treatment a *live* monitor the drawing does not place would get. The worker logs the degradation rather than going quiet. Crossings through that screen's spans stop; every other span keeps working. Nothing is *rejected* — an arrangement legitimately names screens that are not attached right now (ADR 0018's 2026-08-21 amendment), which is what lets a drawing survive an undock |
+| 2.6 | **Monitor identity is stable across everything that is not a port move** (feature/185; found on machine B, 2026-12-01). On machine B (PicklesWorkDell: laptop panel, DELL U2720Q, DELL U3225QE, the U3225QE abutting A), with the arrangement drawn once after upgrading both machines, record B's monitor ids from the log, then **close and open the lid**, **sleep and wake**, **reboot**, and **undock and re-dock on the same connectors**, re-reading the ids after each | Every monitor id is **identical** before and after each step, whatever order the OS lists the screens in afterwards (compare against the ids in the first reading, not against `DISPLAYn`), and **the drawn layout survives with no redraw**: the crossing onto the U3225QE still lands on the U3225QE, never on the laptop panel, and the way back from it still works with the lid closed. Then **move one monitor's cable (or the dock) to a different port**: that one id **changes**, the monitor reads as *unknown* (inert, with the unmatched-arrangement warning from 2.5), and nothing crosses onto a different screen — the safe failure. Also record two things the amendment marks as unverified: whether the ids really survive sleep and reboot, and what the log says for any monitor whose identity could not be resolved (it must be omitted and logged, never given an enumeration name). If a drawn crossing gives no span *back* from the peer, a **no-way-back** warning appears at adoption or on change |
 
 *A failure in this pass:* a transfer firing by itself on a layout change
 (the detector re-derived but did not re-prime — a moved edge must never be
