@@ -32,7 +32,7 @@
 //! Windows Settings, and avoiding the worse alternative where one screen of
 //! an identical pair is unnumbered and looks like the "real" one.
 
-use crossover_topology::{MonitorId, MonitorLabel};
+use crossover_topology::{MonitorId, MonitorLabel, is_legacy_monitor_id};
 
 /// Everything captioning needs about one monitor, and nothing else.
 ///
@@ -94,8 +94,9 @@ pub fn display_names(monitors: &[CaptionInput<'_>]) -> Vec<String> {
 
 /// The full caption painted inside one monitor's rectangle: its ordinal,
 /// its display name, — where the machine reports it attached — its native
-/// pixel size on a second line, and the [`SIZE_ESTIMATED_BADGE`] where the
-/// rectangle's size is a guess.
+/// pixel size on a second line, the [`SIZE_ESTIMATED_BADGE`] where the
+/// rectangle's size is a guess, and the [`LEGACY_ID_BADGE`] where it is
+/// placed under a pre-stable-ids name its machine no longer reports.
 ///
 /// The ordinal and the resolution are what the editor showed before
 /// product names existed and still show: the ordinal because a rectangle
@@ -114,8 +115,26 @@ pub fn caption(monitor: &CaptionInput<'_>, display_name: &str) -> String {
         caption.push('\n');
         caption.push_str(SIZE_ESTIMATED_BADGE);
     }
+    if monitor.native_size.is_none() && is_legacy_monitor_id(monitor.id) {
+        caption.push('\n');
+        caption.push_str(LEGACY_ID_BADGE);
+    }
     caption
 }
+
+/// What a placed rectangle saved under a pre-stable-ids name says about
+/// itself when its machine no longer reports that name.
+///
+/// An ordinary unattached screen is a legal, quiet case — its caption just
+/// drops the resolution. One placed under Windows' enumeration-order
+/// `\\.\DISPLAYn` and absent from the live report is different: it is not
+/// coming back under that name, because the machine now names its screens
+/// by their physical connection, and the arrangement is not migrated
+/// (`crossover_topology::health`). The fix is a redraw, so the badge says
+/// that, in the same parenthesised aside style as
+/// [`SIZE_ESTIMATED_BADGE`]. A legacy name the machine *does* still
+/// report — a peer that has not upgraded — matches, and is not badged.
+pub const LEGACY_ID_BADGE: &str = "(redraw: layout predates stable ids)";
 
 /// What a rectangle whose size nobody measured says about itself.
 ///
@@ -147,7 +166,7 @@ pub fn captions(monitors: &[CaptionInput<'_>]) -> Vec<String> {
 mod tests {
     use crossover_topology::{MonitorId, MonitorLabel};
 
-    use super::{CaptionInput, caption, captions, display_names};
+    use super::{CaptionInput, LEGACY_ID_BADGE, caption, captions, display_names};
 
     fn id(text: &str) -> MonitorId {
         MonitorId::new(text).unwrap()
@@ -309,15 +328,45 @@ mod tests {
         );
 
         // Placed but not currently attached: no resolution to show, and
-        // the caption is still complete.
+        // the caption is still complete. (A stable id: an unattached
+        // legacy one is badged, below.)
+        let stable = id("DELA1C3#5&1A2B3C4D&0&UID4353");
         let unplugged = CaptionInput {
-            id: &one,
+            id: &stable,
             label: None,
             ordinal: 3,
             native_size: None,
             size_estimated: false,
         };
-        assert_eq!(caption(&unplugged, r"\\.\DISPLAY1"), r"3 · \\.\DISPLAY1");
+        assert_eq!(
+            caption(&unplugged, "DELA1C3#5&1A2B3C4D&0&UID4353"),
+            "3 · DELA1C3#5&1A2B3C4D&0&UID4353"
+        );
+    }
+
+    /// A rectangle placed under a pre-stable-ids name its machine does not
+    /// report is told to redraw; the same name still reported live — a
+    /// peer that has not upgraded — is an ordinary match and says nothing.
+    #[test]
+    fn an_unattached_legacy_id_is_badged_and_a_live_one_is_not() {
+        let legacy = id(r"\\.\display2");
+        let gone = CaptionInput {
+            id: &legacy,
+            label: None,
+            ordinal: 1,
+            native_size: None,
+            size_estimated: false,
+        };
+        assert_eq!(
+            caption(&gone, r"\\.\display2"),
+            format!(r"1 · \\.\display2{}{LEGACY_ID_BADGE}", '\n')
+        );
+
+        let live = monitor(&legacy, None, 1);
+        assert_eq!(
+            caption(&live, r"\\.\display2"),
+            "1 · \\\\.\\display2\n1920×1080"
+        );
     }
 
     /// A rectangle whose size nobody measured says so, on its own line
@@ -341,15 +390,17 @@ mod tests {
         );
 
         // A monitor with nothing else to say still carries the badge: the
-        // resolution line is not what it hangs off.
+        // resolution line is not what it hangs off. (A stable id, so the
+        // legacy-id badge stays out of this test's way.)
+        let stable = id("DELA1C3#5&1A2B3C4D&0&UID4353");
         let bare = CaptionInput {
             native_size: None,
             size_estimated: true,
-            ..monitor(&one, None, 1)
+            ..monitor(&stable, None, 1)
         };
         assert_eq!(
-            caption(&bare, r"\\.\DISPLAY1"),
-            "1 · \\\\.\\DISPLAY1\n(size estimated)"
+            caption(&bare, "DELA1C3#5&1A2B3C4D&0&UID4353"),
+            "1 · DELA1C3#5&1A2B3C4D&0&UID4353\n(size estimated)"
         );
     }
 

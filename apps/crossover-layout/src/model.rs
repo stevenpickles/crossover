@@ -107,7 +107,7 @@ use std::collections::BTreeSet;
 
 use crossover_topology::{
     DeviceId, DevicePair, Layout, LayoutError, LayoutRect, LayoutState, LiveMonitor, MonitorId,
-    MonitorKey, MonitorLabel, PlacedMonitor, TopologyState,
+    MonitorKey, MonitorLabel, PlacedMonitor, TopologyState, is_legacy_monitor_id,
 };
 
 use crate::seeding::{self, MachineScale};
@@ -251,6 +251,26 @@ fn has_a_live_match(group: &MachineGroup) -> bool {
         .monitors
         .iter()
         .any(|monitor| monitor.authoritative && monitor.native_size.is_some())
+}
+
+/// Why a saved arrangement matching no live monitor was set aside — the
+/// specific reason when it is one a user can act on.
+///
+/// An arrangement saved before monitor ids named the physical connection
+/// still places screens under Windows' enumeration-order `\\.\DISPLAYn`
+/// names, which an upgraded machine no longer reports. That is not a
+/// mystery to guess at (`generic` asks "device ids changed?"); it is
+/// known, and the fix is a redraw, so the reason says so.
+fn no_live_match(layout: &Layout, generic: &str) -> String {
+    if layout
+        .monitors()
+        .iter()
+        .any(|monitor| is_legacy_monitor_id(&monitor.id))
+    {
+        "it predates stable monitor ids, so no live monitor matches it".to_owned()
+    } else {
+        generic.to_owned()
+    }
 }
 
 /// A drag in progress: which machine is moving, where the pointer took
@@ -523,7 +543,10 @@ impl Model {
             // rather than re-seeding a guess that would contradict it.
             // `peer: None` still routes the session to `WaitingForPeer`.
             if !has_a_live_match(&local) {
-                return Err("no live monitor matches the saved arrangement".to_owned());
+                return Err(no_live_match(
+                    &validated,
+                    "no live monitor matches the saved arrangement",
+                ));
             }
             return Ok(Self::assemble(
                 local,
@@ -545,9 +568,10 @@ impl Model {
             // Every id in the saved arrangement is a stranger to both
             // machines' current live monitors (driver-renamed devices,
             // most likely) — nothing left to call authoritative about it.
-            return Err(
-                "no live monitor matches the saved arrangement (device ids changed?)".to_owned(),
-            );
+            return Err(no_live_match(
+                &validated,
+                "no live monitor matches the saved arrangement (device ids changed?)",
+            ));
         }
         Ok(Self::assemble(
             local,
@@ -1996,6 +2020,46 @@ mod tests {
         ));
         assert!(scene.seeded);
         assert!(scene.rejected_layout.is_some(), "{scene:?}");
+    }
+
+    /// The commonest way to match nothing after the move to stable ids is
+    /// a layout saved under `\\.\DISPLAYn`, and the reason says that
+    /// rather than guessing; an arrangement of stable ids that matches
+    /// nothing keeps the generic guess.
+    #[test]
+    fn a_pre_stable_id_layout_matching_nothing_says_why() {
+        let scene = Model::from_state(&state(
+            vec![live("DELA1C3#5&1A2B3C4D&0&UID4353", 0, 1920, 1080, 100)],
+            vec![live(
+                "HASH:0123456789abcdef0123456789abcdef",
+                0,
+                1920,
+                1080,
+                100,
+            )],
+            Some(side_by_side_layout()),
+        ));
+        let reason = scene.rejected_layout.expect("set aside");
+        assert!(reason.contains("predates stable monitor ids"), "{reason}");
+
+        let pair = DevicePair::new(LOCAL, PEER).unwrap();
+        let stable = Layout::new(
+            5,
+            LOCAL,
+            vec![
+                placed(LOCAL, "GONE-LOCAL", 0, 1920, 1080),
+                placed(PEER, "GONE-PEER", 1920, 1920, 1080),
+            ],
+            &pair,
+        )
+        .unwrap();
+        let scene = Model::from_state(&state(
+            vec![live("RENAMED-LOCAL", 0, 1920, 1080, 100)],
+            vec![live("RENAMED-PEER", 0, 1920, 1080, 100)],
+            Some(LayoutState::from_layout(&stable)),
+        ));
+        let reason = scene.rejected_layout.expect("set aside");
+        assert!(reason.contains("device ids changed?"), "{reason}");
     }
 
     /// Issue 5: a live monitor the saved layout does not name is drawn,
