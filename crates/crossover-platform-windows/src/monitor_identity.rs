@@ -18,7 +18,7 @@
 //! `DisplayConfigGetDeviceInfo`'s target-name request answers with a
 //! `monitorDevicePath` — the device-interface path Device Manager knows the
 //! monitor by, `\\?\DISPLAY#DELA1C3#5&1a2b3c4d&0&UID4353#{e6f07b5f-...}`.
-//! Its middle two fields are the monitor's hardware id and the PnP instance
+//! Its middle two fields are the monitor's hardware id and the device instance
 //! id of the connector it hangs off, and neither is an enumeration order:
 //! they survive reboots, lid closes, and dock changes for as long as the
 //! same monitor is on the same output. That pair, upper-cased, is the id
@@ -643,10 +643,11 @@ mod tests {
     #[test]
     fn a_snapshot_from_the_future_is_treated_as_expired() {
         let cache = IdentityCache::new(Duration::from_secs(2));
-        let later = Instant::now() + Duration::from_secs(10);
+        let start = Instant::now();
+        let later = start + Duration::from_secs(10);
         let screens = live(&[("D1", 0)]);
         cache.resolve(&screens, later, || Some(map(&[("D1", "A")])));
-        let ids = cache.resolve(&screens, later - Duration::from_secs(5), || {
+        let ids = cache.resolve(&screens, start + Duration::from_secs(5), || {
             Some(map(&[("D1", "B")]))
         });
         assert_eq!(ids, [Some("B".to_owned())]);
