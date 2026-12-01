@@ -36,11 +36,16 @@ Builds that are not tagged releases identify themselves as such —
   be the same unreliable guess that caused the defect; Crossover warns when
   it finds one. A monitor moved to a different port or dock connector also
   needs redrawing, by design.
-- **Upgrade both machines together.** The protocol version is unchanged
-  (the id bytes are the same; their meaning changed), so the handshake does
-  not enforce this: a pair with one upgraded machine still connects, but
-  each side finds the other's monitors unknown and nothing crosses by the
-  drawn layout until both are upgraded.
+- **Upgrade both machines, then redraw.** The protocol version is
+  unchanged (the id bytes are the same; their meaning changed), so the
+  handshake does not enforce this: a pair with one upgraded machine still
+  connects. Each machine matches only its *own* monitors against the
+  layout, so in a mixed pair the upgraded machine cannot leave through a
+  layout saved before the upgrade (and warns), while the other one still
+  can. A layout redrawn against the mixed pair crosses both ways, but the
+  not-yet-upgraded machine's screens are still named the old way and can
+  still be mis-mapped when Windows reorders them, and upgrading it later
+  makes its half stale again. Upgrade both first, then redraw once.
 
 ## [0.3.0] — 2026-10-02
 

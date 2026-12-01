@@ -593,9 +593,18 @@ LayoutSync        { revision, origin,                              // type 18
   identity it cannot resolve is **omitted from the report** rather than
   sent under a fallback name. **The wire bytes did not change** — the same
   bounded printable-ASCII string — **but their meaning did, and there is
-  no version bump**, so negotiation does not enforce a lockstep upgrade: a
-  mixed pair (one side upgraded) simply finds the other's ids unknown, and
-  nothing crosses by the drawn layout until both are upgraded. An id
+  no version bump**, so negotiation does not enforce a lockstep upgrade.
+  None is needed for safety, because a machine only ever matches **its
+  own** live ids against the layout (`crossing::derive`); a peer's id is
+  only an address handed back to the peer, which resolves it against its
+  own report. So in a mixed pair (one side
+  upgraded) each machine's half of the layout is judged by that machine
+  alone: a half saved under the old names on the upgraded side derives
+  inert (and warns to redraw), while the other side's old names still
+  match its own live report. A layout drawn against the mixed pair crosses
+  both ways — but the not-yet-upgraded side's half is still keyed on
+  enumeration-order names and still exposed to the defect the amendment
+  fixes, so both machines are upgraded before the one-time redraw. An id
   absent from the reporting side's `MonitorTopology` is unknown and
   derives inert, exactly as before; what the amendment removes is the way
   a *present* id could silently name a different screen.
@@ -755,7 +764,7 @@ Invariants, all of them checked before anything is adopted:
 | Chunk count maximum | 4096, `MAX_CHUNK_COUNT` = `MAX_CLIPBOARD_FILE_BYTES` ÷ `MAX_CHUNK_BYTES` — the largest chunked type over the largest chunk. Derived, and compile-time asserted against every chunked type's ceiling. Raising it does not raise what a transfer may cost: a plan must reconcile exactly with the offered length, which is bounded per type |
 | Max monitors per machine | 16, `MAX_MONITORS_PER_MACHINE` (ADR 0018) — bounds `MonitorTopology` and one machine's share of a layout |
 | Max monitors in a layout | 32, `MAX_LAYOUT_MONITORS` (ADR 0018) — a layout describes exactly two machines |
-| Max monitor id | 64 bytes, `MAX_MONITOR_ID_BYTES` (ADR 0018), printable ASCII — names the physical display *connection* (on Windows a canonicalised PnP monitor device path, hashed to `HASH:`+32 hex when it will not fit), never an enumeration-order name such as `szDevice`; it survives a restart, a lid change, and a display reorder where an enumeration name does not. Semantics changed by ADR 0018's 2026-12-01 amendment with the bytes unchanged and no version bump |
+| Max monitor id | 64 bytes, `MAX_MONITOR_ID_BYTES` (ADR 0018), printable ASCII — names the physical display *connection* (on Windows a canonicalised PnP monitor device path, hashed to `HASH:`+32 hex when it is not of the `DISPLAY#<hwid>#<instance>#{guid}` shape or its readable form will not fit), never an enumeration-order name such as `szDevice`; it survives a restart, a lid change, and a display reorder where an enumeration name does not. Semantics changed by ADR 0018's 2026-12-01 amendment with the bytes unchanged and no version bump |
 | Max monitor label | 64 bytes, `MAX_MONITOR_LABEL_BYTES` (ADR 0018 as amended 2026-08-21), UTF-8 with no control, bidirectional, or invisible format characters (`FORMAT_CHARACTERS`) — the human-readable monitor name the editor captions with, from EDID where the platform has one. Optional, non-unique, display-only: never an identity, so nothing matches or derives on it |
 | Max physical size | 10 000 mm per axis, `MAX_PHYSICAL_SIZE_MM` (ADR 0018 as amended 2026-08-22); minimum 1 — the panel's real millimetres, so the editor can draw two desks in proportion. Optional, non-unique, proportion-only: never an identity, so nothing matches or derives on it. Deliberately looser than the 50–3000 mm plausibility gate a sending platform applies — the wire refuses the impossible, the acquiring backend refuses the implausible |
 | Max monitor extent | 65 535, `MAX_MONITOR_EXTENT` (ADR 0018); minimum 1 — a zero-sized monitor has no edge to cross |

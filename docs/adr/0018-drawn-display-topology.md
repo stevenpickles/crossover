@@ -956,9 +956,13 @@ reported means the same screen it meant when the layout was drawn.
 `DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorDevicePath`, canonicalised: strip
 the `\\?\` prefix, take the `DISPLAY#<hwid>#<instance>#{guid}` form, and
 keep `<HWID>#<INSTANCE>` upper-cased — for example
-`DELA1C3#5&1A2B3C4D&0&UID4353`. If that does not fit
-`MAX_MONITOR_ID_BYTES` (64, printable ASCII) the id is `HASH:` followed by
-32 uppercase hex characters of the SHA-256 of the upper-cased device path.
+`DELA1C3#5&1A2B3C4D&0&UID4353`. A path that does **not have that shape**,
+or whose readable form would not be a valid id (over
+`MAX_MONITOR_ID_BYTES`, 64, or not printable ASCII), gets `HASH:` followed
+by 32 uppercase hex characters of the SHA-256 of the whole upper-cased
+device path instead — still a deterministic function of the connection,
+merely not readable. A readable id always contains `#` and a hashed one
+never does, so the two forms cannot collide.
 An empty device path (remote desktop, virtual machines) yields `HASH:` of
 the adapter's device path, `#`, and the target id. In clone mode, where one
 source drives several targets, the smallest canonical id among the source's
@@ -988,11 +992,27 @@ upgrading.
 
 *Wire.* The bytes are unchanged — the same bounded printable-ASCII string —
 but the **semantics** changed, and there is **no protocol version bump**.
-Lockstep upgrade is therefore not enforced by negotiation: a mixed pair
-(one machine upgraded, one not) simply finds the other's ids unknown, so
-nothing crosses by the drawn layout until both are upgraded. That is the
-safe direction, and it is why a bump was not needed; it is also why the
-upgrade note says to upgrade both machines.
+Lockstep upgrade is therefore not enforced by negotiation, and safety does
+not need it: `crossing::derive` matches only the **local** machine's live
+ids against the layout's rectangles for that machine, and a peer's id is
+only ever an address handed back to the peer, which resolves it against
+its own report. Each machine's half of a layout is judged by that machine
+alone, so in a mixed pair (one machine upgraded, one not):
+
+- a layout saved **before** the upgrade is stale on the upgraded side —
+  its own half names `\\.\DISPLAYn` ids it no longer reports, so it
+  derives no spans and cannot leave (and the legacy-id warning fires) —
+  while the not-yet-upgraded side still matches its own `\\.\DISPLAYn`
+  half and can still cross over;
+- a layout **redrawn** against the mixed pair (each machine's half under
+  the ids it currently reports) crosses both ways, but the not-yet-upgraded
+  side's half is still keyed on enumeration-order names and so still
+  exposed to the permutation defect, and upgrading that side later makes
+  its half stale in turn.
+
+Nothing in that mix mis-maps a screen that the unmixed old build would not
+already have mis-mapped, which is why a bump was not needed. It is also why
+the upgrade note says to upgrade both machines and *then* redraw once.
 
 *No-way-back diagnostic.* The failure also showed that nothing noticed the
 layout giving a crossing *into* the peer while none of the peer's reported
