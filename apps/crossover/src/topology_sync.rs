@@ -105,8 +105,8 @@ use crossover_protocol::RawFrame;
 use crossover_protocol::hello::MessageType;
 use crossover_protocol::layout::{LayoutSync, MonitorReport, MonitorTopology};
 use crossover_topology::{
-    DeviceId, DevicePair, Layout, LayoutError, LayoutState, LiveMonitor, MonitorId, PersistError,
-    persist_layout,
+    DeviceId, DevicePair, Layout, LayoutError, LayoutState, LiveMonitor, MonitorId, MonitorKey,
+    PersistError, persist_layout, stale_legacy_ids, unreturnable_bridges,
 };
 
 use crate::topology_state::{
@@ -228,6 +228,32 @@ pub struct TopologySync {
     /// Asked to stop: flush what is pending and return, so a clean quit
     /// inside a coalescing window does not lose an adopted arrangement.
     shutdown: watch::Receiver<bool>,
+    /// This machine's own monitor ids, as last enumerated — `None` until
+    /// the first enumeration succeeds. Cached so the layout-health check
+    /// ([`Self::check_layout_health`]) can run on a peer's frame without a
+    /// peer being able to make this machine enumerate per frame; refreshed
+    /// only on the local display poll's own change signal.
+    own_ids: Option<Vec<MonitorId>>,
+    /// What the layout-health diagnostics last said, so each is said once
+    /// per change rather than once per event.
+    health: HealthSaid,
+}
+
+/// The last findings of the two layout-health diagnostics.
+///
+/// Compared whole: a finding that is merely re-derived — the same stale
+/// ids, the same missing bridges — says nothing, and only a *different*
+/// answer speaks again. Both describe a standing state of affairs that
+/// every `MonitorTopology` and every display tick re-confirms, which is
+/// exactly what must not become a line per tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct HealthSaid {
+    /// Legacy `\\.\DISPLAYn` ids the layout places that their machine no
+    /// longer reports ([`stale_legacy_ids`]).
+    stale_legacy: Vec<MonitorKey>,
+    /// The peer's drawn bridges home, when it reports none of them
+    /// ([`unreturnable_bridges`]), with the peer they belong to.
+    no_way_back: Option<(DeviceId, Vec<MonitorId>)>,
 }
 
 /// Who is at the other end of one session, and what that end has done.
@@ -258,6 +284,10 @@ struct PeerSession {
     terminated: bool,
     /// What has already been said about this peer.
     said: Said,
+    /// The monitor ids the peer last stated in a `MonitorTopology`, or
+    /// `None` before its first one — which the layout-health check treats
+    /// as "nothing known yet", never as "nothing attached".
+    reported: Option<Vec<MonitorId>>,
 }
 
 /// One latch per repeatable condition, so each is stated **once per
@@ -301,6 +331,7 @@ impl PeerSession {
             answers: 0,
             terminated: false,
             said: Said::default(),
+            reported: None,
         }
     }
 }
@@ -405,6 +436,8 @@ impl TopologySync {
             last_narrated: None,
             events: receiver,
             shutdown: shutdown_rx,
+            own_ids: None,
+            health: HealthSaid::default(),
         };
         (hub, sender, shutdown_tx)
     }
@@ -415,6 +448,10 @@ impl TopologySync {
     /// Spawned as its own task, the same shape as the clipboard and control
     /// drivers.
     pub async fn run(mut self) {
+        // The arrangement this run started with gets its say before any
+        // peer does: a config saved under legacy ids is diagnosable from
+        // this machine's own screens alone.
+        self.check_layout_health();
         loop {
             let deadline = self.persist.deadline();
             // The borrows are confined to this block, so the arms below are
@@ -512,6 +549,7 @@ impl TopologySync {
         if let Some(writer) = &self.state {
             writer.set_peer_connected(gone.device, false);
         }
+        self.check_layout_health();
     }
 
     async fn local_display_changed(&mut self) {
@@ -519,6 +557,8 @@ impl TopologySync {
         // geometry, and a machine with two sessions would otherwise tell
         // only one of them.
         self.send_monitor_topology(FrameTarget::Broadcast).await;
+        self.refresh_own_ids();
+        self.check_layout_health();
     }
 
     /// This machine's own live monitors, stated to `target`.
@@ -723,9 +763,15 @@ impl TopologySync {
             monitors = monitors.len(),
             "layout sync: the peer stated its monitors"
         );
-        if let Some(writer) = &self.state {
-            writer.set_peer_monitors(peer.device, monitors);
+        let device = peer.device;
+        let reported: Vec<MonitorId> = monitors.iter().map(|monitor| monitor.id.clone()).collect();
+        if let Some(peer) = self.sessions.get_mut(&session) {
+            peer.reported = Some(reported);
         }
+        if let Some(writer) = &self.state {
+            writer.set_peer_monitors(device, monitors);
+        }
+        self.check_layout_health();
     }
 
     /// The peer stated an arrangement: validate it against this session's
@@ -1229,6 +1275,72 @@ impl TopologySync {
         );
     }
 
+    /// Re-read this machine's own monitor ids into the cache the
+    /// layout-health check reads. A display that will not enumerate keeps
+    /// the last known ids — the same "keep the last good" rule as the state
+    /// file — and the enumeration failure itself is the display poll's to
+    /// report.
+    ///
+    /// The cheap id query ([`live_monitor_ids`]), never the description
+    /// sweep: see that function for the promise this keeps.
+    fn refresh_own_ids(&mut self) {
+        if let Ok(ids) = live_monitor_ids(&*self.display) {
+            self.own_ids = Some(ids);
+        }
+    }
+
+    /// Measure the arrangement in force against what each machine reports,
+    /// and say so — once per change — when it predates stable monitor ids
+    /// or leaves this machine no way back from the peer.
+    ///
+    /// **Diagnostic only.** Nothing here touches the arrangement, the
+    /// published crossing source, or control: both findings are legal
+    /// arrangements that ADR 0018 deliberately uses as drawn, and changing
+    /// what is derived from them is a decision for an ADR amendment, not a
+    /// log line. The decisions themselves are the pure
+    /// [`stale_legacy_ids`] and [`unreturnable_bridges`]; this is only the
+    /// wiring and the once-per-change latch ([`HealthSaid`]).
+    ///
+    /// Bounded and enumeration-free after the first call: it reads the
+    /// cached own ids and the peer's last report, and the layout is capped
+    /// at [`crossover_topology::MAX_LAYOUT_MONITORS`], so a peer driving it
+    /// per frame costs a few hundred comparisons and no system call.
+    fn check_layout_health(&mut self) {
+        if self.own_ids.is_none() {
+            self.refresh_own_ids();
+        }
+        let found = self
+            .layout
+            .as_ref()
+            .map_or_else(HealthSaid::default, |layout| {
+                let peer = layout
+                    .monitors()
+                    .iter()
+                    .map(|monitor| monitor.device)
+                    .find(|device| *device != self.local);
+                let peer_reported = peer.and_then(|device| {
+                    self.sessions
+                        .values()
+                        .filter(|session| session.device == device && !session.terminated)
+                        .find_map(|session| session.reported.as_deref())
+                });
+                health_of(
+                    layout,
+                    self.local,
+                    self.own_ids.as_deref(),
+                    peer,
+                    peer_reported,
+                )
+            });
+        if found.stale_legacy != self.health.stale_legacy {
+            warn_stale_legacy(&found.stale_legacy);
+        }
+        if found.no_way_back != self.health.no_way_back {
+            warn_no_way_back(found.no_way_back.as_ref());
+        }
+        self.health = found;
+    }
+
     /// Make `layout` this run's arrangement and publish it to the live
     /// crossing source.
     ///
@@ -1238,6 +1350,7 @@ impl TopologySync {
     /// case would keep crossing by the one that lost.
     fn take(&mut self, layout: Layout) {
         self.layout = Some(layout.clone());
+        self.check_layout_health();
         let Some(publisher) = &self.publisher else {
             // A run with no drawn arrangement of its own has no live
             // crossing source to replace — the deprecated side model, or
@@ -1277,6 +1390,83 @@ impl TopologySync {
             .map(|(session, peer)| (*session, peer.clone()))
             .collect()
     }
+}
+
+/// Both layout-health findings for `layout`, as
+/// [`TopologySync::check_layout_health`] latches them: every drawn
+/// machine's stale legacy ids, each judged against its own report, and the
+/// way back from `peer`.
+fn health_of(
+    layout: &Layout,
+    local: DeviceId,
+    own: Option<&[MonitorId]>,
+    peer: Option<DeviceId>,
+    peer_reported: Option<&[MonitorId]>,
+) -> HealthSaid {
+    let mut stale_legacy = Vec::new();
+    for (device, reported) in [(Some(local), own), (peer, peer_reported)] {
+        let Some(device) = device else {
+            continue;
+        };
+        stale_legacy.extend(
+            stale_legacy_ids(layout, device, reported)
+                .into_iter()
+                .map(|id| MonitorKey { device, id }),
+        );
+    }
+    let no_way_back = peer.and_then(|peer| {
+        let missing = unreturnable_bridges(layout, local, own, peer, peer_reported);
+        (!missing.is_empty()).then_some((peer, missing))
+    });
+    HealthSaid {
+        stale_legacy,
+        no_way_back,
+    }
+}
+
+/// Say which drawn monitors still carry a pre-stable-ids name their
+/// machine no longer reports — one line per machine, because the fix
+/// (redraw) is the same for all of them and the ids are what a user
+/// matches against the editor.
+fn warn_stale_legacy(stale: &[MonitorKey]) {
+    if stale.is_empty() {
+        tracing::info!("layout sync: the drawn layout no longer names a stale legacy monitor id");
+        return;
+    }
+    let mut devices: Vec<DeviceId> = stale.iter().map(|key| key.device).collect();
+    devices.dedup();
+    for device in devices {
+        let ids: Vec<&str> = stale
+            .iter()
+            .filter(|key| key.device == device)
+            .map(|key| key.id.as_str())
+            .collect();
+        tracing::warn!(
+            device = %device,
+            ids = ?ids,
+            "layout sync: the drawn layout predates stable monitor ids; redraw it with \
+             `crossover layout` (it places these screens under enumeration-order names the \
+             machine no longer reports, so no crossing uses them)"
+        );
+    }
+}
+
+/// Say that this machine can cross to the peer while the peer reports
+/// none of the screens that would carry the cursor back — or, with `None`,
+/// that a way back has reappeared.
+fn warn_no_way_back(finding: Option<&(DeviceId, Vec<MonitorId>)>) {
+    let Some((peer, missing)) = finding else {
+        tracing::info!("layout sync: the peer again reports a screen that crosses back here");
+        return;
+    };
+    let missing: Vec<&str> = missing.iter().map(MonitorId::as_str).collect();
+    tracing::warn!(
+        peer = %peer,
+        missing = ?missing,
+        "layout sync: the drawn layout lets this machine cross to the peer, but the peer \
+         reports none of the screens drawn against this one, so there is no edge back (the \
+         both-Control escape still returns control); redraw it with `crossover layout`"
+    );
 }
 
 /// Sleep until `deadline`, or forever when there is nothing pending.
@@ -3280,5 +3470,167 @@ mod tests {
         a.receive_layout(&arrangement(5, B, 40)).await;
         assert_eq!(a.held(), Some(3));
         assert!(a.drain().is_empty());
+    }
+
+    // ---- layout health --------------------------------------------------
+
+    /// A two-desk arrangement with the given ids: A's screen at the
+    /// origin, B's abutting it on the right.
+    fn drawn(revision: u64, a_id: &str, b_id: &str) -> Layout {
+        let pair = DevicePair::new(device(A), device(B)).unwrap();
+        Layout::new(
+            revision,
+            device(A),
+            vec![placed(device(A), a_id, 0), placed(device(B), b_id, 1920)],
+            &pair,
+        )
+        .unwrap()
+    }
+
+    /// The peer stating `ids` as its live monitors.
+    async fn peer_reports(engine: &mut Engine, ids: &[&str]) {
+        let report = MonitorTopology {
+            monitors: ids
+                .iter()
+                .map(|id| MonitorReport {
+                    id: MonitorId::new(id).unwrap(),
+                    rect: LayoutRect {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                    scale_percent: 100,
+                    label: None,
+                    physical_size: None,
+                })
+                .collect(),
+        };
+        engine
+            .receive(
+                MessageType::MonitorTopology,
+                report.encode_payload().unwrap(),
+            )
+            .await;
+    }
+
+    const PREDATES: &str = "predates stable monitor ids";
+    const NO_EDGE_BACK: &str = "so there is no edge back";
+
+    /// A config saved under `\\.\DISPLAYn` on a machine that now reports a
+    /// stable id is named, once — not on every display tick that
+    /// re-confirms it.
+    #[tokio::test]
+    async fn a_layout_saved_under_legacy_ids_is_named_once() {
+        let sandbox = Sandbox::new("legacy-local");
+        let mut a = engine(
+            &sandbox,
+            "a",
+            A,
+            Some(drawn(3, r"\\.\DISPLAY1", "B-SCREEN")),
+        );
+
+        let (log, _guard) = capture();
+        a.hub.check_layout_health();
+        a.feed(TopologyEvent::LocalDisplayChanged).await;
+        a.feed(TopologyEvent::LocalDisplayChanged).await;
+
+        let text = log.text();
+        assert_eq!(text.matches(PREDATES).count(), 1, "{text}");
+        assert!(text.contains(r"\\\\.\\DISPLAY1"), "{text}");
+        assert!(text.contains(&device(A).to_string()), "{text}");
+        assert_eq!(a.held(), Some(3), "a diagnostic changed the arrangement");
+    }
+
+    /// A peer that has not upgraded still reports `\\.\DISPLAY1` live; a
+    /// layout naming it matches, and must not false-alarm.
+    #[tokio::test]
+    async fn a_not_yet_upgraded_peer_s_legacy_ids_are_not_stale() {
+        let sandbox = Sandbox::new("legacy-peer-live");
+        let mut a = engine(
+            &sandbox,
+            "a",
+            A,
+            Some(drawn(3, "a-SCREEN", r"\\.\DISPLAY1")),
+        );
+        a.connect(B).await;
+
+        let (log, _guard) = capture();
+        peer_reports(&mut a, &[r"\\.\DISPLAY1"]).await;
+
+        let text = log.text();
+        assert!(!text.contains(PREDATES), "{text}");
+        assert!(!text.contains(NO_EDGE_BACK), "{text}");
+    }
+
+    /// The upgraded peer reports a stable id where the layout still says
+    /// `\\.\DISPLAY1`: both diagnostics fire, each naming what it is
+    /// about, and neither changes what this machine crosses by.
+    #[tokio::test]
+    async fn an_upgraded_peer_against_a_legacy_layout_trips_both() {
+        let sandbox = Sandbox::new("legacy-peer-gone");
+        let mut a = engine(
+            &sandbox,
+            "a",
+            A,
+            Some(drawn(3, "a-SCREEN", r"\\.\DISPLAY1")),
+        );
+        a.connect(B).await;
+        let before = a.live.borrow().publication;
+
+        let (log, _guard) = capture();
+        peer_reports(&mut a, &["DELA1C3#5&1A2B3C4D&0&UID4353"]).await;
+
+        let text = log.text();
+        assert_eq!(text.matches(PREDATES).count(), 1, "{text}");
+        assert_eq!(text.matches(NO_EDGE_BACK).count(), 1, "{text}");
+        assert!(text.contains(&device(B).to_string()), "{text}");
+        assert_eq!(a.held(), Some(3));
+        assert_eq!(
+            a.live.borrow().publication,
+            before,
+            "nothing was republished"
+        );
+    }
+
+    /// No way back: this machine's `a-SCREEN` crosses into `B-SCREEN`, and
+    /// the peer stops reporting it. Said once per change, and said again
+    /// (at `info`) when the way back returns.
+    #[tokio::test]
+    async fn a_missing_way_back_is_named_once_per_change() {
+        let sandbox = Sandbox::new("no-way-back");
+        let mut a = engine(&sandbox, "a", A, Some(drawn(3, "a-SCREEN", "B-SCREEN")));
+        a.connect(B).await;
+
+        let (log, _guard) = capture();
+        peer_reports(&mut a, &["B-SCREEN"]).await;
+        assert!(
+            !log.text().contains(NO_EDGE_BACK),
+            "the peer reports it all"
+        );
+
+        peer_reports(&mut a, &["B-OTHER"]).await;
+        peer_reports(&mut a, &["B-OTHER"]).await;
+        let text = log.text();
+        assert_eq!(text.matches(NO_EDGE_BACK).count(), 1, "{text}");
+        assert!(text.contains("B-SCREEN"), "{text}");
+
+        peer_reports(&mut a, &["B-SCREEN", "B-OTHER"]).await;
+        let text = log.text();
+        assert!(text.contains("again reports a screen"), "{text}");
+        assert_eq!(text.matches(NO_EDGE_BACK).count(), 1, "{text}");
+    }
+
+    /// Before the peer's first `MonitorTopology`, nothing is known about
+    /// the way back, and nothing is said.
+    #[tokio::test]
+    async fn no_way_back_waits_for_the_peer_s_report() {
+        let sandbox = Sandbox::new("no-way-back-early");
+        let mut a = engine(&sandbox, "a", A, Some(drawn(3, "a-SCREEN", "B-SCREEN")));
+
+        let (log, _guard) = capture();
+        a.connect(B).await;
+        a.hub.check_layout_health();
+        assert!(!log.text().contains(NO_EDGE_BACK), "{}", log.text());
     }
 }
