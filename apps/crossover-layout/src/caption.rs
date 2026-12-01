@@ -32,7 +32,7 @@
 //! Windows Settings, and avoiding the worse alternative where one screen of
 //! an identical pair is unnumbered and looks like the "real" one.
 
-use crossover_topology::{MonitorId, MonitorLabel, is_legacy_monitor_id};
+use crossover_topology::{MonitorId, MonitorLabel};
 
 /// Everything captioning needs about one monitor, and nothing else.
 ///
@@ -54,6 +54,13 @@ pub struct CaptionInput<'a> {
     /// because the panel would not say how big it physically is
     /// ([`crate::model::DrawnMonitor::size_estimated`]).
     pub size_estimated: bool,
+    /// Whether the rectangle is placed under a legacy `\\.\DISPLAYn` id its
+    /// machine has reported monitors without
+    /// ([`crate::model::DrawnMonitor::stale_legacy_id`]). Decided by the
+    /// model with `crossover_topology::stale_legacy_ids`, never re-derived
+    /// here from the id and `native_size` alone: a missing `native_size`
+    /// also means "this machine has not reported yet", which is not stale.
+    pub stale_legacy_id: bool,
 }
 
 /// The display names for one machine's monitors, in the order given.
@@ -115,7 +122,7 @@ pub fn caption(monitor: &CaptionInput<'_>, display_name: &str) -> String {
         caption.push('\n');
         caption.push_str(SIZE_ESTIMATED_BADGE);
     }
-    if monitor.native_size.is_none() && is_legacy_monitor_id(monitor.id) {
+    if monitor.stale_legacy_id {
         caption.push('\n');
         caption.push_str(LEGACY_ID_BADGE);
     }
@@ -133,7 +140,8 @@ pub fn caption(monitor: &CaptionInput<'_>, display_name: &str) -> String {
 /// (`crossover_topology::health`). The fix is a redraw, so the badge says
 /// that, in the same parenthesised aside style as
 /// [`SIZE_ESTIMATED_BADGE`]. A legacy name the machine *does* still
-/// report — a peer that has not upgraded — matches, and is not badged.
+/// report — a peer that has not upgraded — matches, and is not badged; nor
+/// is any legacy name on a machine that has not reported at all.
 pub const LEGACY_ID_BADGE: &str = "(redraw: layout predates stable ids)";
 
 /// What a rectangle whose size nobody measured says about itself.
@@ -187,6 +195,7 @@ mod tests {
             ordinal,
             native_size: Some((1920, 1080)),
             size_estimated: false,
+            stale_legacy_id: false,
         }
     }
 
@@ -337,6 +346,7 @@ mod tests {
             ordinal: 3,
             native_size: None,
             size_estimated: false,
+            stale_legacy_id: false,
         };
         assert_eq!(
             caption(&unplugged, "DELA1C3#5&1A2B3C4D&0&UID4353"),
@@ -344,11 +354,12 @@ mod tests {
         );
     }
 
-    /// A rectangle placed under a pre-stable-ids name its machine does not
-    /// report is told to redraw; the same name still reported live — a
-    /// peer that has not upgraded — is an ordinary match and says nothing.
+    /// A rectangle the model found stale — placed under a pre-stable-ids
+    /// name its machine reported monitors without — is told to redraw; the
+    /// same name unattached on a machine that has not reported, or still
+    /// reported live by a peer that has not upgraded, says nothing.
     #[test]
-    fn an_unattached_legacy_id_is_badged_and_a_live_one_is_not() {
+    fn a_stale_legacy_id_is_badged_and_an_unknown_or_live_one_is_not() {
         let legacy = id(r"\\.\display2");
         let gone = CaptionInput {
             id: &legacy,
@@ -356,11 +367,21 @@ mod tests {
             ordinal: 1,
             native_size: None,
             size_estimated: false,
+            stale_legacy_id: true,
         };
         assert_eq!(
             caption(&gone, r"\\.\display2"),
             format!(r"1 · \\.\display2{}{LEGACY_ID_BADGE}", '\n')
         );
+
+        // Unattached, but nobody said it was stale: a peer that has not
+        // reported yet. The badge is the model's finding, not a guess from
+        // the id and a missing resolution.
+        let unknown = CaptionInput {
+            stale_legacy_id: false,
+            ..gone
+        };
+        assert_eq!(caption(&unknown, r"\\.\display2"), r"1 · \\.\display2");
 
         let live = monitor(&legacy, None, 1);
         assert_eq!(
