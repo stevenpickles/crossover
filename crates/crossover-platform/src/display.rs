@@ -330,7 +330,12 @@ pub trait DisplayInfo: Send + Sync {
     /// # Errors
     ///
     /// [`DisplayError::Unavailable`] if the platform cannot enumerate the
-    /// monitors. Failing to *describe* one is not an error.
+    /// monitors — or if its identity read failed **as a whole** (on Windows,
+    /// `QueryDisplayConfig` refused, as it does on the lock screen). That
+    /// one is an error rather than a list with every id `None`, because a
+    /// caller that omits unidentified monitors would take such a list for
+    /// a desk with no screens, where an error says "nothing new to report".
+    /// Failing to *identify* or *describe* one monitor is not an error.
     fn monitor_descriptions(&self) -> Result<Vec<MonitorDescription>, DisplayError> {
         Ok(self
             .monitor_layout()?

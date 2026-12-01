@@ -45,8 +45,16 @@
 //! live `(szDevice, rectangle)` set differs from the one the cache was built
 //! against, or the cache has aged out. The label and size half of the sweep
 //! (a `SetupAPI` walk and a registry read per monitor) never runs on the hot
-//! path at all. A failure anywhere costs ids, captions, and proportions —
-//! never a monitor, never geometry.
+//! path at all. A failure for one monitor costs that monitor's id, caption,
+//! or proportions — never the monitor, never geometry. A failure of the
+//! whole `QueryDisplayConfig` sweep is answered per caller: the hot path
+//! reports every id `None` (fail closed: nothing is placed by a guess),
+//! while `monitor_descriptions()` returns an error, because its caller
+//! keeps the last known desk on an error and would otherwise read "no ids"
+//! as "no screens". Either way no other identity mechanism stands in —
+//! the adapter-path fallback is reached through the same query, and
+//! anything not derived from the connection is the positional id this
+//! module replaced.
 //!
 //! # Why the geometry is shaped as it is
 //!
@@ -94,8 +102,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR};
 
 use crate::monitor_identity::{
-    IdentityCache, PendingIdentities, TargetIdentity, adapter_target_id, canonical_monitor_id,
-    finish_identities, record_identity,
+    Attempt, Checked, IdentityCache, PendingIdentities, TargetIdentity, adapter_target_id,
+    canonical_monitor_id, checked_sweep, finish_identities, record_identity, until_settled,
 };
 
 /// Win32 [`DisplayInfo`].
@@ -117,10 +125,11 @@ pub struct WindowsDisplayInfo {
     /// every edge poll, so an unlatched warning would flood the log.
     identity_unresolved: AtomicBool,
     /// Whether the current run of failed label lookups has already been
-    /// logged. `QueryDisplayConfig` failing is a nuisance, not an error —
-    /// the caller loses captions and nothing else — and this query runs
-    /// once a second, so an unlatched log line would be a debug line every
-    /// second for as long as the condition lasts.
+    /// logged. A sweep that runs and names no monitor is a nuisance, not an
+    /// error — the caller loses captions and nothing else — and this query
+    /// runs once a second, so an unlatched log line would be a debug line
+    /// every second for as long as the condition lasts. (A sweep that does
+    /// not run at all is an error, and its caller's to log.)
     label_lookup_failed: AtomicBool,
     /// The same latch for the EDID read, kept separate because the two
     /// halves fail independently: a product name comes from
@@ -207,6 +216,10 @@ impl WindowsDisplayInfo {
     }
 }
 
+/// Why a sweep's answer was not used when the display set changed around
+/// it on every attempt ([`until_settled`]).
+const GEOMETRY_MOVED: &str = "the display configuration changed while it was being read";
+
 /// Every monitor the geometry enumeration reports, each with the
 /// `szDevice` it was enumerated under — the join key onto the
 /// `QueryDisplayConfig` sweep, and the cache's geometry key — or `None`
@@ -285,14 +298,46 @@ impl DisplayInfo for WindowsDisplayInfo {
         // answers without a sweep unless the geometry changed or the map
         // aged out, and the sweep it then runs reads ids only, never the
         // EDID half of the descriptions.
-        let live = named_enumeration()?;
-        let mut failure = None;
-        let ids = self.identities.resolve(&live, Instant::now(), || {
-            path_sweep(Describe::No)
-                .map_err(|reason| failure = Some(reason))
-                .ok()
-                .map(|sweep| sweep.identities)
-        });
+        //
+        // A sweep that **fails outright** (`QueryDisplayConfig` denied on
+        // the lock screen or the secure desktop) answers every id `None`
+        // here, and that is deliberate rather than an error: this is the
+        // edge path, a `None` id fails closed — the monitor is not
+        // addressed by the drawn layout, so no crossing is directed by a
+        // guess — and the geometry, which the edge itself needs, is
+        // untouched. Contrast `monitor_descriptions`, whose caller would
+        // read the same answer as a desk with no screens.
+        //
+        // The re-enumeration after a sweep (`checked_sweep`) and the one
+        // retry (`until_settled`) are what keep a display change landing
+        // between the enumeration and the sweep from filing one screen's id
+        // under another's rectangle.
+        let (live, (ids, failure)) = until_settled(named_enumeration, |live| {
+            let mut failure = None;
+            let mut moved = false;
+            let ids = self.identities.resolve(live, Instant::now(), || {
+                match checked_sweep(
+                    live,
+                    || identity_sweep(live, Describe::No).map(|sweep| sweep.identities),
+                    || named_enumeration().ok(),
+                ) {
+                    Checked::Settled(ids) => Some(ids),
+                    Checked::Failed(reason) => {
+                        failure = Some(reason);
+                        None
+                    }
+                    Checked::Moved => {
+                        moved = true;
+                        None
+                    }
+                }
+            });
+            if moved {
+                Attempt::Moved((ids, Some(GEOMETRY_MOVED.to_owned())))
+            } else {
+                Attempt::Settled((ids, failure))
+            }
+        })?;
         Ok(self.identified(&live, ids, failure.as_deref()))
     }
 
@@ -307,16 +352,51 @@ impl DisplayInfo for WindowsDisplayInfo {
         // join exact rather than positional. The join key is carried here
         // rather than read back off `MonitorInfo::id`, because the id is no
         // longer `szDevice` and a join on it would find nothing.
-        let live = named_enumeration()?;
-        // Never an error and never a panic: a failure here costs ids,
-        // captions, and proportions, and a monitor with none of them still
-        // draws and still crosses.
-        let (identities, descriptions, failure) = match path_sweep(Describe::Yes) {
-            Ok(sweep) => (Some(sweep.identities), sweep.descriptions, None),
-            Err(reason) => (None, Vec::new(), Some(reason)),
+        //
+        // A sweep that fails **as a whole** — `QueryDisplayConfig` denied
+        // on the lock screen, the secure desktop, or in some remote
+        // sessions; no active path while monitors are enumerated; or a
+        // display set that would not hold still across two attempts — is
+        // an **error** here, not a list of unnamed monitors. The caller
+        // omits a monitor with no id, so "every id `None`" would reach it as
+        // a desk with no screens: an emptied state file and a zero-monitor
+        // `MonitorTopology` to the peer, then the real desk again on
+        // unlock. An error is its documented "nothing new to report", which
+        // keeps the last known list. One monitor the sweep could not name
+        // is still a `None` on a present entry, never an error.
+        let (live, outcome) = until_settled(named_enumeration, |live| {
+            // Read before the sweep, so the store below cannot file this
+            // (slow) sweep as newer than a hot-path refresh that started
+            // after it and finished first.
+            let taken = Instant::now();
+            match checked_sweep(
+                live,
+                || identity_sweep(live, Describe::Yes),
+                || named_enumeration().ok(),
+            ) {
+                Checked::Settled(sweep) => Attempt::Settled(Ok((sweep, taken))),
+                Checked::Failed(reason) => Attempt::Settled(Err((reason, Some(taken)))),
+                Checked::Moved => Attempt::Moved(Err((GEOMETRY_MOVED.to_owned(), None))),
+            }
+        })?;
+        let (sweep, taken) = match outcome {
+            Ok(settled) => settled,
+            Err((reason, taken)) => {
+                // A sweep that failed against this geometry is remembered as
+                // a failure, as the hot path's own would be (fail closed
+                // until a sweep succeeds). One that never settled says
+                // nothing about any geometry and is not filed at all.
+                if let Some(taken) = taken {
+                    self.identities.store(&live, None, taken);
+                }
+                return Err(DisplayError::Unavailable {
+                    reason: format!("could not read the display configuration: {reason}"),
+                });
+            }
         };
-        let ids = self.identities.store(&live, identities, Instant::now());
-        let layout = self.identified(&live, ids, failure.as_deref());
+        let descriptions = sweep.descriptions;
+        let ids = self.identities.store(&live, Some(sweep.identities), taken);
+        let layout = self.identified(&live, ids, None);
 
         let described: Vec<MonitorDescription> = layout
             .into_iter()
@@ -342,8 +422,9 @@ impl DisplayInfo for WindowsDisplayInfo {
         // cadence is the log-per-second the latch exists to prevent.
         //
         // NFR-3 wants every failure visible, and they are different facts:
-        // the sweep would not run, or the sweep ran and named nothing, or
-        // it ran and measured nothing. The latter two are what a broken
+        // the sweep would not run (the error above, which its caller logs),
+        // or the sweep ran and named nothing, or it ran and measured
+        // nothing. The latter two are what a broken
         // join, a wrong `header.size`, or a desk of screens the OS will not
         // describe all look like from outside, and they are otherwise
         // indistinguishable from silence. Two latches rather than one,
@@ -356,20 +437,15 @@ impl DisplayInfo for WindowsDisplayInfo {
         };
         let named_nothing = nothing_at_all(|description| description.label.is_none());
         let measured_nothing = nothing_at_all(|description| description.physical_size.is_none());
-        if let Some(reason) = failure {
-            self.note_label_failure(&reason);
-            self.note_size_failure(&reason);
+        if named_nothing {
+            self.note_label_failure("the display configuration named no monitor at all");
         } else {
-            if named_nothing {
-                self.note_label_failure("the display configuration named no monitor at all");
-            } else {
-                self.note_label_success();
-            }
-            if measured_nothing {
-                self.note_size_failure("no monitor's EDID could be read");
-            } else {
-                self.note_size_success();
-            }
+            self.note_label_success();
+        }
+        if measured_nothing {
+            self.note_size_failure("no monitor's EDID could be read");
+        } else {
+            self.note_size_success();
         }
 
         Ok(described)
@@ -476,6 +552,10 @@ enum Describe {
 
 /// What one [`path_sweep`] learned, keyed by `szDevice`.
 struct PathSweep {
+    /// How many active paths the display configuration reported — what
+    /// tells "the OS described no screen" apart from "the OS described
+    /// screens and named none of them" (see [`identity_sweep`]).
+    active_paths: usize,
     /// Each source's stable id ([`crate::monitor_identity`]); a clone
     /// source's is the smallest of its targets', and a source with any
     /// target that would not answer has none this sweep.
@@ -499,11 +579,18 @@ struct PathSweep {
 /// One response, three readings — the target is asked about exactly once
 /// per path.
 ///
-/// Best effort throughout: a path whose source or target will not answer
+/// Best effort per path: a path whose source or target will not answer
 /// contributes nothing and stops nothing (beyond voiding its source's id,
-/// below). The `Err` case is reserved for a
-/// failure of the *sweep* — the caller logs it once per streak and carries
-/// on with no ids and no descriptions.
+/// below). The `Err` case is reserved for a failure of the *sweep* —
+/// `QueryDisplayConfig` itself refusing, which it is documented to do with
+/// `ERROR_ACCESS_DENIED` when the process has no access to the desktop (the
+/// lock screen, the UAC secure desktop) and in some remote sessions. That
+/// failure costs **every** tier of identity at once, the adapter-path
+/// fallback included, because the adapter is found through the very paths
+/// the query would have returned; there is deliberately no further
+/// fallback, since anything not derived from the connection is the
+/// positional id this module exists to retire. What each caller makes of
+/// it is its own: see `monitor_layout` and `monitor_descriptions`.
 ///
 /// **Cost, measured** with `sweep_cost_on_this_machine` (an ignored
 /// hardware test; Windows 11, one active path, mean of 200 per run, two
@@ -583,9 +670,35 @@ fn path_sweep(describe: Describe) -> Result<PathSweep, String> {
         );
     }
     Ok(PathSweep {
+        active_paths: paths.len(),
         identities: finish_identities(identities),
         descriptions: described,
     })
+}
+
+/// [`path_sweep`], judged as a whole against the enumeration `live` it
+/// will be joined onto.
+///
+/// A sweep that succeeded but reported **no active path at all** while the
+/// geometry enumeration sees monitors has not described this desk — it
+/// would resolve every monitor to `None`, which is the same non-answer as a
+/// sweep that failed, and is treated as one. (No paths with no monitors is
+/// a consistent answer and stands.) One monitor the configuration does not
+/// name is different: that is a fact about the monitor, and stays a `None`
+/// on it.
+fn identity_sweep(
+    live: &[(Option<String>, MonitorRect)],
+    describe: Describe,
+) -> Result<PathSweep, String> {
+    let sweep = path_sweep(describe)?;
+    if sweep.active_paths == 0 && !live.is_empty() {
+        return Err(format!(
+            "the display configuration reported no active paths while {} monitor(s) \
+             are enumerated",
+            live.len()
+        ));
+    }
+    Ok(sweep)
 }
 
 /// The stable id of the connection `path` drives, from its already-fetched
@@ -675,8 +788,10 @@ fn query_display_config()
             return Err(format!("GetDisplayConfigBufferSizes failed: {sized:?}"));
         }
         if path_count == 0 {
-            // No active paths is a legitimate answer (a locked or headless
-            // session), and an empty label set is exactly right for it.
+            // No active paths is a legitimate answer from the OS (a
+            // headless session). Whether it is a usable one depends on what
+            // the geometry enumeration sees beside it, which is
+            // `identity_sweep`'s call, not this one's.
             return Ok((Vec::new(), Vec::new()));
         }
         // Bound before allocating, as everywhere else — *both* buffers, not
