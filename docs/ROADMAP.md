@@ -37,6 +37,10 @@
 > follow-up, a ~72 ms tail in the interactive lane — both listed under the
 > phases that found them.
 >
+> **Open, being fixed:** monitor ids on Windows reshuffled under a lid
+> change and mis-mapped a drawn layout (found 2026-12-01, feature/185;
+> under Phase 8's follow-ups).
+>
 > Keep this marker short: what the current phase is, what is next, what is
 > open. The history of how a phase was built and closed belongs in that
 > phase's own section, and the reasons for the phase order in *Sequencing
@@ -817,6 +821,22 @@ Carried out of the phase, none of them blocking:
 - **Phase 7's follow-ups** (the ~72 ms interactive-lane tail, the logoff
   relaunch, `0x40010004` labelled `crashed=true`) remain open, listed under
   Phase 7.
+- **A defect in the drawn topology's monitor identity, found on hardware
+  2026-12-01 and being fixed in feature/185.** The layout keyed monitors on
+  Windows' `szDevice` (`\\.\DISPLAYn`), an enumeration-order name. On
+  machine B, after a lid or display-set change, the three names permuted
+  (DISPLAY1/2/3 = internal/U2720Q/U3225QE became U2720Q/U3225QE/internal);
+  every id still existed, so the layout silently mapped A's edge onto the
+  laptop panel, and with the lid closed the return edge could vanish. This
+  is a defect in what the soak above signed off: the soak never changed the
+  display set under a *drawn* layout in a way that reordered names. The fix
+  is [ADR 0018](adr/0018-drawn-display-topology.md)'s 2026-12-01 amendment —
+  an id names the physical display connection — with a stable-id check in
+  [SOAK.md](SOAK.md) (2.6) to close it on hardware. A layout is redrawn
+  once after upgrading, and both machines must be upgraded together (no
+  protocol bump). Open follow-up: whether derivation should suppress spans
+  onto peer monitors the peer does not report; today only a warning marks a
+  crossing with no way back.
 
 ### How the phase was built
 
