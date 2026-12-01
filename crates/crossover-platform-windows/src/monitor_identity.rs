@@ -182,7 +182,31 @@ fn hashed(input: &str) -> String {
     id
 }
 
-/// Record that the source `device` drives a target identified as `id`.
+/// What one sweep learned about one target's identity.
+///
+/// Three outcomes rather than an `Option`, because "nothing names this
+/// connection" and "the OS did not answer this time" are different facts
+/// with different consequences for a source that drives several targets
+/// (see [`record_identity`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetIdentity {
+    /// The target resolved to this stable id.
+    Named(String),
+    /// The OS answered, and nothing it said names the connection — a
+    /// **stable** property of this kind of display, the same next sweep.
+    Unnamed,
+    /// A request about the target **failed** — a transient event, which
+    /// may go the other way next sweep.
+    Unanswered,
+}
+
+/// Every source's identity as one sweep is gathering it, keyed by
+/// `szDevice`. `None` marks a source [`record_identity`] has voided for the
+/// sweep; [`finish_identities`] turns it into the sweep's answer.
+pub type PendingIdentities = BTreeMap<String, Option<String>>;
+
+/// Record that the source `device` drives a target whose identity is
+/// `identity`.
 ///
 /// A source can drive several targets at once (clone mode), and the model
 /// has one rectangle for it, so several ids have to become one — and
@@ -190,14 +214,44 @@ fn hashed(input: &str) -> String {
 /// enumeration order would read as a different monitor. The
 /// **lexicographically smallest** wins: a rule that depends only on the set
 /// of connections, never on the order the OS listed them in.
-pub fn record_identity(ids: &mut BTreeMap<String, String>, device: String, id: String) {
-    match ids.get_mut(&device) {
-        Some(held) if id < *held => *held = id,
-        Some(_) => {}
-        None => {
-            ids.insert(device, id);
+///
+/// That rule is only as stable as the set it is applied to, so a target
+/// that was [`TargetIdentity::Unanswered`] **voids the source for the
+/// whole sweep**, whatever its other targets said. Otherwise a transient
+/// failure on the target that holds the smallest id would hand the source
+/// another target's id for one sweep — a different monitor, as far as a
+/// layout can tell — and back again on the next. No id for one sweep is an
+/// observable gap; a flipped id is a confident wrong answer.
+/// [`TargetIdentity::Unnamed`] does not void: it is the same every sweep,
+/// so leaving it out of the set cannot make the choice flip.
+pub fn record_identity(ids: &mut PendingIdentities, device: String, identity: TargetIdentity) {
+    match identity {
+        TargetIdentity::Unnamed => {}
+        TargetIdentity::Unanswered => {
+            ids.insert(device, None);
         }
+        TargetIdentity::Named(id) => match ids.get_mut(&device) {
+            // Voided this sweep: stays voided.
+            Some(None) => {}
+            Some(Some(held)) => {
+                if id < *held {
+                    *held = id;
+                }
+            }
+            None => {
+                ids.insert(device, Some(id));
+            }
+        },
     }
+}
+
+/// The sweep's `szDevice → stable id` map: every source that resolved, and
+/// none that [`record_identity`] voided.
+#[must_use]
+pub fn finish_identities(ids: PendingIdentities) -> BTreeMap<String, String> {
+    ids.into_iter()
+        .filter_map(|(device, id)| Some((device, id?)))
+        .collect()
 }
 
 /// How long a cached identity map is trusted with nothing else changing.
@@ -357,8 +411,8 @@ mod tests {
     use crossover_topology::{MAX_MONITOR_ID_BYTES, validate_monitor_id};
 
     use super::{
-        HASH_PREFIX, IdentityCache, MAX_ID_BYTES, adapter_target_id, canonical_monitor_id,
-        record_identity,
+        HASH_PREFIX, IdentityCache, MAX_ID_BYTES, PendingIdentities, TargetIdentity,
+        adapter_target_id, canonical_monitor_id, finish_identities, record_identity,
     };
 
     const PATH: &str =
@@ -492,6 +546,10 @@ mod tests {
         );
     }
 
+    fn named(id: &str) -> TargetIdentity {
+        TargetIdentity::Named(id.to_owned())
+    }
+
     /// Clone mode: the smallest id wins, whatever order the targets came in.
     #[test]
     fn a_cloned_source_takes_the_smallest_id_in_any_order() {
@@ -500,14 +558,51 @@ mod tests {
             ["C#3", "B#2", "A#1"],
             ["A#1", "C#3", "B#2"],
         ] {
-            let mut ids = BTreeMap::new();
+            let mut ids = PendingIdentities::new();
             for id in order {
-                record_identity(&mut ids, r"\\.\DISPLAY1".to_owned(), id.to_owned());
+                record_identity(&mut ids, r"\\.\DISPLAY1".to_owned(), named(id));
             }
-            record_identity(&mut ids, r"\\.\DISPLAY2".to_owned(), "Z#9".to_owned());
+            record_identity(&mut ids, r"\\.\DISPLAY2".to_owned(), named("Z#9"));
+            let ids = finish_identities(ids);
             assert_eq!(ids[r"\\.\DISPLAY1"], "A#1", "{order:?}");
             assert_eq!(ids[r"\\.\DISPLAY2"], "Z#9");
         }
+    }
+
+    /// Clone mode with one target failing to answer: the source has **no**
+    /// id this sweep — never the id of whichever target did answer, which
+    /// would be another monitor's for one sweep — wherever in the order the
+    /// failure falls. Other sources are untouched.
+    #[test]
+    fn an_unanswered_target_voids_its_source_for_the_sweep() {
+        for order in [
+            [TargetIdentity::Unanswered, named("B#2"), named("C#3")],
+            [named("B#2"), TargetIdentity::Unanswered, named("C#3")],
+            [named("C#3"), named("B#2"), TargetIdentity::Unanswered],
+        ] {
+            let mut ids = PendingIdentities::new();
+            for identity in order.clone() {
+                record_identity(&mut ids, r"\\.\DISPLAY1".to_owned(), identity);
+            }
+            record_identity(&mut ids, r"\\.\DISPLAY2".to_owned(), named("Z#9"));
+            let ids = finish_identities(ids);
+            assert!(!ids.contains_key(r"\\.\DISPLAY1"), "{order:?}");
+            assert_eq!(ids[r"\\.\DISPLAY2"], "Z#9");
+        }
+    }
+
+    /// A target nothing names is the same every sweep, so it cannot make
+    /// the smallest-id choice flip and does not void its source; alone, it
+    /// leaves the source unnamed.
+    #[test]
+    fn an_unnamed_target_neither_voids_nor_names_its_source() {
+        let mut ids = PendingIdentities::new();
+        record_identity(&mut ids, "D1".to_owned(), TargetIdentity::Unnamed);
+        record_identity(&mut ids, "D1".to_owned(), named("B#2"));
+        record_identity(&mut ids, "D2".to_owned(), TargetIdentity::Unnamed);
+        let ids = finish_identities(ids);
+        assert_eq!(ids.get("D1").map(String::as_str), Some("B#2"));
+        assert!(!ids.contains_key("D2"));
     }
 
     fn rect(left: i32) -> MonitorRect {

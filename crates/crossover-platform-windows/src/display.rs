@@ -94,7 +94,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR};
 
 use crate::monitor_identity::{
-    IdentityCache, adapter_target_id, canonical_monitor_id, record_identity,
+    IdentityCache, PendingIdentities, TargetIdentity, adapter_target_id, canonical_monitor_id,
+    finish_identities, record_identity,
 };
 
 /// Win32 [`DisplayInfo`].
@@ -476,7 +477,8 @@ enum Describe {
 /// What one [`path_sweep`] learned, keyed by `szDevice`.
 struct PathSweep {
     /// Each source's stable id ([`crate::monitor_identity`]); a clone
-    /// source's is the smallest of its targets'.
+    /// source's is the smallest of its targets', and a source with any
+    /// target that would not answer has none this sweep.
     identities: BTreeMap<String, String>,
     /// Each source's label and panel size; empty for [`Describe::No`].
     descriptions: Vec<(String, PathDescription)>,
@@ -498,7 +500,8 @@ struct PathSweep {
 /// per path.
 ///
 /// Best effort throughout: a path whose source or target will not answer
-/// contributes nothing and stops nothing. The `Err` case is reserved for a
+/// contributes nothing and stops nothing (beyond voiding its source's id,
+/// below). The `Err` case is reserved for a
 /// failure of the *sweep* — the caller logs it once per streak and carries
 /// on with no ids and no descriptions.
 ///
@@ -520,7 +523,9 @@ struct PathSweep {
 /// targets' ids ([`crate::monitor_identity::record_identity`]) — a choice
 /// that depends only on which connections exist, never on the order the OS
 /// lists them, so it cannot flip between sweeps. That is why every target
-/// is asked even when the description is already complete.
+/// is asked even when the description is already complete, and why a
+/// target whose request **fails** voids the source's id for the sweep
+/// rather than letting another target's id stand in for one sweep.
 ///
 /// For the **description**:
 ///
@@ -542,16 +547,18 @@ struct PathSweep {
 fn path_sweep(describe: Describe) -> Result<PathSweep, String> {
     let (paths, _modes) = query_display_config()?;
 
-    let mut identities = BTreeMap::new();
+    let mut identities = PendingIdentities::new();
     let mut described: Vec<(String, PathDescription)> = Vec::new();
     for path in &paths {
         let Some(device) = source_device_name(path) else {
             continue;
         };
         let target = target_device_name(path);
-        if let Some(id) = path_identity(path, target.as_ref()) {
-            record_identity(&mut identities, device.clone(), id);
-        }
+        record_identity(
+            &mut identities,
+            device.clone(),
+            path_identity(path, target.as_ref()),
+        );
         if describe == Describe::No {
             continue;
         }
@@ -576,13 +583,13 @@ fn path_sweep(describe: Describe) -> Result<PathSweep, String> {
         );
     }
     Ok(PathSweep {
-        identities,
+        identities: finish_identities(identities),
         descriptions: described,
     })
 }
 
 /// The stable id of the connection `path` drives, from its already-fetched
-/// `target` answer, or `None` where nothing names it.
+/// `target` answer (`None` if that request failed).
 ///
 /// The tiers [`crate::monitor_identity`] defines, in order:
 ///
@@ -591,30 +598,44 @@ fn path_sweep(describe: Describe) -> Result<PathSweep, String> {
 /// 2. Where that path is **empty** — a remote session's screen, some
 ///    virtual machines' — the adapter's device path plus the target's id on
 ///    that adapter ([`adapter_target_id`]).
-/// 3. Otherwise `None`. In particular a target request that **failed** is
-///    `None`, not tier 2: an empty path is a stable property of a kind of
-///    display, a failed request is a transient event, and letting a
-///    transient event pick a different tier would hand the same monitor a
-///    different id for one sweep. And never `szDevice`, whose number is
-///    exactly what changes when the display set does.
+/// 3. Otherwise [`TargetIdentity::Unnamed`] — the OS answered, and nothing
+///    it said names the connection.
+///
+/// A request that **failed** — the target request, or tier 2's adapter
+/// request — is [`TargetIdentity::Unanswered`], never a fall to the next
+/// tier: an empty path is a stable property of a kind of display, a failed
+/// request is a transient event, and letting a transient event pick a
+/// different tier would hand the same monitor a different id for one
+/// sweep. And never `szDevice`, whose number is exactly what changes when
+/// the display set does.
 fn path_identity(
     path: &DISPLAYCONFIG_PATH_INFO,
     target: Option<&DISPLAYCONFIG_TARGET_DEVICE_NAME>,
-) -> Option<String> {
-    let target = target?;
-    match wide_string(&target.monitorDevicePath) {
+) -> TargetIdentity {
+    let Some(target) = target else {
+        return TargetIdentity::Unanswered;
+    };
+    let id = match wide_string(&target.monitorDevicePath) {
         Some(device_path) => canonical_monitor_id(&device_path),
-        None => adapter_target_id(&adapter_device_path(path)?, path.targetInfo.id),
-    }
+        None => match adapter_device_path(path) {
+            Err(()) => return TargetIdentity::Unanswered,
+            Ok(adapter) => {
+                adapter.and_then(|adapter| adapter_target_id(&adapter, path.targetInfo.id))
+            }
+        },
+    };
+    id.map_or(TargetIdentity::Unnamed, TargetIdentity::Named)
 }
 
 /// The device path of the adapter `path`'s target hangs off
-/// (`\\?\PCI#VEN_10DE&...`), or `None` where the OS will not say.
-fn adapter_device_path(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+/// (`\\?\PCI#VEN_10DE&...`): `Ok(None)` where the OS answered with an empty
+/// one, `Err` where the request itself failed — the distinction
+/// [`path_identity`] needs between "nothing names it" and "not this time".
+fn adapter_device_path(path: &DISPLAYCONFIG_PATH_INFO) -> Result<Option<String>, ()> {
     let mut request = DISPLAYCONFIG_ADAPTER_NAME {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
-            size: u32::try_from(size_of::<DISPLAYCONFIG_ADAPTER_NAME>()).ok()?,
+            size: u32::try_from(size_of::<DISPLAYCONFIG_ADAPTER_NAME>()).map_err(|_| ())?,
             adapterId: path.targetInfo.adapterId,
             // Unused by this request type, which names the adapter alone.
             id: 0,
@@ -626,9 +647,9 @@ fn adapter_device_path(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     // passed, and `request` a live local for the whole call.
     let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut request).cast()) };
     if status != 0 {
-        return None;
+        return Err(());
     }
-    wide_string(&request.adapterDevicePath)
+    Ok(wide_string(&request.adapterDevicePath))
 }
 
 /// The active display paths, sized and fetched with the documented retry.
