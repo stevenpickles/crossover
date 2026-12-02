@@ -224,6 +224,35 @@ Fix (feature/187), within the responsibilities above:
   departing, and the service is not stopping. The logoff and shutdown guards
   above are what keep that relaunch out of a real restart.
 
+**Accepted limitation (2026-12-01 review).** Suppose another application
+holds a shutdown ("This app is preventing shutdown") for longer than the
+5 s settle window, and the worker has already received `WM_ENDSESSION`
+(`TRUE`) and exited with 75. The supervisor then sees exactly the state a
+cancelled shutdown passes through: the session is active, not departing,
+and the service is not stopping. So it relaunches the worker, and then the
+user forces the shutdown. A slow ordinary logoff, with other applications
+taking more than 5 s to close, can do the same. Whether this happens at all
+depends on when Windows sends `WM_ENDSESSION` (`TRUE`) relative to the
+user's choice on that screen, which has not been verified.
+
+This is accepted rather than redesigned, because nothing is left broken:
+
+- The relaunched worker answers end-of-session itself, so it cannot block
+  the shutdown or bring back the original symptom.
+- The peer releases everything on disconnect, so no key or button is left
+  held.
+- The logoff or preshutdown, when it arrives, stops the worker with its
+  grace.
+
+The alternative, never relaunching after a session-end exit, brings back
+the worse bug: no worker for the rest of a session whose shutdown was
+cancelled.
+
+The hardware check that settles it: hold a shutdown with unsaved Notepad
+text for 10 s, then choose "Shut down anyway". In the service log, look for
+a `launched worker in user session` line between the worker's session-end
+exit and `service stop requested control=Preshutdown`.
+
 The service's inputs are still only OS session state and its child's exit
 code, and the decisions stay in the pure `WorkerSupervisor`. The
 minimal-service invariant is unchanged: `crossover-svc` gains no

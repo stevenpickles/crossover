@@ -212,9 +212,13 @@ pub struct WorkerSupervisor {
     /// The session the OS last said is logging off, until it reports a logon
     /// to it or a probe finds no session or a different one. A probe that
     /// still finds a user token in this session is not believed (see the
-    /// module docs). One slot is enough: only the console session is
-    /// supervised, and a probe moving off it clears the mark, so neither a
-    /// second logoff nor a dropped logon notification can strand it.
+    /// module docs). A single slot: a probe moving off the session clears it,
+    /// so a dropped logon notification cannot strand it. But in a multi-user
+    /// shutdown a second user's logoff overwrites the first user's mark, and
+    /// a probe still answering for the first session is then believed again.
+    /// That gap is bounded — it lasts until the probe moves off, the logoff
+    /// completes, or preshutdown stops supervision — and it existed before
+    /// the mark did.
     departing_session: Option<SessionId>,
     /// Set when `poll` emitted [`WorkerAction::StopWorker`] for a reason other
     /// than a service stop (logoff, or a session switch). The exit that follows
@@ -323,6 +327,20 @@ impl WorkerSupervisor {
             // which the logoff or shutdown that usually caused this arrives
             // and leaves no session to launch into (or stops the service).
             // If none comes — a cancelled shutdown — relaunch.
+            //
+            // Accepted limitation (feature/187 review, ADR 0011's 2026-12-01
+            // addendum): another application holding the shutdown for longer
+            // than the settle window looks exactly like a cancelled one (the
+            // session is active, not departing, and the service is not
+            // stopping), so the worker is relaunched and then the user forces
+            // the shutdown. A slow ordinary logoff, with other applications
+            // taking more than the settle window to close, can do the same.
+            // This is accepted because the relaunched worker answers
+            // end-of-session itself and cannot block the shutdown. The peer
+            // releases on disconnect, and the logoff or preshutdown stops the
+            // worker with its grace when it arrives. Never relaunching after a
+            // session-end exit would bring back the worse bug: no worker at
+            // all after a cancelled shutdown.
             WorkerExit::TerminatedBySystem | WorkerExit::SessionEnded => {
                 self.worker = Worker::Backoff {
                     resume_at_ms: now_ms.saturating_add(self.config.system_termination_settle_ms),
@@ -424,6 +442,9 @@ impl WorkerSupervisor {
                 };
                 WorkerAction::Launch(session)
             }
+            // Also the end of a session-end exit's settle window, which can
+            // relaunch into a shutdown still held by another application —
+            // the accepted limitation noted in `note_worker_exited`.
             Worker::Backoff { resume_at_ms } => {
                 if now_ms >= resume_at_ms {
                     self.worker = Worker::Running {
