@@ -1,5 +1,5 @@
-//! System power transitions: "this machine just woke up"
-//! (docs/ARCHITECTURE.md §4, §5.3).
+//! System power transitions: "this machine just woke up" and "this machine
+//! is about to sleep" (docs/ARCHITECTURE.md §4, §5.3).
 //!
 //! This trait exists because of a reconnect that took 15–30 s after a
 //! laptop woke from sleep (hardware check, 2026-12-01). Nothing else the
@@ -15,17 +15,23 @@
 //! (`crossover_core::resume`); this module only carries the fact across the
 //! platform boundary.
 //!
-//! Deliberately **resume only**. Suspend is not reported: there is nothing
-//! useful to do at suspend — the process is about to stop running, and a
-//! polite close sent then races the network going down — and a signal
-//! nobody acts on is surface without value.
+//! **Suspend is reported too** ([`SystemResumeSource::subscribe_suspend`]),
+//! for the mirror-image fault (hardware check, 2026-12-01, feature/193): a
+//! controlled machine put to sleep gives its peer no notice, so the
+//! controller's cursor stayed parked on a sleeping screen until the
+//! controller's own keepalive gave up 15 s later. Ending the session at
+//! suspend lets the peer see a clean close at once. It is a race against
+//! the power transition and may lose — the keepalive remains the backstop —
+//! but when it wins, the user gets their cursor back immediately.
 
-/// Callback invoked once per system resume.
+/// Callback invoked once per reported power transition (a resume, or for a
+/// suspend subscription, a suspend).
 ///
-/// Carries no data: "the system resumed" is the whole message.
+/// Carries no data: which subscription it was handed to says which
+/// transition happened, and that is the whole message.
 pub type ResumeListener = Box<dyn Fn() + Send + Sync>;
 
-/// A live resume subscription. Dropping it unsubscribes; after the drop
+/// A live resume (or suspend) subscription. Dropping it unsubscribes; after the drop
 /// returns, the listener is not invoked again.
 ///
 /// A trait object rather than a concrete type so each platform can hold
@@ -52,7 +58,8 @@ pub struct ResumeSubscribeError {
 }
 
 /// Tells the application when the system has resumed from sleep or
-/// hibernation.
+/// hibernation, and — where the platform can say — when it is about to
+/// suspend.
 ///
 /// Contract:
 ///
@@ -64,6 +71,12 @@ pub struct ResumeSubscribeError {
 ///   session), never correctness, so implementations must not invent
 ///   resumes to be safe.
 /// - Must not panic, in `subscribe` or in delivery.
+///
+/// The same contract holds for suspends delivered through
+/// [`Self::subscribe_suspend`], with one addition: the listener runs while
+/// the OS is waiting to put the machine to sleep, so it must do no more
+/// than signal. The work it starts happens elsewhere, and the OS does not
+/// wait for it.
 pub trait SystemResumeSource: std::fmt::Debug + Send + Sync {
     /// Start delivering resumes to `listener` until the returned
     /// subscription is dropped.
@@ -75,10 +88,32 @@ pub trait SystemResumeSource: std::fmt::Debug + Send + Sync {
         &self,
         listener: ResumeListener,
     ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError>;
+
+    /// Start delivering "the system is about to suspend" to `listener`
+    /// until the returned subscription is dropped — at most once per
+    /// suspend, on an arbitrary thread, under the same no-blocking,
+    /// no-panic rules as [`Self::subscribe`].
+    ///
+    /// The default reports nothing: a platform that cannot see a suspend
+    /// coming leaves the peer to notice by keepalive, exactly as before
+    /// suspend notification existed. Implementations must not guess one —
+    /// a reported suspend ends every session, so a false one is a dropped
+    /// connection the user did not ask for.
+    ///
+    /// # Errors
+    ///
+    /// [`ResumeSubscribeError`] if the OS refused the registration.
+    fn subscribe_suspend(
+        &self,
+        listener: ResumeListener,
+    ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
+        drop(listener);
+        Ok(Box::new(NoResumeSubscription))
+    }
 }
 
 /// A [`SystemResumeSource`] for platforms with no implementation yet: it
-/// accepts the subscription and never reports a resume.
+/// accepts the subscriptions and never reports a resume or a suspend.
 ///
 /// Silence is the honest answer here — the run behaves exactly as it did
 /// before resume notification existed, and keeping it in this crate means
@@ -111,7 +146,14 @@ mod tests {
                 seen.fetch_add(1, Ordering::Relaxed);
             }))
             .expect("the fallback never refuses");
+        let seen = Arc::clone(&calls);
+        let suspend = NoResumeSource
+            .subscribe_suspend(Box::new(move || {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }))
+            .expect("the fallback never refuses");
         drop(subscription);
+        drop(suspend);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }
