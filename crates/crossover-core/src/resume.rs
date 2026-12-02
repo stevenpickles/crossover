@@ -194,6 +194,40 @@ impl ResumeWatch {
             std::future::pending::<()>().await;
         }
     }
+
+    /// Complete at the next power transition this watch has not yet seen,
+    /// saying which — for a holder that acts on both from one `select!`
+    /// branch. Pends forever once every notifier is gone.
+    ///
+    /// Cancel-safe, like the two it combines. When a resume and a suspend
+    /// are both unseen, the **resume wins and the suspend is discarded**:
+    /// the counters carry no order, and a holder that finds the machine
+    /// already awake must not end a session for a sleep that is over.
+    pub async fn transition(&mut self) -> PowerTransition {
+        // Both senders live in one notifier, so either channel closing
+        // means no transition of either kind can follow.
+        let open = tokio::select! {
+            biased;
+            changed = self.generation.changed() => changed.map(|()| PowerTransition::Resumed),
+            changed = self.suspends.changed() => changed.map(|()| PowerTransition::Suspending),
+        };
+        let Ok(transition) = open else {
+            return std::future::pending().await;
+        };
+        if transition == PowerTransition::Resumed {
+            self.suspends.borrow_and_update();
+        }
+        transition
+    }
+}
+
+/// Which way the system went, as [`ResumeWatch::transition`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerTransition {
+    /// The system resumed from sleep or hibernation.
+    Resumed,
+    /// The system is about to suspend.
+    Suspending,
 }
 
 /// The log line every wake earns, written from async code: once per resume
@@ -370,6 +404,29 @@ mod tests {
         notifier.notify();
         assert!(timeout(QUIET, second.suspending()).await.is_err());
         assert!(fires(&mut second).await);
+    }
+
+    /// The combined view reports each transition, and a machine found
+    /// already awake does not act on the sleep that preceded the wake.
+    #[tokio::test(start_paused = true)]
+    async fn a_transition_reports_which_and_a_resume_discards_an_unseen_suspend() {
+        use super::PowerTransition;
+        let notifier = ResumeNotifier::new();
+        let mut watch = notifier.watch();
+        notifier.notify_suspend();
+        assert_eq!(watch.transition().await, PowerTransition::Suspending);
+        notifier.notify();
+        assert_eq!(watch.transition().await, PowerTransition::Resumed);
+
+        notifier.notify_suspend();
+        notifier.notify();
+        assert_eq!(watch.transition().await, PowerTransition::Resumed);
+        assert!(timeout(QUIET, watch.transition()).await.is_err());
+        assert!(
+            timeout(QUIET, ResumeWatch::never().transition())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]
