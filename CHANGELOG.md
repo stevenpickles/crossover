@@ -24,7 +24,7 @@ Builds that are not tagged releases identify themselves as such —
   worker releases held input on both machines and exits cleanly. The
   service now stops supervising at preshutdown and treats a session that
   is logging off as gone. Before this, it could relaunch the worker into
-  a restart six seconds in. See the 2026-12-02 addenda to ADRs 0007 and
+  a restart six seconds in. See the 2026-12-01 addenda to ADRs 0007 and
   0011.
 - **A drawn layout no longer mis-maps onto the wrong monitor when Windows
   reorders its displays.** Monitors were identified by Windows' `\\.\DISPLAYn`

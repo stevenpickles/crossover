@@ -185,7 +185,7 @@ control fired), and session-change notifications with the probed result.
 `crossover service install` and `crossover service status` now print the log
 path so it is discoverable without reading this ADR.
 
-## Addendum: system shutdown and logoff notifications (2026-12-02)
+## Addendum: system shutdown and logoff notifications (2026-12-01)
 
 A hardware check on 2026-12-01 found the service relaunching the worker six
 seconds into a restart. Windows ended the worker as the session logged off
@@ -203,17 +203,26 @@ Fix (feature/187), within the responsibilities above:
   `StopReason::SystemShutdown`: from that point nothing is launched or
   relaunched, a still-running worker gets a short grace (3 s) to exit by
   itself before it is terminated, and the service reports `STOP_PENDING`
-  with a wait hint inside the preshutdown timeout. A plain stop
+  with a wait hint inside the preshutdown timeout. A logoff stop gets the
+  same grace; the wait ends as soon as the worker is gone. A plain stop
   (`ServiceStopping`) still terminates the worker at once.
 - **`WTS_SESSION_LOGON` / `WTS_SESSION_LOGOFF` are decoded with their session
   ids** and passed to the supervisor. Once a session is logging off it counts
-  as absent until a logon to it, even if the token probe still finds the
-  user. This also covers ordinary logoff, where the settle window was the
-  only guard before.
-- The worker exits with success when its own session ends (its capture
-  window handles `WM_ENDSESSION`; see ADR 0007's 2026-12-02 addendum). The
-  supervisor already reads a clean exit as an intentional quit, with no
-  relaunch until the next logon.
+  as absent, even if the token probe still finds the user, until a logon to
+  it or a probe that finds no session or a different one (so a dropped
+  logon notification cannot mask a reused id forever). This also covers
+  ordinary logoff, where the settle window was the only guard before.
+- When its own session ends, the worker exits with a dedicated code, **75**
+  (`WorkerExit::SESSION_ENDED`, `EX_TEMPFAIL`). Its capture window handles
+  `WM_ENDSESSION`; see ADR 0007's 2026-12-01 addendum. The code is not 0 on
+  purpose. A shutdown can still be cancelled after the worker has gone:
+  another application holds it and the user clicks Cancel. A clean exit is
+  read as a deliberate quit and is not relaunched until the next logon, so
+  that would leave the worker down for the rest of the session. The
+  supervisor handles 75 like a system termination instead. It waits out the
+  settle window and relaunches only if the session is still active, not
+  departing, and the service is not stopping. The logoff and shutdown guards
+  above are what keep that relaunch out of a real restart.
 
 The service's inputs are still only OS session state and its child's exit
 code, and the decisions stay in the pure `WorkerSupervisor`. The
