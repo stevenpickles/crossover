@@ -135,6 +135,27 @@ pub(crate) fn begin() -> bool {
     PROCESS.begin()
 }
 
+/// Whether this process's own Windows session is logging off, as part of a
+/// shutdown or restart or not (`SM_SHUTTINGDOWN`). Only meaningful in the
+/// user's session: it is documented for the caller's *current* session, so
+/// the service, in session 0, cannot ask it about the user's. Not documented,
+/// and unverified until a hardware check: its value while Windows shows
+/// "apps are preventing shutdown", and that it clears after Cancel.
+#[cfg(windows)]
+#[must_use]
+pub fn session_is_logging_off() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    // SAFETY: GetSystemMetrics takes a plain index and has no preconditions.
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+/// Never, off Windows: the notion is Windows' own.
+#[cfg(not(windows))]
+#[must_use]
+pub fn session_is_logging_off() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -149,6 +170,12 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
         });
         (calls, listener)
+    }
+
+    /// A smoke test: the session running the tests is not logging off.
+    #[test]
+    fn an_ordinary_session_is_not_logging_off() {
+        assert!(!super::session_is_logging_off());
     }
 
     #[test]

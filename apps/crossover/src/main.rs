@@ -11,6 +11,7 @@ mod commands;
 mod config;
 mod console;
 mod logging;
+mod logoff_wait;
 mod paths;
 mod storage;
 mod topology_state;
@@ -409,6 +410,9 @@ fn dispatch_peers(action: Option<PeersAction>) -> anyhow::Result<()> {
 async fn dispatch(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Run(args) => {
+            // First of all: nothing is read, opened or connected while the
+            // Windows session is logging off (feature/196).
+            logoff_wait::wait_while_logging_off().await;
             // Captured *before* the read below, not lazily inside
             // `commands::apply_config_changes` once its task first polls —
             // which can be well after this point, since identity, trust
