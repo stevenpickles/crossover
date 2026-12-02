@@ -16,6 +16,14 @@ Builds that are not tagged releases identify themselves as such —
 
 ### Fixed
 
+- **Reconnecting after a laptop wakes from sleep no longer takes 15–30 s.**
+  The machine that dials out held its dead session until its keepalive gave
+  up, and attempts made while its network was still coming back pushed the
+  retry delay toward 30 s. Now, on wake, either machine ends the session it
+  was holding (releasing any held input, as for any disconnect) and the
+  dialer reconnects at once; while it waits, its local network link coming
+  up also triggers an immediate retry. The log says `system resumed; ending
+  the suspect session and reconnecting now`. Windows only for now.
 - **A drawn layout no longer mis-maps onto the wrong monitor when Windows
   reorders its displays.** Monitors were identified by Windows' `\\.\DISPLAYn`
   names, which are assigned in enumeration order. After a lid or

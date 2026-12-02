@@ -849,6 +849,7 @@ Carried out of the phase, none of them blocking:
     and attempts made while its network is still down grow the backoff
     toward 30 s. Likely fix: on resume, drop the session and reset the
     backoff. B's log around a wake would confirm which half dominates.
+    Fixed in feature/186 (2026-12-02); awaiting hardware confirmation.
   - **The input-capture window briefly blocks Windows shutdown.** The
     hidden `crossover-input-capture` window
     (`crossover-platform-windows/src/capture.rs`) handles no
