@@ -286,15 +286,34 @@ pub enum WinEnd {
     Linger,
 }
 
-/// Decide [`WinEnd`] for one Windows key at teardown. `hook_down` is
-/// whether the hook believes the key physically held (possibly stale),
-/// `seeded` whether that hold dates from before capture (its press seen by
-/// the OS), and `locking` whether capture is ending because of Win+L — the
-/// machine is locking, the release will be made on the secure desktop, and
-/// the desktop being left is not touched.
+/// What capture knows about one Windows key as it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldWin {
+    /// Whether the hook believes the key physically held (possibly stale).
+    pub hook_down: bool,
+    /// Whether that hold dates from before capture (its press seen by the
+    /// OS).
+    pub seeded: bool,
+    /// Whether an earlier repair of the key was refused (see [`seed_win`]).
+    pub untrusted: bool,
+}
+
+/// Decide [`WinEnd`] for one Windows key at teardown (`key`, see
+/// [`HeldWin`]), given whether capture is ending because of
+/// Win+L — the machine is locking, the release will be made on the secure
+/// desktop, and the desktop being left is not touched.
+///
+/// An untrusted key gets nothing: a refused repair may have left the OS
+/// believing it down, and the user's next physical release is what
+/// corrects that. Lingering would swallow it.
 #[must_use]
-pub fn win_end_at_teardown(hook_down: bool, seeded: bool, locking: bool) -> WinEnd {
-    match (hook_down && !locking, seeded) {
+pub fn win_end_at_teardown(key: HeldWin, locking: bool) -> WinEnd {
+    let HeldWin {
+        hook_down,
+        seeded,
+        untrusted,
+    } = key;
+    match (hook_down && !locking && !untrusted, seeded) {
         (false, _) => WinEnd::Nothing,
         (true, true) => WinEnd::Mask,
         (true, false) => WinEnd::Linger,
@@ -363,16 +382,38 @@ mod tests {
     #[test]
     fn teardown_never_presses_win_and_lingers_only_for_a_swallowed_press() {
         use WinEnd::{Linger, Mask, Nothing};
+        // Arguments: (hook_down, seeded, untrusted), locking.
         // Up: nothing to do.
-        assert_eq!(win_end_at_teardown(false, false, false), Nothing);
-        assert_eq!(win_end_at_teardown(false, true, false), Nothing);
+        assert_eq!(end((false, false, false), false), Nothing);
+        assert_eq!(end((false, true, false), false), Nothing);
         // Pressed during capture: the OS never saw it — linger.
-        assert_eq!(win_end_at_teardown(true, false, false), Linger);
+        assert_eq!(end((true, false, false), false), Linger);
         // Held since before capture: the OS has it down already.
-        assert_eq!(win_end_at_teardown(true, true, false), Mask);
+        assert_eq!(end((true, true, false), false), Mask);
         // Locking: the release happens on the secure desktop.
-        assert_eq!(win_end_at_teardown(true, false, true), Nothing);
-        assert_eq!(win_end_at_teardown(true, true, true), Nothing);
+        assert_eq!(end((true, false, false), true), Nothing);
+        assert_eq!(end((true, true, false), true), Nothing);
+    }
+
+    fn end((hook_down, seeded, untrusted): (bool, bool, bool), locking: bool) -> WinEnd {
+        win_end_at_teardown(
+            HeldWin {
+                hook_down,
+                seeded,
+                untrusted,
+            },
+            locking,
+        )
+    }
+
+    #[test]
+    fn a_key_whose_repair_was_refused_is_left_to_its_release() {
+        use WinEnd::Nothing;
+        // A seeded Win released during capture, its repair refused (the OS
+        // may still believe it down), then pressed again: lingering would
+        // swallow the physical release that corrects the OS.
+        assert_eq!(end((true, false, true), false), Nothing);
+        assert_eq!(end((true, true, true), false), Nothing);
     }
 
     #[test]

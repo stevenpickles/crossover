@@ -426,15 +426,26 @@ fn end_held_wins() -> bool {
     let locking = LOCK_CHORD.load(Ordering::Relaxed);
     let mut mask = false;
     let mut linger = false;
-    for (down, seeded, lingering) in [
-        (&LEFT_WIN_DOWN, &LEFT_WIN_SEEDED, &LINGER_LWIN),
-        (&RIGHT_WIN_DOWN, &RIGHT_WIN_SEEDED, &LINGER_RWIN),
+    for (down, seeded, untrusted, lingering) in [
+        (
+            &LEFT_WIN_DOWN,
+            &LEFT_WIN_SEEDED,
+            &LWIN_UNTRUSTED,
+            &LINGER_LWIN,
+        ),
+        (
+            &RIGHT_WIN_DOWN,
+            &RIGHT_WIN_SEEDED,
+            &RWIN_UNTRUSTED,
+            &LINGER_RWIN,
+        ),
     ] {
-        match reserved_chord::win_end_at_teardown(
-            down.load(Ordering::Relaxed),
-            seeded.load(Ordering::Relaxed),
-            locking,
-        ) {
+        let key = reserved_chord::HeldWin {
+            hook_down: down.load(Ordering::Relaxed),
+            seeded: seeded.load(Ordering::Relaxed),
+            untrusted: untrusted.load(Ordering::Relaxed),
+        };
+        match reserved_chord::win_end_at_teardown(key, locking) {
             WinEnd::Nothing => {}
             WinEnd::Mask => mask = true,
             WinEnd::Linger => {
@@ -1262,9 +1273,15 @@ impl Pump {
             unsafe {
                 let _ = UnhookWindowsHookEx(hook);
             }
-            if !self.owns_capture {
-                PUMP_HWND.store(0, Ordering::Relaxed);
-            }
+            // Clear the wake target only if it is still ours: another
+            // instance may have installed capture since, and zeroing its
+            // handle would leave its swallowed keys never forwarded.
+            let _ = PUMP_HWND.compare_exchange(
+                self.hwnd.0 as isize,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -1682,7 +1699,11 @@ mod tests {
         AbsoluteTracker, HookVerdict, RawKey, RawMouseReport, ScreenExtents, WindowsInputCapture,
         hook_lost, hook_verdict, is_our_injection, translate_key, translate_raw_mouse,
     };
+    use super::{
+        LEFT_WIN_DOWN, LEFT_WIN_SEEDED, LINGER_BOUND_MS, LINGER_LWIN, LWIN_UNTRUSTED, PUMP_HWND,
+    };
     use crate::input::CROSSOVER_INJECTION_TAG;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn keyboard_translation_maps_scancode_to_hid_by_the_table() {
@@ -2040,6 +2061,58 @@ mod tests {
         // Stop when already stopped: the error-path contract.
         capture.stop_capture().unwrap();
         assert!(!capture.is_capturing());
+    }
+
+    /// The post-capture linger (ADR 0007, feature/194) through the real
+    /// pump: a stop with a Win the hook believes held keeps the hook
+    /// lingering; a new capture ends it; and the bound ends it on its own,
+    /// releasing the wake target. The held Win is simulated by setting the
+    /// hook's belief directly — no key is pressed or injected.
+    #[test]
+    fn a_lingering_hook_gives_way_to_a_new_capture_and_to_its_bound() {
+        let _serial = capture_lock();
+        let capture = WindowsInputCapture::new().unwrap();
+        let held_through_stop = |capture: &WindowsInputCapture| {
+            let (sink, _seen) = collecting_sink();
+            capture.start_capture(sink).unwrap();
+            LWIN_UNTRUSTED.store(false, Ordering::Relaxed);
+            LEFT_WIN_SEEDED.store(false, Ordering::Relaxed);
+            LEFT_WIN_DOWN.store(true, Ordering::Relaxed);
+            capture.stop_capture().unwrap();
+        };
+
+        held_through_stop(&capture);
+        assert!(LINGER_LWIN.load(Ordering::Relaxed), "a held Win lingers");
+        assert_ne!(
+            PUMP_HWND.load(Ordering::Relaxed),
+            0,
+            "the linger can wake the pump"
+        );
+
+        // A new capture ends the linger and installs its own hook.
+        let (sink, _seen) = collecting_sink();
+        capture.start_capture(sink).unwrap();
+        assert!(!LINGER_LWIN.load(Ordering::Relaxed));
+        assert!(capture.is_capturing());
+        capture.stop_capture().unwrap();
+        assert!(
+            !LINGER_LWIN.load(Ordering::Relaxed),
+            "nothing held, no linger"
+        );
+
+        // Left alone, the bound ends it.
+        held_through_stop(&capture);
+        assert!(LINGER_LWIN.load(Ordering::Relaxed));
+        let deadline = std::time::Instant::now()
+            + Duration::from_millis(u64::from(LINGER_BOUND_MS))
+            + Duration::from_secs(3);
+        while LINGER_LWIN.load(Ordering::Relaxed) || PUMP_HWND.load(Ordering::Relaxed) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the linger outlived its bound"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// The capture window answers the end-of-session query itself, always
