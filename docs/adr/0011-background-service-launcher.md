@@ -288,14 +288,26 @@ Decision (feature/196):
 - **A waiting worker does not hold up a stop.** It has no window, so it has
   no end-of-session message to answer late. At the logoff or preshutdown the
   service gives it the 3 s grace and then terminates it (5 s bound), inside
-  the 10 s wait hint; a test holds the three constants to that.
+  the 10 s wait hint; a test holds the three constants to that. Whether it
+  delays the logoff itself is unverified (below).
 - **Two exit codes are read in context.** A waiting worker might end with
   `0xC000013A` (`STATUS_CONTROL_C_EXIT`), or a relaunch fail to start with
   `0xC0000142` (`STATUS_DLL_INIT_FAILED`). Both have ordinary causes, so they
   stay crashes, except within 70 s of a session-end exit in the same session,
   where they are treated as a system termination. The window runs from the
   first such exit and these codes do not extend it, so a persistent failure
-  still reaches crash backoff. The log keeps the real code.
+  still reaches crash backoff. The log keeps the real code. A test holds the
+  window above the settle window plus the wait's cap.
+
+Known limits:
+
+- **A shutdown held past the 70 s window.** A waiter killed with one of those
+  two codes after it is a crash, and repeats reach the crash backoff, so a
+  Cancel then may take up to 30 s more to bring the worker back.
+- **The flag is read once before starting.** If Windows sets it just after
+  that read, the worker starts normally and the old limitation applies.
+- **A flag left set after Cancel** (unverified) would slow every `run` start
+  in that session by 60 s.
 
 Rejected: a console control handler that exits 75 during the wait.
 `CREATE_NO_WINDOW` gives a process a windowless console, but Windows does
@@ -306,14 +318,17 @@ Learn), and the worker has.
 **Unverified until hardware:** whether the flag is set by the time of the
 relaunch and while Windows shows "apps are preventing shutdown"; whether it
 clears after Cancel; and which code a waiting worker actually ends with
-(either code above, `0x40010004`, or another). The checks, on both machines;
+(either code above, `0x40010004`, or another); and whether a waiting worker
+delays the logoff or is listed as blocking it. The checks, on both machines;
 record `exit_code_hex` from the service log each time:
 
 1. Start > Restart: after the session-end exit, a relaunched worker logs the
-   wait and never a connection; no exit is logged `crashed=true`.
+   wait and never a connection; no exit is logged `crashed=true`. Note
+   whether the logoff takes longer than without the waiting worker.
 2. Hold a shutdown with unsaved Notepad text for 10 s, then Cancel: the
    worker logs the clear (or the 60 s cap) and reconnects. Record the
-   elapsed time.
+   elapsed time, and whether Crossover is in the blocking-apps list while
+   a worker is waiting.
 3. The same, then "Shut down anyway": no connection after the first exit.
 4. Sign out, and sign back in: no connection until the new logon.
 

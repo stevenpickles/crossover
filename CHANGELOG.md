@@ -79,12 +79,14 @@ Builds that are not tagged releases identify themselves as such —
   is logging off as gone. Before this, it could relaunch the worker into
   a restart six seconds in. See the 2026-12-01 addenda to ADRs 0007 and
   0011.
-- **The service no longer brings Crossover back online partway through a
-  slow restart.** When Windows took longer than five seconds to report the
-  logoff, the worker was started again and briefly reconnected to the peer.
-  `crossover run` now waits, with no network, while its Windows session is
-  logging off, and starts if the logoff is cancelled (or after 60 seconds
-  regardless). See ADR 0011's 2026-12-02 addendum.
+- **The worker waits before starting while Windows is logging off.** When
+  Windows took longer than five seconds to report the logoff during a
+  restart, the service started the worker again and it briefly reconnected
+  to the peer. `crossover run` now waits, with no network, while Windows
+  reports the session logging off, and starts when it no longer does (or
+  after 60 seconds regardless). Awaiting hardware confirmation that this
+  keeps it offline through a slow restart. See ADR 0011's 2026-12-02
+  addendum.
 
 - **The edge warning no longer blames screen identity when the screens
   are matched.** A machine whose only live screen is drawn but does not

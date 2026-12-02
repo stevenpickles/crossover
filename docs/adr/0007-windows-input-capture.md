@@ -338,6 +338,10 @@ The window now has its own class and window procedure (feature/187):
   removed, the message is not held at all.
 - `WM_ENDSESSION` with `FALSE` (the end was cancelled) changes nothing.
 
+A worker the service relaunches after a shutdown or logoff first waits while
+Windows reports (`SM_SHUTTINGDOWN`) its session logging off; see ADR 0011's
+2026-12-02 addendum.
+
 While the session is ending, `stop_capture` returns at once and refuses a
 new `start_capture`. The pump is parked in `WM_ENDSESSION` and could not
 answer either request, so a request would only stall the release.
@@ -352,6 +356,4 @@ Known limits, each covered by the peer releasing on disconnect:
 `WM_ENDSESSION` with `ENDSESSION_CLOSEAPP` (the Restart Manager closing the
 process so an installer can replace files) is handled as a session end on
 purpose. The worker releases input and exits, and the service relaunches it
-after its settle window, as for a cancelled shutdown. The relaunched worker
-first waits while its session is still logging off (ADR 0011's 2026-12-02
-addendum).
+after its settle window, as for a cancelled shutdown.

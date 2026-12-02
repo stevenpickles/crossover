@@ -1090,8 +1090,8 @@ crash (ADR 0011), and a fatal config error there is an infinite relaunch loop
 that loses all sharing, not just the drawn one. `crossover config` still
 surfaces the same invalidity loudly, as the check it exists to be. Before
 reading any of this, `crossover run` waits (at most 60 s, with no window and
-no network) while its Windows session is logging off (ADR 0011's 2026-12-02
-addendum). Deterministic
+no network) while Windows reports its session logging off
+(`SM_SHUTTINGDOWN`; ADR 0011's 2026-12-02 addendum). Deterministic
 defaults; no private keys in this file (they live in `SecureStorage`).
 
 `schema_version = 1` — a bare `[seamless] side`, with no `[layout]` — still
