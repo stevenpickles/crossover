@@ -516,6 +516,11 @@ as the mouse — one `c` takes both.
   character as the known limitation, not a defect.
 - Dead keys, IME composition, and global OS hotkeys the shell claims
   before the hook (e.g. `Ctrl+Alt+Del`) are out of scope for this phase.
+- **Win+L on A locks A, not B** — Windows takes the chord beneath the
+  hook, so it cannot be redirected. Since feature/188 the L is not
+  forwarded (ADR 0007's 2026-12-02 addendum), so nothing is typed on B;
+  B may briefly open its Start menu when the Win key is released by the
+  capture loss, which is the accepted cost.
 - **Apps with their own key handling interpret forwarded keys their own
   way.** A native editor or IDE that binds Home/End itself (smart-home to
   first non-whitespace, custom selection widgets like Scintilla) may
