@@ -219,6 +219,47 @@ impl ResumeWatch {
         }
         transition
     }
+
+    /// Whether the system announced a suspend that this watch has not yet
+    /// seen *and has not resumed since* — the same resume-wins rule as
+    /// [`Self::transition`]. Marks both as seen, so it answers once per
+    /// announcement.
+    ///
+    /// Synchronous, for a holder that must ask after the fact: a session
+    /// that ended for some other reason (or was replaced) while the machine
+    /// was going to sleep must still not be followed by a fresh one.
+    pub fn suspend_pending(&mut self) -> bool {
+        let resumed = self.generation.has_changed().unwrap_or(false);
+        let suspended = self.suspends.has_changed().unwrap_or(false);
+        self.generation.borrow_and_update();
+        self.suspends.borrow_and_update();
+        suspended && !resumed
+    }
+
+    /// Wait for the system to resume, at most `bound`; `true` on a resume,
+    /// `false` if the bound ran out first. Further suspend announcements
+    /// meanwhile are consumed and restart the bound, so none lingers to be
+    /// acted on after the wake.
+    ///
+    /// The bound covers a suspend that was announced and then vetoed
+    /// without a resume notification: a holder must not stop serving
+    /// forever on the strength of a sleep that never happened.
+    pub async fn until_resumed(&mut self, bound: std::time::Duration) -> bool {
+        let deadline = tokio::time::sleep(bound);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                biased;
+                transition = self.transition() => match transition {
+                    PowerTransition::Resumed => return true,
+                    PowerTransition::Suspending => {
+                        deadline.as_mut().reset(tokio::time::Instant::now() + bound);
+                    }
+                },
+                () = &mut deadline => return false,
+            }
+        }
+    }
 }
 
 /// Which way the system went, as [`ResumeWatch::transition`] reports it.
@@ -427,6 +468,46 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// Asked after the fact: a suspend with no resume since is pending
+    /// once; a suspend followed by a resume is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_suspend_is_reported_once_and_a_resume_cancels_it() {
+        let notifier = ResumeNotifier::new();
+        let mut watch = notifier.watch();
+        assert!(!watch.suspend_pending());
+        notifier.notify_suspend();
+        assert!(watch.suspend_pending());
+        assert!(!watch.suspend_pending(), "seen is seen");
+        notifier.notify_suspend();
+        notifier.notify();
+        assert!(!watch.suspend_pending());
+        assert!(!fires(&mut watch).await, "the resume was consumed too");
+    }
+
+    /// Holding until the resume: ends on the resume, else at the bound, and
+    /// a repeated announcement restarts the bound.
+    #[tokio::test(start_paused = true)]
+    async fn holding_until_resumed_is_bounded() {
+        let notifier = ResumeNotifier::new();
+        let mut watch = notifier.watch();
+        let started = tokio::time::Instant::now();
+        assert!(!watch.until_resumed(QUIET).await);
+        assert_eq!(started.elapsed(), QUIET);
+
+        notifier.notify();
+        assert!(watch.until_resumed(QUIET).await);
+
+        let started = tokio::time::Instant::now();
+        {
+            let held = watch.until_resumed(QUIET);
+            tokio::pin!(held);
+            assert!(timeout(QUIET / 2, &mut held).await.is_err());
+            notifier.notify_suspend();
+            assert!(!held.await);
+        }
+        assert_eq!(started.elapsed(), QUIET / 2 + QUIET);
     }
 
     #[tokio::test(start_paused = true)]

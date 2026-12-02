@@ -3172,6 +3172,9 @@ async fn hold_inbound_sessions(
         // Taken per session, after the accept: a resume that came
         // before this session existed is not this session's.
         let mut resumed = resume.watch();
+        // A second view of the same transitions, asked once the session is
+        // over: did the machine start going to sleep meanwhile?
+        let mut power = resume.watch();
         let (reason, replacement) = {
             // Boxed: both live across the select, and inline they would make
             // this loop's own future needlessly large.
@@ -3224,6 +3227,43 @@ async fn hold_inbound_sessions(
             info.peer_device_name
         );
         adopted = replacement;
+        if power.suspend_pending() {
+            hold_while_suspending(adopted.take(), power).await;
+        }
+    }
+}
+
+/// The listener's half of ending the session at suspend (feature/193): once
+/// the machine has announced it is going to sleep, accept nothing — not even
+/// a replacement already adopted — until it resumes.
+///
+/// The peer is awake and redials within a second of seeing the close. Were
+/// that connection accepted before the process froze, the new session's own
+/// resume watch would have been taken after the suspend, so it would never
+/// learn of it, and the machine would sleep holding it: the peer back to a
+/// 15 s keepalive silence, the very thing ending the session avoided.
+/// Connections that arrive meanwhile wait in the kernel's accept queue, and
+/// one still within its dialer's establishment timeout is accepted on the
+/// resume. A replacement adopted during the release flush is closed instead
+/// (within what is left of the suspend budget), which the dialer reads as an
+/// ordinary close.
+///
+/// Bounded by `SUSPEND_REDIAL_FALLBACK`, as the dialer is, in case the
+/// suspend was vetoed and no resume follows.
+async fn hold_while_suspending(
+    adopted: Option<EstablishedSession>,
+    mut power: crossover_core::ResumeWatch,
+) {
+    use crossover_core::supervision::{
+        SUSPEND_BUDGET, SUSPEND_REDIAL_FALLBACK, SUSPEND_RELEASE_FLUSH,
+    };
+    if let Some(session) = adopted {
+        let close_budget = SUSPEND_BUDGET.saturating_sub(SUSPEND_RELEASE_FLUSH);
+        let _ = tokio::time::timeout(close_budget, session.close()).await;
+    }
+    tracing::info!("system suspending; holding inbound connections until it resumes");
+    if !power.until_resumed(SUSPEND_REDIAL_FALLBACK).await {
+        tracing::info!("no resume followed the suspend; accepting connections again");
     }
 }
 
@@ -5366,6 +5406,15 @@ mod tests {
     /// exactly `trusted`, with no holdoff so a replacement is visible
     /// without sleeping.
     async fn listening_rig(a: Device, trusted: &[&Device]) -> ListeningRig {
+        listening_rig_powered(a, trusted, crossover_core::ResumeNotifier::new()).await
+    }
+
+    /// [`listening_rig`], with the test holding the power notifications.
+    async fn listening_rig_powered(
+        a: Device,
+        trusted: &[&Device],
+        resume: crossover_core::ResumeNotifier,
+    ) -> ListeningRig {
         use crossover_platform::fakes::InMemorySecureStorage;
 
         use super::{InboundAccept, SessionFanout, hold_inbound_sessions};
@@ -5404,7 +5453,6 @@ mod tests {
         let rig_storage = Arc::clone(&storage);
         let task = tokio::spawn(async move {
             let metrics = Arc::new(crossover_core::Metrics::new());
-            let resume = crossover_core::ResumeNotifier::new();
             let options = loopback_options();
             let accept = InboundAccept {
                 listener: &listener,
@@ -5520,6 +5568,57 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(rig.live_sessions(), vec![new]);
+        rig.task.abort();
+    }
+
+    /// The listener's half of feature/193: once this machine announces a
+    /// suspend, the session it holds ends and a redial from the awake peer
+    /// is not established until the resume — otherwise the machine would
+    /// sleep holding a session that never heard of the suspend.
+    #[tokio::test]
+    async fn a_suspending_listener_holds_redials_until_it_resumes() {
+        use crossover_core::InputControlEvent;
+
+        let a = Device::new("machine-a");
+        let mut b = Device::new("machine-b");
+        b.trust.add_peer(a.record()).unwrap();
+        let power = crossover_core::ResumeNotifier::new();
+        let mut rig = listening_rig_powered(a, &[&b], power.clone()).await;
+
+        let _held = b.dial(rig.addr).await.expect("first session");
+        let InputControlEvent::SessionEstablished { session: first } =
+            rig.next_session_event().await
+        else {
+            panic!("the first session was not announced");
+        };
+
+        power.notify_suspend();
+        let lost = rig.next_session_event().await;
+        assert!(
+            matches!(lost, InputControlEvent::SessionLost { session } if session == first),
+            "the suspend did not end the held session: {lost:?}"
+        );
+
+        // The peer redials inside the suspend window: not established.
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(1500), b.dial(rig.addr)).await;
+        assert!(
+            !matches!(early, Ok(Ok(_))),
+            "a redial was established while suspending"
+        );
+        rig.assert_quiet().await;
+        assert!(rig.live_sessions().is_empty());
+
+        // After the resume it is.
+        power.notify();
+        let _again = b
+            .dial(rig.addr)
+            .await
+            .expect("the redial after the resume was not accepted");
+        assert!(matches!(
+            rig.next_session_event().await,
+            InputControlEvent::SessionEstablished { .. }
+        ));
         rig.task.abort();
     }
 
