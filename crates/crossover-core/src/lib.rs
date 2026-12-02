@@ -21,6 +21,7 @@ pub mod metrics;
 pub mod net;
 pub mod outbound;
 pub mod pairing;
+pub mod resume;
 pub mod supervision;
 #[cfg(test)]
 mod testing;
@@ -62,6 +63,7 @@ pub use outbound::{
     outbound_channel,
 };
 pub use pairing::{PairingDriveError, PairingListener, pair_with};
+pub use resume::{ResumeNotifier, ResumeWatch};
 pub use supervision::{
     DisconnectReason, KeepaliveConfig, ReconnectPolicy, SessionEvent, SupervisorConfig,
     SupervisorHandle, run_session, supervise_outbound,
