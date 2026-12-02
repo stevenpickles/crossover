@@ -1319,7 +1319,8 @@ pub async fn run(
     // subscription lives as long as the run.
     // Every suspend also releases input; the sessions end themselves on
     // the same signal.
-    let (resume, _resume_subscription) = watch_for_resumes(&control_events);
+    // A display turning off ends only a peer's control (feature/195).
+    let (resume, _power_subscriptions) = watch_power(&control_events);
 
     // Outbound role: supervised session with automatic reconnect.
     let (handle, events) = start_outbound(
@@ -1469,6 +1470,30 @@ async fn release_on_suspend(
     }
 }
 
+/// Each time the console display turns off: end a peer's control of this
+/// machine, so nothing the peer forwards keeps it awake (feature/195). Only
+/// that: sessions stay up, and so does this machine's control of the peer.
+///
+/// Waits for room in a full control queue rather than dropping the release,
+/// because no session close follows to cover for it; having waited, it sends
+/// nothing if the display is back on. Never returns (it is spawned for the
+/// life of the run), except once the control driver is gone.
+async fn release_on_display_off(
+    mut watch: crossover_core::DisplayWatch,
+    control_events: mpsc::Sender<InputControlEvent>,
+) {
+    loop {
+        watch.turned_off().await;
+        tracing::info!("console display turned off; ending any control a peer has of this machine");
+        let Ok(room) = control_events.reserve().await else {
+            return;
+        };
+        if watch.is_off() {
+            room.send(InputControlEvent::DisplayOff);
+        }
+    }
+}
+
 /// End-of-run teardown: signal the outbound supervisor to stop, land the
 /// two files this run owns, account for sessions still live at shutdown,
 /// and print the execution metrics summary.
@@ -1572,15 +1597,16 @@ fn print_execution_metrics(metrics: &Metrics) {
 /// A resume notifier subscribed to the platform's resume and suspend
 /// notifications, for the life of the returned subscription, with the task
 /// that releases input on each suspend ([`release_on_suspend`]) running
-/// beside it.
+/// beside it — and the same for the console display
+/// ([`watch_for_display_off`]).
 ///
 /// A refusal is logged, never fatal: without it a wake is still recovered
 /// from, at keepalive speed rather than at once.
-fn watch_for_resumes(
+fn watch_power(
     control_events: &mpsc::Sender<InputControlEvent>,
 ) -> (
     ResumeNotifier,
-    Option<Box<dyn crossover_platform::ResumeSubscription>>,
+    [Option<Box<dyn crossover_platform::ResumeSubscription>>; 2],
 ) {
     let resume = ResumeNotifier::new();
     // The wake's log line, written here on the runtime rather than on the
@@ -1598,7 +1624,34 @@ fn watch_for_resumes(
             None
         }
     };
-    (resume, subscription)
+    (
+        resume,
+        [subscription, watch_for_display_off(control_events)],
+    )
+}
+
+/// Subscribe to the platform's console display notifications for the life of
+/// the returned subscription, with [`release_on_display_off`] running beside
+/// it. A refusal is logged, never fatal.
+fn watch_for_display_off(
+    control_events: &mpsc::Sender<InputControlEvent>,
+) -> Option<Box<dyn crossover_platform::ResumeSubscription>> {
+    let display = crossover_core::DisplayNotifier::new();
+    tokio::spawn(release_on_display_off(
+        display.watch(),
+        control_events.clone(),
+    ));
+    match display.attach(&*crate::storage::open_resume_source()) {
+        Ok(subscription) => Some(subscription),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "not watching the console display; a peer's control of this machine will \
+                 not end when the display turns off"
+            );
+            None
+        }
+    }
 }
 
 /// Start the outbound role if an address was given: a supervised session
@@ -2338,6 +2391,10 @@ fn describe_notice(notice: ControlNotice) -> String {
         ControlNotice::PeerControlLostToDesktop => {
             "The peer's control ended: this machine's desktop switched to a secure prompt \
              (e.g. UAC); input released."
+                .to_owned()
+        }
+        ControlNotice::PeerControlLostToDisplayOff => {
+            "The peer's control ended: this machine's display turned off; input released."
                 .to_owned()
         }
         ControlNotice::PeerControlReclaimedLocally => {
@@ -3735,6 +3792,52 @@ mod tests {
             received.try_recv().is_err(),
             "a stale suspend released control"
         );
+    }
+
+    /// Each time the display turns off one `DisplayOff` reaches the control
+    /// driver — never `ReleaseControl`, which would end this machine's own
+    /// control of the peer first. A full queue delays it rather than losing
+    /// it, and a display back on by then cancels it.
+    #[tokio::test(start_paused = true)]
+    async fn each_display_off_ends_a_peers_control_once() {
+        use crossover_core::InputControlEvent::{DisplayOff, RequestControl};
+        use crossover_platform::DisplayPower::{Off, On};
+
+        let notifier = crossover_core::DisplayNotifier::new();
+        let (events, mut received) = tokio::sync::mpsc::channel(1);
+        let task = super::release_on_display_off(notifier.watch(), events.clone());
+        tokio::pin!(task);
+        let quiet = std::time::Duration::from_secs(1);
+
+        // The state announced on registration releases nothing.
+        notifier.notify(Off);
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(received.try_recv().is_err());
+
+        notifier.notify(On);
+        notifier.notify(Off);
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(matches!(received.try_recv(), Ok(DisplayOff)));
+        assert!(received.try_recv().is_err(), "exactly one release");
+
+        // Queue full: delayed until there is room.
+        events.try_send(RequestControl).unwrap();
+        notifier.notify(On);
+        notifier.notify(Off);
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(matches!(received.try_recv(), Ok(RequestControl)));
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(matches!(received.try_recv(), Ok(DisplayOff)));
+
+        // Queue full, and the display back on before there is room.
+        events.try_send(RequestControl).unwrap();
+        notifier.notify(On);
+        notifier.notify(Off);
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        notifier.notify(On);
+        assert!(matches!(received.try_recv(), Ok(RequestControl)));
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(received.try_recv().is_err(), "a stale display-off released");
     }
 
     /// A full control queue cannot hold the session end up: the release is
