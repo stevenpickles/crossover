@@ -41,6 +41,21 @@
 //! *top-level* window rather than a message-only one: Raw Input is not
 //! delivered to message-only windows.
 //!
+//! **Being top-level, it is also the window Windows asks at shutdown,
+//! restart, and logoff** — the worker's only one; message-only windows are
+//! not asked. It has its own window procedure for exactly that
+//! (feature/187): `WM_QUERYENDSESSION` is always allowed (Crossover never
+//! blocks shutdown), and `WM_ENDSESSION` for a session that really is ending
+//! tears capture down on the spot — unhooking first, so the hooks never wait
+//! on a pump that is busy — then tells the application through
+//! [`crate::session_end`] and holds the message a bounded time while the
+//! application releases input on both machines and exits with the
+//! session-ended code (`WorkerExit::SESSION_ENDED`). A
+//! cancelled end (`WM_ENDSESSION` with `FALSE`) changes nothing. Before this
+//! the window came from the prebuilt `STATIC` class, handled no
+//! end-of-session message, and Windows briefly listed it as preventing
+//! shutdown while it waited on the worker.
+//!
 //! A hook callback is a C function pointer and cannot capture state, so
 //! the flag it reads and the counter it advances are `static`. That
 //! makes capture per-process-exclusive, which `start_capture` enforces
@@ -67,10 +82,11 @@
 //! (games, some remote-desktop clients) may not honour suppression.
 //! Out of scope for this phase.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crossover_platform::{
@@ -79,7 +95,8 @@ use crossover_platform::{
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetLastInputInfo, LASTINPUTINFO, VK_LCONTROL, VK_RCONTROL,
 };
@@ -89,20 +106,21 @@ use windows::Win32::UI::Input::{
     RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP,
     MSG, MSLLHOOKSTRUCT, PostMessageW, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
     RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
     RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
-    RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SM_CXSCREEN,
-    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SetTimer, SetWindowsHookExW,
+    RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, RegisterClassExW,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SetTimer, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_INPUT, WM_TIMER,
+    WINDOW_STYLE, WM_APP, WM_ENDSESSION, WM_INPUT, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
 };
 use windows::core::w;
 
 use crate::input::CROSSOVER_INJECTION_TAG;
 use crate::keymap;
+use crate::session_end::{self, SESSION_END_GRACE};
 
 /// Private message asking the pump thread to shut down.
 const WM_APP_SHUTDOWN: u32 = WM_APP + 1;
@@ -456,6 +474,13 @@ impl WindowsInputCapture {
 
 impl InputCapture for WindowsInputCapture {
     fn start_capture(&self, sink: InputSink) -> Result<(), InputError> {
+        // The pump is holding WM_ENDSESSION and would not answer: the
+        // session is going away, so there is nothing to capture for.
+        if session_end::is_ending() {
+            return Err(InputError::CaptureUnavailable {
+                reason: "the Windows session is ending".to_owned(),
+            });
+        }
         let _ops = self.ops.lock().unwrap_or_else(PoisonError::into_inner);
         // Installing the sink first makes the already-capturing case the
         // documented idempotent sink replacement; the pump only ever
@@ -477,6 +502,16 @@ impl InputCapture for WindowsInputCapture {
     }
 
     fn stop_capture(&self) -> Result<(), InputError> {
+        // At session end the window procedure has already torn capture down
+        // and is holding WM_ENDSESSION, so a request would only wait out its
+        // timeout — stalling the release this stop is part of. A request
+        // already in flight when the session started ending is not saved by
+        // this: it holds `ops` until its 5 s reply timeout, longer than the
+        // hold, so that release may not reach the peer — which still releases
+        // everything when the connection drops.
+        if session_end::is_ending() {
+            return Ok(());
+        }
         let _ops = self.ops.lock().unwrap_or_else(PoisonError::into_inner);
         self.request(WM_APP_STOP_CAPTURE)
     }
@@ -513,6 +548,12 @@ impl Drop for WindowsInputCapture {
         // SAFETY: PostMessageW is safe from any thread with any window
         // handle; a stale handle at worst fails harmlessly.
         let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_SHUTDOWN, WPARAM(0), LPARAM(0)) };
+        if session_end::is_ending() {
+            // The pump is holding WM_ENDSESSION until the process exits;
+            // waiting for it here would only delay that exit. Detach it.
+            self.pump.take();
+            return;
+        }
         let stopped = self
             .stopped
             .get_mut()
@@ -995,18 +1036,147 @@ fn read_raw_mouse(lparam: LPARAM) -> Option<RAWMOUSE> {
     Some(unsafe { raw.data.mouse })
 }
 
+// The pump's state, reachable from the window procedure on the same
+// thread. A window procedure is a C callback that cannot capture, and
+// `WM_ENDSESSION` must tear capture down *inside* that callback: once it
+// returns, Windows may end the process at any moment. Each pump thread has
+// its own slot. The message loop borrows it only for the duration of one
+// handler, never across `GetMessageW`/`DispatchMessageW` (where the window
+// procedure runs), so the procedure's borrow does not collide with it.
+thread_local! {
+    static PUMP: RefCell<Option<Pump>> = const { RefCell::new(None) };
+}
+
+/// Run `f` on this thread's pump, if it has one and it is not already
+/// borrowed.
+fn with_pump(f: impl FnOnce(&mut Pump)) {
+    PUMP.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && let Some(pump) = slot.as_mut()
+        {
+            f(pump);
+        }
+    });
+}
+
+/// The capture window's class name. A class of our own rather than the
+/// prebuilt `STATIC`, for the window procedure that answers the
+/// end-of-session messages.
+const CAPTURE_WINDOW_CLASS: windows::core::PCWSTR = w!("CrossoverInputCapture");
+
+/// Register the capture window class, once per process, and return the
+/// module instance it is registered under (as a raw value, so the cached
+/// result is `Send`).
+fn capture_window_class() -> Result<isize, String> {
+    static REGISTERED: OnceLock<Result<isize, String>> = OnceLock::new();
+    REGISTERED
+        .get_or_init(|| {
+            // SAFETY: a null module name asks for this executable's own
+            // handle, which needs no release.
+            let module = unsafe { GetModuleHandleW(None) }
+                .map_err(|e| format!("getting the module handle: {e}"))?;
+            let instance = HINSTANCE(module.0);
+            let class = WNDCLASSEXW {
+                cbSize: u32::try_from(size_of::<WNDCLASSEXW>())
+                    .map_err(|_| "WNDCLASSEXW size".to_owned())?,
+                lpfnWndProc: Some(capture_window_proc),
+                hInstance: instance,
+                lpszClassName: CAPTURE_WINDOW_CLASS,
+                ..Default::default()
+            };
+            // SAFETY: `class` is fully initialised, its procedure is a valid
+            // `extern "system"` function, and the class name is a static
+            // wide string that outlives the registration.
+            if unsafe { RegisterClassExW(&raw const class) } == 0 {
+                return Err(format!(
+                    "registering the capture window class: {}",
+                    windows::core::Error::from_thread()
+                ));
+            }
+            Ok(instance.0 as isize)
+        })
+        .clone()
+}
+
+/// The capture window's procedure. Everything but the two end-of-session
+/// messages gets default handling — what the `STATIC` class gave it before,
+/// including the cleanup `WM_INPUT` requires.
+unsafe extern "system" fn capture_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        // Never veto the end of a session: whatever the worker is doing,
+        // shutting down is the user's call. TRUE allows it.
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            // FALSE means the end was cancelled (another application vetoed
+            // it): carry on as if nothing happened.
+            if wparam.0 != 0 {
+                end_session();
+            }
+            LRESULT(0)
+        }
+        // SAFETY: the arguments are exactly those Windows passed in.
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+/// The session is ending: release capture now, tell the application, and
+/// give it a bounded time to release input on both machines and exit with
+/// the session-ended code (`WorkerExit::SESSION_ENDED`) before returning —
+/// after which Windows may end the process.
+fn end_session() {
+    // Stop swallowing input first, unconditionally, so local input acts
+    // locally whatever follows.
+    SUPPRESSING.store(false, Ordering::Relaxed);
+    // Unhook too, so no hook callback waits on this thread while it holds
+    // the message below (R-2). The pump state is not borrowed here in
+    // practice; if it were, the hooks stay — passing input through, since
+    // nothing is suppressed — until the process exits.
+    let mut torn_down = false;
+    with_pump(|pump| {
+        pump.teardown_capture();
+        torn_down = true;
+    });
+    let waiting = session_end::begin();
+    tracing::info!(
+        torn_down,
+        waiting,
+        "Windows session ending: input capture released"
+    );
+    // Hold the message only with the hooks gone: a hook left installed on a
+    // thread that is sleeping would stall every input event system-wide
+    // until Windows timed it out. Without the hold, Windows may end the
+    // process before the application's release reaches the peer, which then
+    // releases on disconnect.
+    if waiting && torn_down {
+        // Ended early by the process exiting: the application exits as soon
+        // as it has released input and finished its run.
+        std::thread::sleep(SESSION_END_GRACE);
+    }
+}
+
 /// The pump thread: create a hidden top-level window (message-only
 /// windows do not receive Raw Input), then serve capture requests,
 /// `WM_INPUT` reports, and watchdog ticks until shutdown.
 fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>) {
-    // SAFETY: creating a window from the prebuilt STATIC class (no
-    // custom window procedure; we read our messages from the queue).
-    // Zero-sized, never shown — invisible, but a real top-level window,
-    // which Raw Input delivery requires.
+    let instance = match capture_window_class() {
+        Ok(instance) => HINSTANCE(instance as *mut core::ffi::c_void),
+        Err(e) => {
+            let _ = init.send(Err(e));
+            return;
+        }
+    };
+    // SAFETY: creating a window of our registered class, whose procedure
+    // is `capture_window_proc`. Zero-sized, never shown — invisible, but a
+    // real top-level window, which Raw Input delivery requires.
     let hwnd = match unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("STATIC"),
+            CAPTURE_WINDOW_CLASS,
             w!("crossover-input-capture"),
             WINDOW_STYLE(0),
             0,
@@ -1015,7 +1185,7 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
             0,
             None,
             None,
-            None,
+            Some(instance),
             None,
         )
     } {
@@ -1027,7 +1197,7 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
     };
     let _ = init.send(Ok(hwnd.0 as isize));
 
-    let mut pump = Pump {
+    let pump = Pump {
         shared: Arc::clone(shared),
         hwnd,
         hook: None,
@@ -1038,6 +1208,7 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
         watchdog_hook_baseline: 0,
         watchdog_raw_baseline: 0,
     };
+    PUMP.with(|slot| *slot.borrow_mut() = Some(pump));
 
     let mut msg = MSG::default();
     loop {
@@ -1050,7 +1221,7 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
         }
         match msg.message {
             WM_INPUT => {
-                pump.on_raw_input(msg.lParam);
+                with_pump(|pump| pump.on_raw_input(msg.lParam));
                 // Still dispatched: DefWindowProc performs the API's
                 // required cleanup for WM_INPUT.
                 // SAFETY: standard message dispatch.
@@ -1059,10 +1230,10 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
                     DispatchMessageW(&raw const msg);
                 }
             }
-            WM_APP_KEY_READY => pump.on_key_ready(),
-            WM_TIMER if msg.wParam.0 == WATCHDOG_TIMER_ID => pump.on_watchdog_tick(),
-            WM_APP_START_CAPTURE => pump.on_start(),
-            WM_APP_STOP_CAPTURE => pump.on_stop(),
+            WM_APP_KEY_READY => with_pump(Pump::on_key_ready),
+            WM_TIMER if msg.wParam.0 == WATCHDOG_TIMER_ID => with_pump(Pump::on_watchdog_tick),
+            WM_APP_START_CAPTURE => with_pump(Pump::on_start),
+            WM_APP_STOP_CAPTURE => with_pump(Pump::on_stop),
             WM_APP_SHUTDOWN => break,
             _ => {
                 // SAFETY: standard message dispatch.
@@ -1074,7 +1245,9 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
         }
     }
 
-    pump.teardown_capture();
+    if let Some(mut pump) = PUMP.with(|slot| slot.borrow_mut().take()) {
+        pump.teardown_capture();
+    }
     // SAFETY: destroying the window this thread created.
     let _ = unsafe { DestroyWindow(hwnd) };
 }
@@ -1458,6 +1631,38 @@ mod tests {
         // Stop when already stopped: the error-path contract.
         capture.stop_capture().unwrap();
         assert!(!capture.is_capturing());
+    }
+
+    /// The capture window answers the end-of-session query itself, always
+    /// allowing it (feature/187), and a cancelled end changes nothing —
+    /// capture keeps working. The `TRUE` end is not driven here: it marks
+    /// the whole test process as ending, which every other capture test
+    /// would then see.
+    #[test]
+    fn the_capture_window_never_blocks_the_end_of_a_session() {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
+        };
+
+        let _serial = capture_lock();
+        let capture = WindowsInputCapture::new().unwrap();
+        let hwnd = HWND(capture.hwnd_raw as *mut core::ffi::c_void);
+
+        // SAFETY: a synchronous message to the live window `capture` owns;
+        // its pump thread answers it from `GetMessageW`.
+        let allowed =
+            unsafe { SendMessageW(hwnd, WM_QUERYENDSESSION, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(allowed.0, 1, "the end of a session must be allowed");
+
+        // SAFETY: as above.
+        let _ = unsafe { SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert!(!crate::session_end::is_ending());
+
+        let (sink, _seen) = collecting_sink();
+        capture.start_capture(sink).unwrap();
+        assert!(capture.is_capturing());
+        capture.stop_capture().unwrap();
     }
 
     #[test]
