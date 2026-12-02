@@ -73,10 +73,11 @@ What becomes easier, what becomes harder, what risks are accepted.
 | [0021](0021-input-permissions-guard-the-controlled-machine.md) | Input permissions guard the machine being controlled: `keyboard`/`mouse` on this machine's record of a peer decide whether that peer may drive this machine; denied with a new `DenyReason::NotPermitted` in the same protocol version as ADR 0016's format bits | Accepted |
 | [0022](0022-macos-unattended-launch-agent.md) | macOS unattended operation: a per-user LaunchAgent running `crossover run`, supervised by launchd's own keys — no launcher, no daemon, nothing as root (Phase 9.1) | Proposed |
 | [0023](0023-macos-file-paste.md) | macOS file paste: a verified spool entry offered as a `public.file-url` under its validated name, every ADR 0015 guardrail unchanged, quarantine as origin marking (Phase 9.1) | Proposed |
+| [0024](0024-secure-desktop-input.md) | Driving the controlled machine's lock and sign-in screen: a minimal SYSTEM injector on the secure desktop, fed by the user worker over a validated pipe, behind a machine switch and a default-off per-peer grant; pre-logon sign-in deferred | Proposed |
 
 ## Known decisions awaiting an ADR
 
-None outstanding. Two drafted decisions are open, each **Proposed** and awaiting what the lab Mac shows: [0022](0022-macos-unattended-launch-agent.md) (macOS unattended operation) and [0023](0023-macos-file-paste.md) (macOS file paste). [0021](0021-input-permissions-guard-the-controlled-machine.md) (input permissions) was accepted on 2026-10-02.
+None outstanding. Two drafted decisions are open, each **Proposed** and awaiting what the lab Mac shows: [0022](0022-macos-unattended-launch-agent.md) (macOS unattended operation) and [0023](0023-macos-file-paste.md) (macOS file paste). [0024](0024-secure-desktop-input.md) (driving the controlled machine's lock screen) is **Proposed** and awaits the maintainer's answers to its open questions; its deferred Stage 2 — signing in before any user has (a machine-scoped identity and trust store) — will need an ADR of its own. [0021](0021-input-permissions-guard-the-controlled-machine.md) (input permissions) was accepted on 2026-10-02.
 [0016](0016-image-interchange-format.md) (image interchange format), the
 last Phase 9 precondition, was accepted on 2026-09-28. The Linux input
 route (platform-risks-linux.md L-1) will need one once its spike has run.
