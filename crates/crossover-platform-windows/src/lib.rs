@@ -53,6 +53,11 @@ pub mod secure_storage;
 pub mod service;
 #[cfg(windows)]
 pub mod service_daemon;
+// End-of-session coordination between the capture window and the
+// application (feature/187). Plain `std`, deliberately not Windows-gated, so
+// it is unit-tested on every CI OS and the application can register its
+// listener unconditionally; only the Windows capture window ever fires it.
+pub mod session_end;
 #[cfg(windows)]
 pub mod spool;
 #[cfg(windows)]
@@ -100,7 +105,9 @@ pub use spool::WindowsSpoolStorage;
 pub use stdio::ensure_standard_streams;
 #[cfg(windows)]
 pub use virtual_file::WindowsVirtualFiles;
-pub use worker_supervisor::{SessionId, WorkerAction, WorkerSupervisor, WorkerSupervisorConfig};
+pub use worker_supervisor::{
+    SessionEvent, SessionId, WorkerAction, WorkerExit, WorkerSupervisor, WorkerSupervisorConfig,
+};
 
 /// Repoint invalid standard streams so output never panics in a console-less
 /// session — a no-op off Windows, where a service-launched process still has

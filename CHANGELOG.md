@@ -16,6 +16,19 @@ Builds that are not tagged releases identify themselves as such —
 
 ### Fixed
 
+- **Shutting down or restarting Windows no longer waits on Crossover, and
+  the service no longer starts it again partway through.** The worker's
+  hidden input-capture window ignored the end-of-session messages, so
+  Windows briefly listed `crossover-input-capture` as preventing shutdown.
+  It now always allows the session to end. When the session ends, the
+  worker releases held input on both machines and exits with a dedicated
+  session-ended code. The service starts it again only if the session
+  continues (a cancelled shutdown). The
+  service now stops supervising at preshutdown and treats a session that
+  is logging off as gone. Before this, it could relaunch the worker into
+  a restart six seconds in. See the 2026-12-01 addenda to ADRs 0007 and
+  0011.
+
 - **The edge warning no longer blames screen identity when the screens
   are matched.** A machine whose only live screen is drawn but does not
   touch the peer (a laptop with its lid open and its externals unplugged)

@@ -184,3 +184,76 @@ backoff waits and the delay chosen, SCM stop/shutdown controls (with which
 control fired), and session-change notifications with the probed result.
 `crossover service install` and `crossover service status` now print the log
 path so it is discoverable without reading this ADR.
+
+## Addendum: system shutdown and logoff notifications (2026-12-01)
+
+A hardware check on 2026-12-01 found the service relaunching the worker six
+seconds into a restart. Windows ended the worker as the session logged off
+for the restart (`DBG_TERMINATE_PROCESS`), the supervisor waited out its 5 s
+settle window (the feature/177 logoff fix), and the probe still found the
+user's token, so it launched a new worker into a session the restart was
+tearing down. The service accepted only `SERVICE_CONTROL_SHUTDOWN`, which
+arrives late, and it dropped the session-change event type, so nothing told
+it the session was going away.
+
+Fix (feature/187), within the responsibilities above:
+
+- The service now also accepts **`SERVICE_CONTROL_PRESHUTDOWN`**, keeping
+  `SHUTDOWN` as the fallback. Both stop supervision with a new
+  `StopReason::SystemShutdown`: from that point nothing is launched or
+  relaunched, a still-running worker gets a short grace (3 s) to exit by
+  itself before it is terminated, and the service reports `STOP_PENDING`
+  with a wait hint inside the preshutdown timeout. A logoff stop gets the
+  same grace; the wait ends as soon as the worker is gone. A plain stop
+  (`ServiceStopping`) still terminates the worker at once.
+- **`WTS_SESSION_LOGON` / `WTS_SESSION_LOGOFF` are decoded with their session
+  ids** and passed to the supervisor. Once a session is logging off it counts
+  as absent, even if the token probe still finds the user, until a logon to
+  it or a probe that finds no session or a different one (so a dropped
+  logon notification cannot mask a reused id forever). This also covers
+  ordinary logoff, where the settle window was the only guard before.
+- When its own session ends, the worker exits with a dedicated code, **75**
+  (`WorkerExit::SESSION_ENDED`, `EX_TEMPFAIL`). Its capture window handles
+  `WM_ENDSESSION`; see ADR 0007's 2026-12-01 addendum. The code is not 0 on
+  purpose. A shutdown can still be cancelled after the worker has gone:
+  another application holds it and the user clicks Cancel. A clean exit is
+  read as a deliberate quit and is not relaunched until the next logon, so
+  that would leave the worker down for the rest of the session. The
+  supervisor handles 75 like a system termination instead. It waits out the
+  settle window and relaunches only if the session is still active, not
+  departing, and the service is not stopping. The logoff and shutdown guards
+  above are what keep that relaunch out of a real restart.
+
+**Accepted limitation (2026-12-01 review).** Suppose another application
+holds a shutdown ("This app is preventing shutdown") for longer than the
+5 s settle window, and the worker has already received `WM_ENDSESSION`
+(`TRUE`) and exited with 75. The supervisor then sees exactly the state a
+cancelled shutdown passes through: the session is active, not departing,
+and the service is not stopping. So it relaunches the worker, and then the
+user forces the shutdown. A slow ordinary logoff, with other applications
+taking more than 5 s to close, can do the same. Whether this happens at all
+depends on when Windows sends `WM_ENDSESSION` (`TRUE`) relative to the
+user's choice on that screen, which has not been verified.
+
+This is accepted rather than redesigned, because nothing is left broken:
+
+- The relaunched worker answers end-of-session itself, so it cannot block
+  the shutdown or bring back the original symptom.
+- The peer releases everything on disconnect, so no key or button is left
+  held.
+- The logoff or preshutdown, when it arrives, stops the worker with its
+  grace.
+
+The alternative, never relaunching after a session-end exit, brings back
+the worse bug: no worker for the rest of a session whose shutdown was
+cancelled.
+
+The hardware check that settles it: hold a shutdown with unsaved Notepad
+text for 10 s, then choose "Shut down anyway". In the service log, look for
+a `launched worker in user session` line between the worker's session-end
+exit and `service stop requested control=Preshutdown`.
+
+The service's inputs are still only OS session state and its child's exit
+code, and the decisions stay in the pure `WorkerSupervisor`. The
+minimal-service invariant is unchanged: `crossover-svc` gains no
+dependency.

@@ -854,8 +854,10 @@ Carried out of the phase, none of them blocking:
     (`crossover-platform-windows/src/capture.rs`) handles no
     end-of-session message, so Windows waits on the worker. Handle it:
     release all input, then exit promptly.
+    Fixed in feature/187 (2026-12-01); awaiting hardware confirmation.
   - **The service relaunched the worker six seconds into a restart**, the
     restart counterpart of the logoff relaunch closed in feature/177.
+    Fixed in feature/187 (2026-12-01); awaiting hardware confirmation.
   - **Win+L on the controller leaks a bare `l` to the peer.** Windows
     consumes Win+L to lock the controller, but the hook still forwards the
     L press; Win itself is released, so nothing is held. Win+L cannot be

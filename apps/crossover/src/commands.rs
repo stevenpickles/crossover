@@ -73,6 +73,14 @@ const REVOCATION_POLL: Duration = Duration::from_secs(2);
 /// worker refreshes it at exactly this cadence.
 const CONFIG_POLL: Duration = Duration::from_millis(crossover_topology::HEARTBEAT_INTERVAL_MS);
 
+/// How long the run keeps going after asking the control driver to end
+/// control because the Windows session is ending, so the `ReleaseAllInput`
+/// it sends reaches the peer before teardown starts. A fraction of the
+/// capture window's hold on `WM_ENDSESSION`
+/// (`crossover_platform_windows::session_end::SESSION_END_GRACE`), which
+/// also has to cover the teardown and the exit.
+const SESSION_END_RELEASE_FLUSH: Duration = Duration::from_millis(250);
+
 /// `crossover pair --listen [--bind <addr>]`
 pub async fn pair_listen(device_name: &str, bind: Option<String>) -> anyhow::Result<()> {
     let storage = open_secure_storage()?;
@@ -1311,6 +1319,7 @@ pub async fn run(
 
     // Inbound role: accept loop, one session at a time (two-machine scope).
     let listener = bind_listener(listen_bind.as_deref()).await?;
+    let session_ending = session_end_signal();
 
     println!();
     println!("{}", console::HELP);
@@ -1321,6 +1330,7 @@ pub async fn run(
             println!("Shutting down.");
         }
         () = log_metrics_periodically(&metrics) => {}
+        () = release_on_session_end(&session_ending, &control_events) => {}
         () = console_loop(&control_events) => {
             // The user typed a quit command (or stdin closed with one).
             println!("Shutting down.");
@@ -1356,6 +1366,11 @@ pub async fn run(
             Some(topology_events),
         ) => {}
     }
+    // At a Windows session end this teardown runs inside what remains of the
+    // capture window's hold on WM_ENDSESSION, and its awaits are not
+    // bounded individually: if it overruns, Windows ends the process and
+    // the peer releases on disconnect, which is the guarantee it never
+    // depended on this for.
     finish_run(
         handle.as_ref(),
         state_writer.as_ref(),
@@ -1365,6 +1380,39 @@ pub async fn run(
     )
     .await;
     Ok(())
+}
+
+/// Woken when the Windows session ends (shutdown, restart, logoff): the
+/// capture window hears it from Windows and this run then releases input and
+/// ends (feature/187). Registered on every OS; only Windows ever fires it.
+fn session_end_signal() -> Arc<tokio::sync::Notify> {
+    let session_ending = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::clone(&session_ending);
+    crossover_platform_windows::session_end::on_session_end(move || notify.notify_one());
+    session_ending
+}
+
+/// Once the Windows session is ending: end whichever control relationship
+/// exists — the same path as the console's release, so a controller sends the
+/// peer `ReleaseAllInput` and a controlled machine releases what it injected
+/// — then give that a moment to reach the wire before the run tears down.
+/// Nothing is left held on either machine; should the release not make it,
+/// the peer still releases everything when the session drops.
+async fn release_on_session_end(
+    session_ending: &tokio::sync::Notify,
+    control_events: &mpsc::Sender<InputControlEvent>,
+) {
+    session_ending.notified().await;
+    tracing::info!("Windows session ending: releasing input and shutting down");
+    println!("Windows session ending; shutting down.");
+    // Never wait on a full queue here: the time is bounded by Windows.
+    if control_events
+        .try_send(InputControlEvent::ReleaseControl)
+        .is_err()
+    {
+        tracing::warn!("could not queue the session-end release; the peer releases on disconnect");
+    }
+    tokio::time::sleep(SESSION_END_RELEASE_FLUSH).await;
 }
 
 /// End-of-run teardown: signal the outbound supervisor to stop, land the
@@ -3204,6 +3252,40 @@ mod tests {
     use crossover_security::{CertifiedIdentity, DeviceIdentity, TrustStore, TrustedPeer};
 
     use super::{SessionRegistry, TopologyEvent, age, registry_lock, revoked_session_ids};
+
+    /// The end of the Windows session (feature/187) ends control through the
+    /// ordinary release path — the one that sends the peer `ReleaseAllInput`
+    /// — before the run is let go, and it waits for nothing but that.
+    #[tokio::test(start_paused = true)]
+    async fn the_session_end_releases_control_before_the_run_ends() {
+        let session_ending = tokio::sync::Notify::new();
+        let (events, mut received) = tokio::sync::mpsc::channel(4);
+
+        // Fired before anyone waits: the permit is kept, as when Windows
+        // ends the session during startup.
+        session_ending.notify_one();
+        super::release_on_session_end(&session_ending, &events).await;
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crossover_core::InputControlEvent::ReleaseControl)
+        ));
+        assert!(received.try_recv().is_err(), "exactly one release");
+    }
+
+    /// A full control queue cannot hold the session end up: the release is
+    /// dropped (the peer releases on disconnect) and the run still ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_control_queue_does_not_hold_up_the_session_end() {
+        let session_ending = tokio::sync::Notify::new();
+        let (events, _received) = tokio::sync::mpsc::channel(1);
+        events
+            .try_send(crossover_core::InputControlEvent::RequestControl)
+            .unwrap();
+
+        session_ending.notify_one();
+        super::release_on_session_end(&session_ending, &events).await;
+    }
 
     /// A `--left` run must not start depending on what the platform can
     /// *name*. The side model picks its crossing edge by position and
