@@ -441,3 +441,33 @@ controlled side, which revokes, so the controller returns to `LOCAL` on the
 resulting release with no transitional state of its own. ARCHITECTURE §5.1's
 diagram is corrected to the `LOCAL / REQUESTING / REMOTE` the code has always
 had.
+
+## Addendum (2026-12-02): a display turning off comes to rest in neutral
+
+The controlled machine's console display turning off joins the secure-desktop
+switch and genuine local input as a machine-driven give-up (feature/195): it
+drains what it holds, tells the peer to release, and neither machine then
+controls the other. It applies to any controlled Windows machine, whatever
+turned the display off, an idle timeout included; it is not limited to Modern
+Standby. The reason is a Modern Standby laptop that went to sleep while its
+controller held a key and woke at once. This is meant to stop input being
+forwarded to a machine going to sleep; it does not promise the machine stays
+asleep. The release of a held key is itself injected input, the release frame
+races the machine's freeze, and the user may cross back. Only the controlled
+side acts; a controller's own
+display turning off changes nothing, since its user may be working on the
+peer.
+
+The release carries no entry point, so the controller's cursor is not moved:
+it stays where capture froze it, after an edge crossing on the crossing
+column itself. Detection restarts there primed, hence disarmed by the re-arm
+margin above, so jitter within `REARM_MARGIN` does not cross back. Moving
+further than that into the screen, or along the edge past the end of the
+monitor's edge, and back to the edge crosses again. After control taken
+without crossing (the console) the cursor rests wherever it was.
+
+**Deferring the release was rejected.** Holding a key's release until the
+machine wakes would avoid injecting into a machine whose screen has just gone
+dark, which may wake it (not established). But the key would then be held
+through the lock and sign-in screens, and a stuck modifier there is worse
+than a possible wake (FR-4.4).

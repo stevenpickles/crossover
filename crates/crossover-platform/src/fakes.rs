@@ -22,7 +22,10 @@ use crate::input::{
     InputCapture, InputError, InputEvent, InputInjector, InputSink, KeyEvent, PointerEvent,
 };
 use crate::link::{LinkState, LinkStateProbe};
-use crate::power::{ResumeListener, ResumeSubscribeError, ResumeSubscription, SystemResumeSource};
+use crate::power::{
+    DisplayListener, DisplayPower, ResumeListener, ResumeSubscribeError, ResumeSubscription,
+    SystemResumeSource,
+};
 use crate::secure_storage::{SecureStorage, SecureStorageError};
 use crate::service::{ServiceError, ServiceManager, ServiceStatus};
 use crate::virtual_file::{VirtualFile, VirtualFileClipboard};
@@ -954,8 +957,9 @@ impl LinkStateProbe for FakeLinkStateProbe {
 }
 
 /// Scriptable [`SystemResumeSource`]: a test calls [`Self::resume`] where
-/// the OS would have woken the machine, and [`Self::suspend`] where it would
-/// have announced a sleep.
+/// the OS would have woken the machine, [`Self::suspend`] where it would
+/// have announced a sleep, and [`Self::display`] where it would have
+/// reported the display's power state.
 ///
 /// Holds at most one listener of each kind, like the real registrations a
 /// run makes; each subscription it hands out clears its listener on drop, so
@@ -964,8 +968,10 @@ impl LinkStateProbe for FakeLinkStateProbe {
 pub struct FakeResumeSource {
     listener: Arc<Mutex<Option<ResumeListener>>>,
     suspend_listener: Arc<Mutex<Option<ResumeListener>>>,
+    display_listener: Arc<Mutex<Option<DisplayListener>>>,
     refuse: Mutex<Option<String>>,
     refuse_suspend: Mutex<Option<String>>,
+    refuse_display: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for FakeResumeSource {
@@ -991,6 +997,25 @@ impl FakeResumeSource {
     /// Make the next `subscribe_suspend` fail with `reason`.
     pub fn refuse_next_suspend_subscribe(&self, reason: &str) {
         *lock(&self.refuse_suspend) = Some(reason.to_owned());
+    }
+
+    /// Make the next `subscribe_display` fail with `reason`.
+    pub fn refuse_next_display_subscribe(&self, reason: &str) {
+        *lock(&self.refuse_display) = Some(reason.to_owned());
+    }
+
+    /// Report one display power state to the current display listener, if
+    /// any.
+    pub fn display(&self, power: DisplayPower) {
+        if let Some(listener) = lock(&self.display_listener).as_ref() {
+            listener(power);
+        }
+    }
+
+    /// Whether a display listener is currently subscribed.
+    #[must_use]
+    pub fn is_display_subscribed(&self) -> bool {
+        lock(&self.display_listener).is_some()
     }
 
     /// Report one imminent suspend to the current suspend listener, if any.
@@ -1021,13 +1046,13 @@ impl FakeResumeSource {
 }
 
 /// Clears the fake's listener on drop, as the real unregistration does.
-struct FakeResumeSubscription {
-    listener: Arc<Mutex<Option<ResumeListener>>>,
+struct FakeResumeSubscription<L: Send> {
+    listener: Arc<Mutex<Option<L>>>,
 }
 
-impl ResumeSubscription for FakeResumeSubscription {}
+impl<L: Send> ResumeSubscription for FakeResumeSubscription<L> {}
 
-impl Drop for FakeResumeSubscription {
+impl<L: Send> Drop for FakeResumeSubscription<L> {
     fn drop(&mut self) {
         *lock(&self.listener) = None;
     }
@@ -1057,6 +1082,19 @@ impl SystemResumeSource for FakeResumeSource {
         *lock(&self.suspend_listener) = Some(listener);
         Ok(Box::new(FakeResumeSubscription {
             listener: Arc::clone(&self.suspend_listener),
+        }))
+    }
+
+    fn subscribe_display(
+        &self,
+        listener: DisplayListener,
+    ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
+        if let Some(reason) = lock(&self.refuse_display).take() {
+            return Err(ResumeSubscribeError { reason });
+        }
+        *lock(&self.display_listener) = Some(listener);
+        Ok(Box::new(FakeResumeSubscription {
+            listener: Arc::clone(&self.display_listener),
         }))
     }
 }

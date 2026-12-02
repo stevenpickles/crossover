@@ -55,6 +55,16 @@ Builds that are not tagged releases identify themselves as such —
   releasing input and ending sessions so the peer sees a clean close`. Best
   effort: if the machine sleeps before the close goes out, the keepalive
   still ends the session as before. Windows only for now.
+- **A controlled machine whose display turns off is meant to hand control
+  back** (awaiting hardware confirmation). A laptop put to sleep with a key
+  held on the machine controlling it woke again at once; the held key is
+  the suspected cause. The controlled machine now ends the other's control
+  when its own display turns off, releasing anything held. This applies to
+  any controlled Windows machine and whatever turned the display off, an
+  idle timeout included. Sessions stay connected, and crossing back is
+  allowed. The
+  log says `console display turned off`, and the notice is
+  `PeerControlLostToDisplayOff`. Windows only for now.
 - **The listening machine no longer keeps a reconnecting peer waiting
   behind that peer's own dead session.** When only the dialing machine
   slept, or its cable or dock dropped, the listener held the half-open

@@ -218,7 +218,8 @@ windows = { version = "0.62", features = [
     # RegisterSuspendResumeNotification (callback form): the worker learns
     # the machine resumed from sleep, so it ends a session that died while
     # it was not running instead of waiting out the keepalive
-    # (docs/ARCHITECTURE.md §5.3).
+    # (docs/ARCHITECTURE.md §5.3). Also PowerSettingRegisterNotification: it
+    # learns its console display turned off.
     "Win32_System_Power",
     # RegQueryValueExW: reading the cached `EDID` value out of the monitor
     # hardware key SetupDi* above opens. Read-only, bounded before it
@@ -227,6 +228,8 @@ windows = { version = "0.62", features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_StationsAndDesktops",
+    # GUID_CONSOLE_DISPLAY_STATE, the power setting named above.
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     # FILEGROUPDESCRIPTORW and the CFSTR_* format names files paste through.
