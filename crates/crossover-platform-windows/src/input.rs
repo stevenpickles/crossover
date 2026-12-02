@@ -77,7 +77,15 @@ impl InputInjector for WindowsInputInjector {
         // Start menu here (ADR 0007, 2026-12-01). The mask key goes in just
         // before the first Win release, in the same batch so nothing can
         // land between. Forwarded input (`inject`) is never masked.
-        send_inputs(&masked_release_inputs(events))
+        let (inputs, mask_down_at) = masked_release_inputs(events);
+        let accepted = send_raw(&inputs)?;
+        if reserved_chord::mask_left_down(mask_down_at, accepted) {
+            // Cut short between the mask's press and its release: release it
+            // on its own, so the inert key is never left held. Best effort —
+            // the failure below is reported either way.
+            let _ = send_raw(&[mask_key_input(false)]);
+        }
+        check_accepted(accepted, inputs.len())
     }
 
     fn place_cursor(&self, position: CursorPoint) -> Result<(), InputError> {
@@ -92,7 +100,8 @@ impl InputInjector for WindowsInputInjector {
 /// The `INPUT`s for a batch of synthesized releases: as [`build_input`]
 /// builds them, with the mask key pressed and released just before the
 /// first Windows-key release ([`reserved_chord::win_release_mask_at`]).
-fn masked_release_inputs(events: &[InputEvent]) -> Vec<INPUT> {
+/// Also returns the mask press's index among the `INPUT`s, if there is one.
+fn masked_release_inputs(events: &[InputEvent]) -> (Vec<INPUT>, Option<usize>) {
     let keys: Vec<Option<(u16, bool)>> = events
         .iter()
         .map(|event| match event {
@@ -102,14 +111,16 @@ fn masked_release_inputs(events: &[InputEvent]) -> Vec<INPUT> {
         .collect();
     let mask_at = reserved_chord::win_release_mask_at(&keys);
     let mut inputs = Vec::with_capacity(events.len() + 2);
+    let mut mask_down_at = None;
     for (index, event) in events.iter().enumerate() {
         if mask_at == Some(index) {
+            mask_down_at = Some(inputs.len());
             inputs.push(mask_key_input(true));
             inputs.push(mask_key_input(false));
         }
         inputs.extend(build_input(event));
     }
-    inputs
+    (inputs, mask_down_at)
 }
 
 /// One tagged press or release of [`VK_MENU_MASK`], by virtual key (it has
@@ -138,7 +149,7 @@ pub(crate) fn mask_key_input(pressed: bool) -> INPUT {
 /// is down so the OS does not read that key's release as a tap and open the
 /// Start menu — the "menu mask key" technique (the `AutoHotkey` default mask
 /// key is this same code). Used by the injector's synthesized releases and
-/// by capture's seeded-Win repair and teardown restore (ADR 0007).
+/// by capture's seeded-Win repair and teardown (ADR 0007).
 pub(crate) const VK_MENU_MASK: u16 = 0xE8;
 
 /// Hand `inputs` to `SendInput` as one batch.
@@ -150,29 +161,34 @@ pub(crate) const VK_MENU_MASK: u16 = 0xE8;
 /// skipped, so the built count, not the event count, is what `SendInput`
 /// must accept.
 fn send_inputs(inputs: &[INPUT]) -> Result<(), InputError> {
-    if inputs.is_empty() {
-        return Ok(());
-    }
+    let accepted = send_raw(inputs)?;
+    check_accepted(accepted, inputs.len())
+}
 
+/// `SendInput` `inputs` as one batch, returning how many Windows accepted.
+fn send_raw(inputs: &[INPUT]) -> Result<usize, InputError> {
+    if inputs.is_empty() {
+        return Ok(0);
+    }
     let size = i32::try_from(size_of::<INPUT>()).map_err(|_| InputError::InjectionFailed {
         reason: "INPUT size does not fit in i32".to_owned(),
     })?;
     // SAFETY: `inputs` is a live slice of correctly initialised
     // INPUT structures, and `size` is that type's size, which is
     // exactly the contract SendInput documents.
-    let accepted = unsafe { SendInput(inputs, size) };
+    Ok(unsafe { SendInput(inputs, size) } as usize)
+}
 
-    if accepted as usize == inputs.len() {
+/// Turn an accepted count into the injection result.
+fn check_accepted(accepted: usize, sent: usize) -> Result<(), InputError> {
+    if accepted == sent {
         Ok(())
     } else {
         // A short count means the input stream was blocked — most
         // often another process holding it, or a higher-integrity
         // desktop. Report what was actually accepted.
         Err(InputError::InjectionFailed {
-            reason: format!(
-                "SendInput accepted {accepted} of {} events (input blocked?)",
-                inputs.len()
-            ),
+            reason: format!("SendInput accepted {accepted} of {sent} events (input blocked?)"),
         })
     }
 }
@@ -487,10 +503,12 @@ mod tests {
     /// the peer's Start menu does not open on a hand-back (ADR 0007).
     #[test]
     fn a_synthesized_win_release_is_masked() {
-        let inputs = masked_release_inputs(&[
+        let (inputs, mask_down_at) = masked_release_inputs(&[
             InputEvent::Key(KeyEvent::release(hid::LEFT_SHIFT)),
             InputEvent::Key(KeyEvent::release(hid::LEFT_GUI)),
         ]);
+        // The index a short count is judged against is the mask press.
+        assert_eq!(mask_down_at, Some(1));
         let shape = keys(&inputs);
         assert_eq!(shape.len(), 4);
         assert_eq!(shape[1], (VK_MENU_MASK, 0, false));
@@ -505,7 +523,9 @@ mod tests {
 
     #[test]
     fn a_synthesized_release_without_win_is_unchanged() {
-        let inputs = masked_release_inputs(&[InputEvent::Key(KeyEvent::release(hid::A))]);
+        let (inputs, mask_down_at) =
+            masked_release_inputs(&[InputEvent::Key(KeyEvent::release(hid::A))]);
+        assert_eq!(mask_down_at, None);
         assert_eq!(keys(&inputs).len(), 1);
         assert!(keys(&inputs).iter().all(|&(vk, _, _)| vk != VK_MENU_MASK));
     }

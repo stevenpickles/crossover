@@ -88,23 +88,23 @@
 //! - **The controller**, when capture ends with a Win physically held.
 //!   The hook swallowed its press, so the OS believes it up, and the
 //!   user's eventual release reaches the OS alone — a tap, by the OS's
-//!   reckoning. So teardown shows the OS the key held
-//!   ([`win_restore_at_teardown`]): a Win pressed during capture is
-//!   injected down and then masked; a *seeded* Win, whose press the OS
-//!   already saw, needs only the mask. The OS state then matches the
-//!   physical key, and the user's release completes a masked chord. This
-//!   is the seeded-Win repair's mirror image: that one shows the OS a
-//!   release it missed, this one a press.
-//!
-//! The controller-side restore must never leave Win held when the key is
-//! actually up: the user may let go between the hook's last word and the
-//! injection. So the keyboard hook stays installed (passing everything
-//! through) until it has seen the injected press, and judges it then
-//! ([`restored_win_verdict`]): the hook sees physical and injected events
-//! in the order the OS will act on them, so if the physical release came
-//! first the injected press is dropped. If the hook never sees it within a
-//! bound, the press is undone with a masked release — a possible Start
-//! menu, never a stuck key.
+//!   reckoning. What teardown does depends on what the OS believes
+//!   ([`win_end_at_teardown`]):
+//!   - A *seeded* Win, whose press the OS saw, is still down to the OS, so
+//!     teardown injects only the mask. The user's release then completes
+//!     a masked chord.
+//!   - A Win pressed *during* capture is up to the OS. Teardown injects no
+//!     press: the hook's belief that the key is held can be stale (a
+//!     release made on a secure desktop, or skipped under a hook timeout,
+//!     never reaches the hook), and an injected press nothing releases
+//!     would be a stuck Win. Instead the keyboard hook **lingers**,
+//!     suppressing nothing else, and swallows that key's events until its
+//!     release ([`linger_verdict`]), for a bounded time. The OS never sees
+//!     the release, so there is no tap. It swallows the presses too
+//!     (auto-repeat while held, or a fresh press if the belief was stale),
+//!     so the OS never sees a Win press without its release and nothing can
+//!     stick. A wrong belief costs at most one swallowed Win tap within the
+//!     bound.
 //!
 //! **Deliberately not Windows-gated**, for [`crate::edid`]'s reason: the
 //! decision is pure (virtual-key codes in, a verdict out) and is unit-tested
@@ -262,47 +262,58 @@ pub fn win_release_mask_at(keys: &[Option<(u16, bool)>]) -> Option<usize> {
         .position(|key| matches!(key, Some((usage, false)) if is_win_usage(*usage)))
 }
 
-/// What capture teardown shows the OS about one Windows key (see the
-/// module).
+/// Whether a short `SendInput` count stopped a masked batch between the
+/// mask key's press and its release, so the release must be sent on its
+/// own. `mask_down_at` is the mask press's index among the `INPUT`s sent,
+/// `accepted` how many Windows took, in order.
+#[must_use]
+pub fn mask_left_down(mask_down_at: Option<usize>, accepted: usize) -> bool {
+    mask_down_at.is_some_and(|at| accepted == at + 1)
+}
+
+/// What capture teardown does about one Windows key so its release does
+/// not open the Start menu (see the module). Never injects a Win press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WinRestore {
+pub enum WinEnd {
     /// Nothing: the key is up, or the OS's view of it does not matter.
     Nothing,
     /// The OS already saw the press (a seeded key still held): inject only
     /// the mask, so the user's release is not a tap.
     Mask,
-    /// The hook swallowed the press: inject the key down, then the mask, so
-    /// the OS state matches the physical key and its release is not a tap.
-    PressAndMask,
+    /// The hook swallowed the press, so the OS believes the key up: keep the
+    /// hook (suppressing nothing else) to swallow the key until its release
+    /// ([`linger_verdict`]).
+    Linger,
 }
 
-/// Decide [`WinRestore`] for one Windows key at teardown. `hook_down` is
-/// whether the hook believes the key physically held, `seeded` whether that
-/// hold dates from before capture (its press seen by the OS), and
-/// `locking` whether capture is ending because of Win+L — the machine is
-/// locking, the release will be made on the secure desktop, and nothing is
-/// to be gained by touching the key state of the desktop being left.
+/// Decide [`WinEnd`] for one Windows key at teardown. `hook_down` is
+/// whether the hook believes the key physically held (possibly stale),
+/// `seeded` whether that hold dates from before capture (its press seen by
+/// the OS), and `locking` whether capture is ending because of Win+L — the
+/// machine is locking, the release will be made on the secure desktop, and
+/// the desktop being left is not touched.
 #[must_use]
-pub fn win_restore_at_teardown(hook_down: bool, seeded: bool, locking: bool) -> WinRestore {
+pub fn win_end_at_teardown(hook_down: bool, seeded: bool, locking: bool) -> WinEnd {
     match (hook_down && !locking, seeded) {
-        (false, _) => WinRestore::Nothing,
-        (true, true) => WinRestore::Mask,
-        (true, false) => WinRestore::PressAndMask,
+        (false, _) => WinEnd::Nothing,
+        (true, true) => WinEnd::Mask,
+        (true, false) => WinEnd::Linger,
     }
 }
 
-/// What the hook does with one of Crossover's own injected Windows-key
-/// events while a teardown restore of that key is pending (see the module).
-/// Returns `(pass, still_pending)`: the restoring press passes only if the
-/// key is still physically held by the time the hook sees it — otherwise
-/// the physical release came first and the press would stick. Anything else
-/// passes and leaves the restore pending.
+/// What the lingering hook does with one physical event of a Windows key
+/// (see the module). Returns `(swallow, still_lingering)`: while the key
+/// lingers, every press (auto-repeat, or a fresh press after a stale
+/// belief) and the release are swallowed, and the release ends the linger.
+/// Swallowing both halves is what makes a wrong belief harmless: the OS is
+/// never shown a press without its release. Not lingering: passes, as
+/// always.
 #[must_use]
-pub fn restored_win_verdict(pending: bool, pressed: bool, physically_down: bool) -> (bool, bool) {
-    if pending && pressed {
-        (physically_down, false)
+pub fn linger_verdict(lingering: bool, pressed: bool) -> (bool, bool) {
+    if lingering {
+        (true, pressed)
     } else {
-        (true, pending)
+        (false, false)
     }
 }
 
@@ -339,62 +350,97 @@ mod tests {
     }
 
     #[test]
-    fn teardown_restores_a_win_held_only_as_the_os_needs() {
-        use WinRestore::{Mask, Nothing, PressAndMask};
-        // Up: nothing to show.
-        assert_eq!(win_restore_at_teardown(false, false, false), Nothing);
-        assert_eq!(win_restore_at_teardown(false, true, false), Nothing);
-        // Pressed during capture: the OS never saw it.
-        assert_eq!(win_restore_at_teardown(true, false, false), PressAndMask);
+    fn a_batch_cut_after_the_mask_press_needs_the_mask_release() {
+        // Mask press at index 2, its release at 3.
+        assert!(mask_left_down(Some(2), 3));
+        // Cut before the mask, or after its release: nothing held.
+        assert!(!mask_left_down(Some(2), 2));
+        assert!(!mask_left_down(Some(2), 4));
+        assert!(!mask_left_down(Some(2), 0));
+        assert!(!mask_left_down(None, 1));
+    }
+
+    #[test]
+    fn teardown_never_presses_win_and_lingers_only_for_a_swallowed_press() {
+        use WinEnd::{Linger, Mask, Nothing};
+        // Up: nothing to do.
+        assert_eq!(win_end_at_teardown(false, false, false), Nothing);
+        assert_eq!(win_end_at_teardown(false, true, false), Nothing);
+        // Pressed during capture: the OS never saw it — linger.
+        assert_eq!(win_end_at_teardown(true, false, false), Linger);
         // Held since before capture: the OS has it down already.
-        assert_eq!(win_restore_at_teardown(true, true, false), Mask);
+        assert_eq!(win_end_at_teardown(true, true, false), Mask);
         // Locking: the release happens on the secure desktop.
-        assert_eq!(win_restore_at_teardown(true, false, true), Nothing);
-        assert_eq!(win_restore_at_teardown(true, true, true), Nothing);
+        assert_eq!(win_end_at_teardown(true, false, true), Nothing);
+        assert_eq!(win_end_at_teardown(true, true, true), Nothing);
     }
 
     #[test]
-    fn a_restoring_press_passes_only_while_the_key_is_still_held() {
-        // Still held: the OS is shown the press, the restore is done.
-        assert_eq!(restored_win_verdict(true, true, true), (true, false));
-        // Released before the hook saw our press: drop it, or Win sticks.
-        assert_eq!(restored_win_verdict(true, true, false), (false, false));
-        // Our own releases (the repair, an undo) always pass.
-        assert_eq!(restored_win_verdict(true, false, false), (true, true));
-        // No restore pending: our injections pass untouched.
-        for (pressed, down) in [(true, true), (true, false), (false, true), (false, false)] {
-            assert_eq!(restored_win_verdict(false, pressed, down), (true, false));
+    fn the_linger_swallows_the_key_until_its_release() {
+        // Auto-repeat while held: swallowed, still lingering.
+        assert_eq!(linger_verdict(true, true), (true, true));
+        // The release: swallowed, and the linger is over.
+        assert_eq!(linger_verdict(true, false), (true, false));
+        // Not lingering: everything passes.
+        assert_eq!(linger_verdict(false, true), (false, false));
+        assert_eq!(linger_verdict(false, false), (false, false));
+    }
+
+    /// Run physical Win events through the lingering hook, returning what
+    /// the OS ends up believing and whether it ever saw a lone release (a
+    /// tap: the Start menu). The OS starts believing the key up, as after a
+    /// press the capturing hook swallowed. `expire_after` models the bound:
+    /// the hook is removed after that many events.
+    fn linger_os(events: &[bool], expire_after: usize) -> (bool, bool) {
+        let mut lingering = true;
+        let mut os_down = false;
+        let mut lone_release = false;
+        for (index, &pressed) in events.iter().enumerate() {
+            let hooked = index < expire_after;
+            let swallow = if hooked {
+                let (swallow, still) = linger_verdict(lingering, pressed);
+                lingering = still;
+                swallow
+            } else {
+                false
+            };
+            if !swallow {
+                lone_release |= !pressed && !os_down;
+                os_down = pressed;
+            }
         }
+        (os_down, lone_release)
     }
 
     #[test]
-    fn a_restore_never_leaves_win_held_after_the_physical_release() {
-        // Model the race: the OS acts on events in the order the hook sees
-        // them. Whether the physical release comes before or after the
-        // restoring press, once both are through the OS holds no Win.
-        for release_first in [true, false] {
-            let mut os_down = false; // the hook swallowed the press
-            let mut physical = true;
-            let mut pending = true;
-            // (ours, pressed): our restoring press, the physical release.
-            let mut events = vec![(true, true), (false, false)];
-            if release_first {
-                events.reverse();
+    fn a_correct_belief_swallows_the_release_so_there_is_no_tap() {
+        // Held across the crossing, repeating, then let go.
+        let (os_down, tap) = linger_os(&[true, true, true, false], usize::MAX);
+        assert!(!os_down);
+        assert!(!tap, "the release must not reach the OS alone");
+    }
+
+    #[test]
+    fn a_stale_belief_never_leaves_win_held() {
+        // The hook missed the release (secure desktop, hook timeout): the
+        // key is already up. Whatever the user does next — a tap, a hold,
+        // nothing — and wherever the bound falls, the OS never ends with
+        // Win held: the linger swallows a press only with its release.
+        let sequences: [&[bool]; 4] = [
+            &[],
+            &[true, false],
+            &[true, true, true, false],
+            &[true, false, true, false],
+        ];
+        for events in sequences {
+            for expire_after in 0..=events.len() {
+                let (os_down, _) = linger_os(events, expire_after);
+                let physical_down = events.last().copied().unwrap_or(false);
+                assert_eq!(
+                    os_down, physical_down,
+                    "{events:?}, bound after {expire_after}: OS disagrees with the key"
+                );
             }
-            for (ours, pressed) in events {
-                if ours {
-                    let (pass, still) = restored_win_verdict(pending, pressed, physical);
-                    pending = still;
-                    if pass {
-                        os_down = pressed;
-                    }
-                } else {
-                    physical = pressed;
-                    os_down = pressed; // passed through: not suppressing
-                }
-            }
-            assert!(!os_down, "release_first={release_first}: Win left held");
-            assert!(!pending);
         }
     }
 
