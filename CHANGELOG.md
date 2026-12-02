@@ -30,9 +30,9 @@ Builds that are not tagged releases identify themselves as such —
   handed back, and releasing Win afterwards opened the controlling
   machine's too: each saw Win go down and up with nothing between, which
   Windows reads as a tap. Releases made because control ended now press
-  and release an inert "mask" key first, and the controlling machine is
-  shown the Win key still held when capture ends, so the eventual release
-  is not a tap. A Win tapped deliberately on the controller still opens
+  and release an inert "mask" key first, and the controlling machine
+  swallows the release of a Win key still held when capture ends (for up
+  to 5 seconds), so it never reaches Windows as a tap. A Win tapped deliberately on the controller still opens
   the Start menu on the controlled machine. See ADR 0007's 2026-12-01
   addendum.
 
