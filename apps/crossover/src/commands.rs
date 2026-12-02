@@ -3240,15 +3240,33 @@ impl InboundAccept<'_> {
             certified: self.certified,
             trust: &trust,
         };
-        match pending.establish(&local, self.options).await {
-            Ok(session) => Some(session),
+        let session = match pending.establish(&local, self.options).await {
+            Ok(session) => session,
             Err(error) => {
                 tracing::warn!(error = %error, "inbound session failed");
                 // Avoid a hot loop if the failure is instantaneous.
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                None
+                return None;
             }
+        };
+        // Judged again at the moment of adoption. The handshake can take up
+        // to the establishment timeout, and a peer revoked inside it would
+        // otherwise get a fresh session — and, beside a held one, end it —
+        // until the next revocation poll noticed.
+        let fingerprint = session.info().peer_fingerprint;
+        let still_trusted = load_trust_off_task(self.storage)
+            .await
+            .is_ok_and(|trust| trust.find_by_fingerprint(fingerprint).is_some());
+        if !still_trusted {
+            tracing::warn!(
+                session_id = %session.info().session_id,
+                peer_id = %fingerprint,
+                "peer revoked (or trust store unreadable) during its handshake; not adopted"
+            );
+            let _ = tokio::time::timeout(TURN_AWAY_CLOSE_BUDGET, session.close()).await;
+            return None;
         }
+        Some(session)
     }
 
     /// Keep accepting while a session with `held` is live, and resolve with
@@ -5090,6 +5108,8 @@ mod tests {
         addr: std::net::SocketAddr,
         control: tokio::sync::mpsc::Receiver<crossover_core::InputControlEvent>,
         registry: SessionRegistry,
+        /// A's own trust store, so a test can revoke a peer mid-run.
+        storage: Arc<dyn crossover_platform::SecureStorage>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -5181,6 +5201,7 @@ mod tests {
             spool_open: false,
         };
         let loop_registry = Arc::clone(&registry);
+        let rig_storage = Arc::clone(&storage);
         let task = tokio::spawn(async move {
             let metrics = Arc::new(crossover_core::Metrics::new());
             let resume = crossover_core::ResumeNotifier::new();
@@ -5206,6 +5227,7 @@ mod tests {
             addr,
             control: control_rx,
             registry,
+            storage: rig_storage,
             task,
         }
     }
@@ -5349,6 +5371,64 @@ mod tests {
         assert!(ended.is_err(), "the other peer got a frame: {ended:?}");
         rig.assert_quiet().await;
 
+        assert_eq!(rig.live_sessions(), vec![held]);
+        rig.task.abort();
+    }
+
+    /// A TCP relay to `target` that connects through at once — so A has the
+    /// connection, and has read its trust store for it — but carries no
+    /// bytes until `release` fires: a handshake held in flight for exactly
+    /// as long as a test needs.
+    async fn held_relay(
+        target: std::net::SocketAddr,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = relay.local_addr().unwrap();
+        let (release, released) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut inbound, _) = relay.accept().await.unwrap();
+            let mut outbound = tokio::net::TcpStream::connect(target).await.unwrap();
+            let _ = released.await;
+            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+        });
+        (addr, release)
+    }
+
+    /// A peer revoked while its handshake is in flight passed the trust read
+    /// taken when its connection arrived; the second read, at adoption,
+    /// must turn it away. Beside a held session that matters twice: the
+    /// revoked peer must neither get a session nor end the held one.
+    #[tokio::test]
+    async fn a_peer_revoked_during_its_handshake_is_not_adopted() {
+        use crossover_core::InputControlEvent;
+        use crossover_security::TrustStore;
+
+        let a = Device::new("machine-a");
+        let mut b = Device::new("machine-b");
+        b.trust.add_peer(a.record()).unwrap();
+        let b_id = b.identity.device_id();
+        let mut rig = listening_rig(a, &[&b]).await;
+
+        let _held = b.dial(rig.addr).await.expect("first session");
+        let InputControlEvent::SessionEstablished { session: held } =
+            rig.next_session_event().await
+        else {
+            panic!("the first session was not announced");
+        };
+
+        // B redials through the relay: A accepts and reads trust, B trusted.
+        let (relay, release) = held_relay(rig.addr).await;
+        let dial = tokio::spawn(async move { b.dial(relay).await.map(|_| ()) });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        // Revoked mid-handshake, then the handshake is let through.
+        let mut store = TrustStore::load(&*rig.storage).unwrap();
+        assert!(store.remove_by_peer_id(b_id).is_some());
+        store.save(&*rig.storage).unwrap();
+        release.send(()).unwrap();
+        let _ = dial.await;
+
+        rig.assert_quiet().await;
         assert_eq!(rig.live_sessions(), vec![held]);
         rig.task.abort();
     }
