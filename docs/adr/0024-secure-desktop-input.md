@@ -295,12 +295,12 @@ recorded here per the ADR process.
 **Threat model.** Two new threats are recorded in
 [SECURITY.md](../SECURITY.md) §6 as proposed:
 
-- **T24** — a paired, granted peer can attempt passwords or PINs on B's
+- **T25** — a paired, granted peer can attempt passwords or PINs on B's
   sign-in screen, and with the elevation grant can answer UAC prompts.
   This is what the capability *is*; containment is both grants default off,
   the machine switch, Windows' own lockout policy, and logging every
   secure-desktop grant and release (never the keys).
-- **T25** — a compromised user worker (or any same-session process that
+- **T26** — a compromised user worker (or any same-session process that
   wins the pipe) sends input to the secure desktop. Bounded by the
   injector's fixed message set (it can type and click, nothing more), the
   pipe's DACL and PID check, and the machine switch plus the
