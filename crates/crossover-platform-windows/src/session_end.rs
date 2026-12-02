@@ -15,9 +15,18 @@
 //! registered, a non-blocking wake — and then holds `WM_ENDSESSION` for at
 //! most [`SESSION_END_GRACE`] while the application ends control (sending
 //! `ReleaseAllInput` to the peer), finishes its run, and exits the process
-//! with success. The exit ends the wait. A clean exit also tells the service
-//! the worker quit on purpose, so it is not relaunched mid-shutdown
-//! (`WorkerExit::Clean` in [`crate::worker_supervisor`]).
+//! with the dedicated code `WorkerExit::SESSION_ENDED`
+//! ([`crate::worker_supervisor`]). The exit ends the wait. The code tells the
+//! service the worker left for the end of its session: it relaunches it only
+//! if the session turns out to continue (a cancelled shutdown), never into a
+//! logoff or a shutdown.
+//!
+//! `WM_ENDSESSION` arriving with `ENDSESSION_CLOSEAPP` — the Restart Manager
+//! asking the process to close so an installer can replace its files — is
+//! handled the same way, deliberately: the worker releases input and exits,
+//! and the service relaunches it once the settle window has passed, as for a
+//! cancelled shutdown. An upgrade that replaces the binaries stops the
+//! service first, so no relaunch races it.
 //!
 //! This half is plain `std` and deliberately not Windows-gated, like
 //! [`crate::worker_supervisor`]: the coordination is unit-tested on every CI
@@ -109,9 +118,9 @@ pub fn on_session_end(listener: impl Fn() + Send + Sync + 'static) {
     PROCESS.set_listener(Box::new(listener));
 }
 
-/// Whether this process's session has started ending. The application exits
-/// with success when it has, whatever ended its run, so the service reads the
-/// exit as intentional and does not relaunch it.
+/// Whether this process's session has started ending. The application then
+/// exits with `WorkerExit::SESSION_ENDED`, whatever ended its run, so the
+/// service relaunches it only if the session survives.
 #[must_use]
 pub fn is_ending() -> bool {
     PROCESS.is_ending()

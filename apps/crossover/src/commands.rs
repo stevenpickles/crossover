@@ -1366,6 +1366,11 @@ pub async fn run(
             Some(topology_events),
         ) => {}
     }
+    // At a Windows session end this teardown runs inside what remains of the
+    // capture window's hold on WM_ENDSESSION, and its awaits are not
+    // bounded individually: if it overruns, Windows ends the process and
+    // the peer releases on disconnect, which is the guarantee it never
+    // depended on this for.
     finish_run(
         handle.as_ref(),
         state_writer.as_ref(),

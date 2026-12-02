@@ -503,7 +503,11 @@ impl InputCapture for WindowsInputCapture {
     fn stop_capture(&self) -> Result<(), InputError> {
         // At session end the window procedure has already torn capture down
         // and is holding WM_ENDSESSION, so a request would only wait out its
-        // timeout — stalling the release this stop is part of.
+        // timeout — stalling the release this stop is part of. A request
+        // already in flight when the session started ending is not saved by
+        // this: it holds `ops` until its 5 s reply timeout, longer than the
+        // hold, so that release may not reach the peer — which still releases
+        // everything when the connection drops.
         if session_end::is_ending() {
             return Ok(());
         }
@@ -1141,7 +1145,12 @@ fn end_session() {
         waiting,
         "Windows session ending: input capture released"
     );
-    if waiting {
+    // Hold the message only with the hooks gone: a hook left installed on a
+    // thread that is sleeping would stall every input event system-wide
+    // until Windows timed it out. Without the hold, Windows may end the
+    // process before the application's release reaches the peer, which then
+    // releases on disconnect.
+    if waiting && torn_down {
         // Ended early by the process exiting: the application exits as soon
         // as it has released input and finished its run.
         std::thread::sleep(SESSION_END_GRACE);
