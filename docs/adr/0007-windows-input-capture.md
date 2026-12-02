@@ -143,3 +143,30 @@ that composes with the hook pipeline. Specifics:
 - Hook installation requires a message pump thread per process, already
   precedented by the clipboard listener; the two threads stay separate
   so a stall in one cannot starve the other.
+
+## Addendum: the capture window and the end of the session (2026-12-02)
+
+The pump's hidden window is top-level, because Raw Input is not delivered to
+message-only windows. That makes it the worker's only window Windows asks
+at shutdown, restart, and logoff. Built from the prebuilt `STATIC` class, it
+handled no end-of-session message, and on 2026-12-01 Windows briefly listed
+`crossover-input-capture` as preventing shutdown.
+
+The window now has its own class and window procedure (feature/187):
+
+- `WM_QUERYENDSESSION` is always allowed. Crossover never blocks the end of a
+  session.
+- `WM_ENDSESSION` with `TRUE` is handled inside the procedure, because
+  Windows may end the process as soon as the procedure returns. Suppression
+  stops, capture is torn down, and the hooks are removed before anything
+  waits, so no hook callback stalls on the busy pump (R-2). The application
+  is then told through `crossover-platform-windows::session_end`, and the
+  message is held for at most 1.5 s. In that time the application ends
+  control through the ordinary release path (`ReleaseAllInput` to the peer,
+  or releasing what it injected) and exits with success. The peer still
+  releases everything on disconnect if the message does not get out.
+- `WM_ENDSESSION` with `FALSE` (the end was cancelled) changes nothing.
+
+While the session is ending, `stop_capture` returns at once and refuses a
+new `start_capture`. The pump is parked in `WM_ENDSESSION` and could not
+answer either request, so a request would only stall the release.

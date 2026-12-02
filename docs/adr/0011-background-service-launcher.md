@@ -184,3 +184,38 @@ backoff waits and the delay chosen, SCM stop/shutdown controls (with which
 control fired), and session-change notifications with the probed result.
 `crossover service install` and `crossover service status` now print the log
 path so it is discoverable without reading this ADR.
+
+## Addendum: system shutdown and logoff notifications (2026-12-02)
+
+A hardware check on 2026-12-01 found the service relaunching the worker six
+seconds into a restart. Windows ended the worker as the session logged off
+for the restart (`DBG_TERMINATE_PROCESS`), the supervisor waited out its 5 s
+settle window (the feature/177 logoff fix), and the probe still found the
+user's token, so it launched a new worker into a session the restart was
+tearing down. The service accepted only `SERVICE_CONTROL_SHUTDOWN`, which
+arrives late, and it dropped the session-change event type, so nothing told
+it the session was going away.
+
+Fix (feature/187), within the responsibilities above:
+
+- The service now also accepts **`SERVICE_CONTROL_PRESHUTDOWN`**, keeping
+  `SHUTDOWN` as the fallback. Both stop supervision with a new
+  `StopReason::SystemShutdown`: from that point nothing is launched or
+  relaunched, a still-running worker gets a short grace (3 s) to exit by
+  itself before it is terminated, and the service reports `STOP_PENDING`
+  with a wait hint inside the preshutdown timeout. A plain stop
+  (`ServiceStopping`) still terminates the worker at once.
+- **`WTS_SESSION_LOGON` / `WTS_SESSION_LOGOFF` are decoded with their session
+  ids** and passed to the supervisor. Once a session is logging off it counts
+  as absent until a logon to it, even if the token probe still finds the
+  user. This also covers ordinary logoff, where the settle window was the
+  only guard before.
+- The worker exits with success when its own session ends (its capture
+  window handles `WM_ENDSESSION`; see ADR 0007's 2026-12-02 addendum). The
+  supervisor already reads a clean exit as an intentional quit, with no
+  relaunch until the next logon.
+
+The service's inputs are still only OS session state and its child's exit
+code, and the decisions stay in the pure `WorkerSupervisor`. The
+minimal-service invariant is unchanged: `crossover-svc` gains no
+dependency.
