@@ -342,7 +342,8 @@ pub struct FakeInputCapture {
     silently_lost: Mutex<bool>,
     fail_next_start: Mutex<Option<String>>,
     /// Simulates the user pressing the release escape gesture (both
-    /// Control keys on Windows); read-and-cleared by `escape_requested`.
+    /// Control keys on Windows) or a hand-back gesture such as Win+L;
+    /// read-and-cleared by `escape_requested`.
     escape: Mutex<bool>,
     /// Scriptable last-local-input tick for the cursor fail-safe; `None`
     /// (the default) reports no query available.
