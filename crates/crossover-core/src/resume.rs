@@ -133,11 +133,11 @@ impl ResumeWatch {
 /// this watch sees (resumes that land together coalesce into one line, as
 /// they coalesce into one action), however many sessions then act on it.
 ///
-/// Runs until every notifier is gone; spawn it with its own
-/// [`ResumeNotifier::watch`].
+/// Returns once every notifier is gone, since no resume can follow — unlike
+/// [`ResumeWatch::resumed`], which pends then so it can sit in a `select!`
+/// without ending it. Spawn it with its own [`ResumeNotifier::watch`].
 pub async fn log_resumes(mut watch: ResumeWatch) {
-    loop {
-        watch.resumed().await;
+    while watch.generation.changed().await.is_ok() {
         tracing::info!("system resumed; ending the suspect session and reconnecting now");
     }
 }
@@ -243,6 +243,19 @@ mod tests {
             });
         });
         assert_eq!(output.matches("system resumed;").count(), 1, "{output}");
+    }
+
+    /// The logger is a spawned task; it must end with its notifiers rather
+    /// than pend forever, and still log a resume that came just before.
+    #[tokio::test(start_paused = true)]
+    async fn the_logger_returns_once_every_notifier_is_gone() {
+        let notifier = ResumeNotifier::new();
+        let watch = notifier.watch();
+        notifier.notify();
+        drop(notifier);
+        timeout(QUIET, super::log_resumes(watch))
+            .await
+            .expect("log_resumes outlived every notifier");
     }
 
     #[test]
