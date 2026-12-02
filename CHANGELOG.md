@@ -16,6 +16,13 @@ Builds that are not tagged releases identify themselves as such —
 
 ### Fixed
 
+- **Win+L on the controlling machine no longer types an `l` on the other
+  one.** Windows locks the local machine on Win+L beneath Crossover's
+  keyboard hook, which cannot stop it, but the hook still saw the L and
+  forwarded it, so a stray `l` landed in whatever had focus on the peer.
+  That L is now dropped, with its release, while a Windows key is held;
+  Win itself is still forwarded and released as before. Other Windows-key
+  shortcuts are forwarded unchanged. See ADR 0007's 2026-12-02 addendum.
 - **A drawn layout no longer mis-maps onto the wrong monitor when Windows
   reorders its displays.** Monitors were identified by Windows' `\\.\DISPLAYn`
   names, which are assigned in enumeration order. After a lid or

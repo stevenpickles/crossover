@@ -861,6 +861,7 @@ Carried out of the phase, none of them blocking:
     L press; Win itself is released, so nothing is held. Win+L cannot be
     suppressed by a hook, so the fix is to drop the key that coincides with
     the desktop switch, or to document it.
+    Fixed in feature/188 (2026-12-02); awaiting hardware confirmation.
   - **A misleading edge warning.** "none of this machine's live screens
     matches the drawn arrangement" (`crossover-core/src/edge_driver.rs`)
     fires whenever the derived map has no crossings, including when a
