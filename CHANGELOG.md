@@ -16,6 +16,15 @@ Builds that are not tagged releases identify themselves as such —
 
 ### Fixed
 
+- **Win+L on the controlling machine no longer types an `l` on the other
+  one.** Windows locks the local machine on Win+L beneath Crossover's
+  keyboard hook, which cannot stop it, but the hook still saw the L and
+  forwarded it, so a stray `l` landed in whatever had focus on the peer.
+  That L is now dropped, with its release, while a Windows key is held,
+  and control is handed back to the locking machine, which releases Win
+  on the other one. Other Windows-key shortcuts are forwarded unchanged.
+  See ADR 0007's 2026-12-01 addendum.
+
 - **Reconnecting after a laptop wakes from sleep no longer takes 15–30 s.**
   The machine that dials out held its dead session until its keepalive gave
   up, and attempts made while its network was still coming back pushed the

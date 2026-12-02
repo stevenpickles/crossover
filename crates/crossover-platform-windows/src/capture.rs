@@ -19,10 +19,15 @@
 //!
 //! The hook callback does near-zero work (R-2): Windows silently
 //! removes a low-level hook whose callback overruns
-//! `LowLevelHooksTimeout` (~300 ms), so the callback reads one field,
-//! touches two atomics, and returns — no locks, no allocation, no
-//! logging. Everything else (translation, the sink call, diagnostics)
-//! happens on the pump thread's `WM_INPUT` path, outside the hook.
+//! `LowLevelHooksTimeout` (~300 ms), so the mouse callback reads one
+//! field, touches two atomics, and returns. The keyboard callback (below)
+//! does a few atomics and comparisons, then one of three things: a bounded
+//! enqueue under a mutex that never contends (the hook runs on the pump
+//! thread, which is also the only thread that drains it, so it never
+//! waits) plus a wake post; a post asking the pump to repair a Windows
+//! key's OS state; or nothing. No allocation beyond the queue, no
+//! logging. Everything else (translation, the sink
+//! call, diagnostics) happens on the pump thread after the hook returns.
 //!
 //! **Hook loss is detected, and the response is to fail closed.** A
 //! watchdog compares the hook's event count against Raw Input's: both
@@ -78,13 +83,24 @@
 //! unreachable. Pressing both Control keys sets a flag the driver polls
 //! to hand control back — the local user's guaranteed way out.
 //!
+//! **Win+L is not forwarded either** ([`crate::reserved_chord`]). Windows
+//! locks this machine on Win+L beneath the hook, so the hook cannot stop
+//! it, but it still reports the L — which, forwarded, typed a bare `l` on
+//! the peer. The hook tracks the Windows keys the way it tracks Control and
+//! drops that L, with its repeats and release, so the peer's key state
+//! stays balanced — and requests a hand-back through the escape flag,
+//! because the machine is locking and capture must not outlive it with
+//! stale key state. A Win held from before capture is seeded from the OS
+//! key state, and its swallowed release is repaired on this machine so
+//! that state does not go stale (see `reserved_chord`).
+//!
 //! Known limitation (R-6): applications taking exclusive raw input
 //! (games, some remote-desktop clients) may not honour suppression.
 //! Out of scope for this phase.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -98,7 +114,9 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetLastInputInfo, LASTINPUTINFO, VK_LCONTROL, VK_RCONTROL,
+    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY,
+    VK_LCONTROL, VK_RCONTROL,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT,
@@ -120,6 +138,7 @@ use windows::core::w;
 
 use crate::input::CROSSOVER_INJECTION_TAG;
 use crate::keymap;
+use crate::reserved_chord::{self, LKey, VK_LWIN, VK_RWIN};
 use crate::session_end::{self, SESSION_END_GRACE};
 
 /// Private message asking the pump thread to shut down.
@@ -130,6 +149,15 @@ const WM_APP_START_CAPTURE: u32 = WM_APP + 2;
 const WM_APP_STOP_CAPTURE: u32 = WM_APP + 3;
 /// Posted by the keyboard callback to wake the pump to drain `KEY_QUEUE`.
 const WM_APP_KEY_READY: u32 = WM_APP + 4;
+/// Posted by the keyboard callback when a seeded Windows key was released
+/// under capture, so the pump repairs the OS key state ([`REPAIR_LWIN`]).
+const WM_APP_REPAIR_WIN: u32 = WM_APP + 5;
+
+/// An unassigned virtual-key code, injected just before a repaired Win
+/// release so the OS does not read Win down … Win up with nothing between
+/// as a tap and open this machine's Start menu — the "menu mask key"
+/// technique (the `AutoHotkey` default mask key is this same code).
+const VK_MENU_MASK: u16 = 0xE8;
 
 /// Watchdog timer identity and period. One period bounds how long a
 /// silently removed hook can leak input locally before detection.
@@ -169,10 +197,34 @@ static CAPTURE_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Left/right Control currently held, tracked for the escape chord.
 static LEFT_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static RIGHT_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
-/// Set when the escape chord (both Control keys) is detected. The driver
+/// Set when the escape chord (both Control keys) is detected, or when a
+/// Win+L press is dropped (the machine is locking; [`crate::reserved_chord`]). The driver
 /// polls and clears it to release control — the local user's way out
 /// while every other key is being captured and sent to the peer.
 static ESCAPE_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Left/right Windows key currently held, tracked for the Win+L rule
+/// ([`crate::reserved_chord`]).
+static LEFT_WIN_DOWN: AtomicBool = AtomicBool::new(false);
+static RIGHT_WIN_DOWN: AtomicBool = AtomicBool::new(false);
+/// Where the L key stands for forwarding ([`LKey`], as its `u8`), so a
+/// release and its repeats go the way the press went — the peer never sees
+/// half of the pair ([`reserved_chord::reserved_chord_verdict`]).
+static L_KEY: AtomicU8 = AtomicU8::new(0);
+/// Windows keys seeded as held at install — pressed before capture, so the
+/// OS saw the press — whose release the hook has not yet seen. Their
+/// swallowed release must be repaired (`reserved_chord::seeded_win_release`).
+static LEFT_WIN_SEEDED: AtomicBool = AtomicBool::new(false);
+static RIGHT_WIN_SEEDED: AtomicBool = AtomicBool::new(false);
+/// Set by the hook for the pump: inject this key's release (masked) so the
+/// OS state matches the physical key. Left alone by teardown, so a repair
+/// already posted still runs.
+static REPAIR_LWIN: AtomicBool = AtomicBool::new(false);
+static REPAIR_RWIN: AtomicBool = AtomicBool::new(false);
+/// A repair of this key was refused, so the OS may still report it down
+/// although it is up: do not seed from it (`reserved_chord::seed_win`).
+/// Deliberately kept across captures — that is its whole purpose.
+static LWIN_UNTRUSTED: AtomicBool = AtomicBool::new(false);
+static RWIN_UNTRUSTED: AtomicBool = AtomicBool::new(false);
 /// The pump window, as a raw handle the keyboard callback posts to so the
 /// pump wakes and drains [`KEY_QUEUE`]. Zero when no capture is installed.
 static PUMP_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -206,6 +258,124 @@ fn enqueue_key(raw: RawKey) {
     let mut queue = KEY_QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
     if queue.len() < MAX_KEY_QUEUE {
         queue.push_back(raw);
+    }
+}
+
+/// Forget the Windows keys and the L key — on teardown, and on install
+/// before [`seed_win_state`], so state from one capture never decides a key
+/// in the next.
+fn reset_win_l_state() {
+    LEFT_WIN_DOWN.store(false, Ordering::Relaxed);
+    RIGHT_WIN_DOWN.store(false, Ordering::Relaxed);
+    LEFT_WIN_SEEDED.store(false, Ordering::Relaxed);
+    RIGHT_WIN_SEEDED.store(false, Ordering::Relaxed);
+    L_KEY.store(LKey::Up.to_u8(), Ordering::Relaxed);
+}
+
+/// Seed the Windows-key flags from the OS key state at install, so a Win
+/// already held when capture starts still makes the next L the lock chord —
+/// the hook never saw that press. A key whose last repair was refused is
+/// not believed while the OS still reports it down
+/// (`reserved_chord::seed_win`). Best effort: off the input desktop the
+/// query reads every key as up, which is the unseeded behaviour.
+fn seed_win_state() {
+    for (vk, down, seeded, untrusted) in [
+        (VK_LWIN, &LEFT_WIN_DOWN, &LEFT_WIN_SEEDED, &LWIN_UNTRUSTED),
+        (VK_RWIN, &RIGHT_WIN_DOWN, &RIGHT_WIN_SEEDED, &RWIN_UNTRUSTED),
+    ] {
+        let os_down = i32::try_from(vk).is_ok_and(|vk| {
+            // SAFETY: GetAsyncKeyState has no preconditions; it reads the
+            // calling desktop's key state and returns 0 when it cannot.
+            // The high (sign) bit set means the key is down now.
+            let state = unsafe { GetAsyncKeyState(vk) };
+            state < 0
+        });
+        let seed = reserved_chord::seed_win(os_down, untrusted.load(Ordering::Relaxed));
+        untrusted.store(seed.untrusted, Ordering::Relaxed);
+        down.store(seed.held, Ordering::Relaxed);
+        seeded.store(seed.held, Ordering::Relaxed);
+    }
+}
+
+/// Post `message` to the pump, if one is running. Thread-safe and cheap
+/// enough for the hook callback (R-2).
+fn wake_pump(message: u32) {
+    let hwnd = PUMP_HWND.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        // SAFETY: PostMessageW is thread-safe by API contract; a stale
+        // handle at worst fails harmlessly. The pump handles the message
+        // after the hook callback returns.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(hwnd as *mut core::ffi::c_void)),
+                message,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    }
+}
+
+/// Show the OS the release of each Windows key the hook flagged
+/// ([`REPAIR_LWIN`]), preceded by the mask key so it is not a Start-menu
+/// tap. Runs on the pump, off the hook. Tagged, so our own hook passes it
+/// through rather than capturing it. A refused injection (UIPI: an
+/// elevated window in front) leaves the OS state stale, so the key is
+/// marked untrusted for the next seeding.
+fn repair_win_releases() {
+    for (vk, repair, untrusted) in [
+        (VK_LWIN, &REPAIR_LWIN, &LWIN_UNTRUSTED),
+        (VK_RWIN, &REPAIR_RWIN, &RWIN_UNTRUSTED),
+    ] {
+        if !repair.swap(false, Ordering::Relaxed) {
+            continue;
+        }
+        let Ok(vk) = u16::try_from(vk) else {
+            continue;
+        };
+        let key = |vk: u16, flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: CROSSOVER_INJECTION_TAG,
+                },
+            },
+        };
+        let inputs = [
+            key(VK_MENU_MASK, KEYBD_EVENT_FLAGS(0)),
+            key(VK_MENU_MASK, KEYEVENTF_KEYUP),
+            key(vk, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY),
+        ];
+        let Ok(size) = i32::try_from(size_of::<INPUT>()) else {
+            untrusted.store(true, Ordering::Relaxed);
+            continue;
+        };
+        // SAFETY: `inputs` is a live array of correctly initialised
+        // keyboard INPUTs and `size` is INPUT's size, as SendInput requires.
+        let accepted = unsafe { SendInput(&inputs, size) };
+        // A short count is one sign of refusal, but UIPI can block the
+        // injection while SendInput still reports it accepted, so also
+        // re-read the key. Injected input is processed asynchronously, so
+        // "still down" may be a race rather than a refusal; marking it
+        // untrusted then costs only one unseeded capture, since the next
+        // seeding clears the mark as soon as the OS reports the key up.
+        // SAFETY: GetAsyncKeyState has no preconditions.
+        let still_down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+        if accepted as usize != inputs.len() || still_down {
+            untrusted.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                vk,
+                accepted,
+                still_down,
+                "could not confirm the repair of a Windows key released during \
+                 capture; it may read as held on this machine until tapped, and \
+                 is not seeded until the OS reports it up"
+            );
+        }
     }
 }
 
@@ -244,9 +414,9 @@ fn translate_key(raw: RawKey) -> Option<KeyEvent> {
 }
 
 /// The `WH_KEYBOARD_LL` callback. Near-zero work (R-2): read fields, track
-/// the Control modifiers for the escape chord, enqueue, wake the pump,
-/// return. No scan-code lookup or sink call here — those happen on the
-/// pump after this returns.
+/// the Control modifiers for the escape chord and the Windows keys for the
+/// Win+L rule, enqueue, wake the pump, return. No scan-code lookup or sink
+/// call here — those happen on the pump after this returns.
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         // SAFETY: for code >= 0 the WH_KEYBOARD_LL contract says lparam
@@ -273,6 +443,11 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         } else {
             false
         };
+        if vk == VK_LWIN {
+            LEFT_WIN_DOWN.store(pressed, Ordering::Relaxed);
+        } else if vk == VK_RWIN {
+            RIGHT_WIN_DOWN.store(pressed, Ordering::Relaxed);
+        }
 
         if SUPPRESSING.load(Ordering::Relaxed) {
             // The escape chord: a Control press while the other Control is
@@ -282,27 +457,60 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 ESCAPE_REQUESTED.store(true, Ordering::Relaxed);
                 return LRESULT(1);
             }
+            // A Win held since before capture: the OS saw its press, so
+            // the release swallowed here must be repaired, or the OS keeps
+            // it down (a stuck Win here, a stale seed next time).
+            let seeded = if vk == VK_LWIN {
+                Some((&LEFT_WIN_SEEDED, &REPAIR_LWIN))
+            } else if vk == VK_RWIN {
+                Some((&RIGHT_WIN_SEEDED, &REPAIR_RWIN))
+            } else {
+                None
+            };
+            if let Some((seeded, repair)) = seeded {
+                let (needs_repair, still_seeded) =
+                    reserved_chord::seeded_win_release(seeded.load(Ordering::Relaxed), pressed);
+                seeded.store(still_seeded, Ordering::Relaxed);
+                if needs_repair {
+                    repair.store(true, Ordering::Relaxed);
+                    wake_pump(WM_APP_REPAIR_WIN);
+                }
+            }
+            // Win+L: Windows locks this machine whatever we return, so the
+            // L is dropped rather than typed on the peer — still swallowed
+            // here, just never enqueued — and control is handed back, as
+            // the escape does, since the user is leaving this machine. A
+            // few comparisons (R-2).
+            let win_held =
+                LEFT_WIN_DOWN.load(Ordering::Relaxed) || RIGHT_WIN_DOWN.load(Ordering::Relaxed);
+            let verdict = reserved_chord::reserved_chord_verdict(
+                vk,
+                pressed,
+                win_held,
+                LKey::from_u8(L_KEY.load(Ordering::Relaxed)),
+            );
+            L_KEY.store(verdict.l_key.to_u8(), Ordering::Relaxed);
+            if verdict.hand_back {
+                ESCAPE_REQUESTED.store(true, Ordering::Relaxed);
+            }
+            if !verdict.forward {
+                return LRESULT(1);
+            }
             enqueue_key(RawKey {
                 scancode: u16::try_from(info.scanCode).unwrap_or(0),
                 extended: info.flags.0 & LLKHF_EXTENDED.0 != 0,
                 pressed,
                 injected: info.flags.0 & LLKHF_INJECTED.0 != 0,
             });
-            let hwnd = PUMP_HWND.load(Ordering::Relaxed);
-            if hwnd != 0 {
-                // SAFETY: PostMessageW is thread-safe by API contract; a
-                // stale handle at worst fails harmlessly. It wakes the
-                // pump to drain the queue after this callback returns.
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(hwnd as *mut core::ffi::c_void)),
-                        WM_APP_KEY_READY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
-            }
+            wake_pump(WM_APP_KEY_READY);
             return LRESULT(1); // suppress locally (the point of capture)
+        }
+        // Passed through: the OS sees this Win event itself, so its key
+        // state is true again and an earlier failed repair is moot.
+        if vk == VK_LWIN {
+            LWIN_UNTRUSTED.store(false, Ordering::Relaxed);
+        } else if vk == VK_RWIN {
+            RWIN_UNTRUSTED.store(false, Ordering::Relaxed);
         }
     }
     // SAFETY: forwarding exactly the arguments we received, as the hook
@@ -521,8 +729,9 @@ impl InputCapture for WindowsInputCapture {
     }
 
     fn escape_requested(&self) -> bool {
-        // Read-and-clear: the keyboard hook set it (both Control keys),
-        // and the caller acting on it releases control (ADR 0008).
+        // Read-and-clear: the keyboard hook set it (both Control keys, or
+        // a dropped Win+L), and the caller acting on it releases control
+        // (ADR 0008, ADR 0007's 2026-12-01 addendum).
         ESCAPE_REQUESTED.swap(false, Ordering::Relaxed)
     }
 
@@ -760,6 +969,12 @@ impl Pump {
         PUMP_HWND.store(self.hwnd.0 as isize, Ordering::Relaxed);
         LEFT_CTRL_DOWN.store(false, Ordering::Relaxed);
         RIGHT_CTRL_DOWN.store(false, Ordering::Relaxed);
+        reset_win_l_state();
+        // A repair whose wake was lost (the post failed) must not fire on
+        // a later, unrelated one.
+        REPAIR_LWIN.store(false, Ordering::Relaxed);
+        REPAIR_RWIN.store(false, Ordering::Relaxed);
+        seed_win_state();
         ESCAPE_REQUESTED.store(false, Ordering::Relaxed);
         KEY_QUEUE
             .lock()
@@ -857,6 +1072,11 @@ impl Pump {
         PUMP_HWND.store(0, Ordering::Relaxed);
         LEFT_CTRL_DOWN.store(false, Ordering::Relaxed);
         RIGHT_CTRL_DOWN.store(false, Ordering::Relaxed);
+        // The Win and L releases usually never come: the lock moves to the
+        // secure desktop, where hooks do not run, and the Win+L hand-back
+        // tears capture down here. Forget them, so the next capture's first
+        // L is judged afresh.
+        reset_win_l_state();
         ESCAPE_REQUESTED.store(false, Ordering::Relaxed);
         KEY_QUEUE
             .lock()
@@ -1231,6 +1451,9 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
                 }
             }
             WM_APP_KEY_READY => with_pump(Pump::on_key_ready),
+            // Not gated on owning capture: a repair posted just before
+            // teardown must still reach the OS.
+            WM_APP_REPAIR_WIN => repair_win_releases(),
             WM_TIMER if msg.wParam.0 == WATCHDOG_TIMER_ID => with_pump(Pump::on_watchdog_tick),
             WM_APP_START_CAPTURE => with_pump(Pump::on_start),
             WM_APP_STOP_CAPTURE => with_pump(Pump::on_stop),

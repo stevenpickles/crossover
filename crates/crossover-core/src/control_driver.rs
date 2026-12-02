@@ -354,9 +354,12 @@ impl InputControlDriver {
                             }
                         } else if self.capture.escape_requested() {
                             // The user pressed the release escape gesture
-                            // (both Control keys); hand control back — the
-                            // only way out while the keyboard is captured
-                            // and the console is unreachable (ADR 0008).
+                            // (both Control keys), or did something that
+                            // leaves this machine (Win+L, which locks it);
+                            // hand control back — the only way out while
+                            // the keyboard is captured and the console is
+                            // unreachable (ADR 0008, ADR 0007's 2026-12-01
+                            // addendum).
                             let actions = self.dispatch(ControlEvent::UserRelease);
                             if !self.execute(actions).await {
                                 return;
