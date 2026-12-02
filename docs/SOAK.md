@@ -1385,6 +1385,28 @@ dock-attached NIC flaps*, above). Next: run the pair through a switch. If
 drops continue there, collect both machines' logs around a drop and read
 which side ended the session and why before calling it environmental.
 
+### Check 2.6 on hardware (feature/185, 2026-12-01): passed
+
+Build `0.4.0-dev.732.gf09730243` on both machines, installed with
+`install.ps1`, layout redrawn once (revision 2). Ids read from
+`~/.crossover/state/topology.json`. Baseline on B: U2720Q
+`DEL41B7#4&DA1E7F2&0&UID20549`, laptop panel
+`SDC4196#4&DA1E7F2&0&UID8388688`, U3225QE `DEL436E#4&DA1E7F2&0&UID36934`;
+A: `DEL436E#5&2E987C96&0&UID41217`. The shared `4&DA1E7F2` belongs to B's
+graphics adapter (the panel carries it too), not to the dock.
+
+| Step | Result |
+|---|---|
+| Lid open, closed, reopened | Ids unchanged; crossing works in every state, including the way back with the lid closed (the original defect) |
+| Sleep and wake | Ids unchanged; cursor returned to A on sleep; reconnect slow (follow-up) |
+| Reboot B | Ids unchanged; crossing works. A was **not** rebooted (on its own stability soak) |
+| Undock and re-dock, same ports | Ids unchanged; crossing works |
+| Lock B (Win+L on B, and Start → Lock from A) | Control returned to A at the sign-in prompt (feature/87 release); crossing works after unlock |
+| Win+L pressed on A while controlling B | Locks **A** (Windows consumes Win+L before any hook); Win not held on B, but a bare `l` reached B (follow-up) |
+| Dock's Thunderbolt cable moved to another laptop port | **Inconclusive, not repeated.** The dock did not come up on that port (`aqnic650`: "CalDigit Thunderbolt 10G Ethernet: Hardware failure"), so no id could change; with only the panel live B matched it and crossed nothing — the fail-closed path. A restart then hung **after** the Event Log service stopped (event 6006), i.e. after user-mode shutdown, and needed a forced power-off (event 41): a driver-level hang, not Crossover. Back on the original port, the baseline ids returned unchanged |
+
+The follow-ups this found are in ROADMAP.md, Phase 8's follow-ups.
+
 ### Setup
 
 The standing pair from Phase 6/7, now on a different subnet and with a
