@@ -23,6 +23,12 @@
 //! suspend lets the peer see a clean close at once. It is a race against
 //! the power transition and may lose — the keepalive remains the backstop —
 //! but when it wins, the user gets their cursor back immediately.
+//!
+//! **The console display's power state is reported as well**
+//! ([`SystemResumeSource::subscribe_display`], feature/195): on a machine
+//! with only Modern Standby the screen turning off is the first step of
+//! going to sleep, so a controlled machine can act on it to stop being
+//! controlled (`crossover_core::resume`).
 
 /// Callback invoked once per reported power transition (a resume, or for a
 /// suspend subscription, a suspend).
@@ -31,7 +37,21 @@
 /// transition happened, and that is the whole message.
 pub type ResumeListener = Box<dyn Fn() + Send + Sync>;
 
-/// A live resume (or suspend) subscription. Dropping it unsubscribes; after the drop
+/// The power state of the machine's own display, as the OS reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayPower {
+    /// The display is on.
+    On,
+    /// The display is dimmed.
+    Dimmed,
+    /// The display is off.
+    Off,
+}
+
+/// Callback invoked with each display power state the platform reports.
+pub type DisplayListener = Box<dyn Fn(DisplayPower) + Send + Sync>;
+
+/// A live resume (or suspend, or display) subscription. Dropping it unsubscribes; after the drop
 /// returns, the listener is not invoked again.
 ///
 /// A trait object rather than a concrete type so each platform can hold
@@ -51,7 +71,7 @@ impl ResumeSubscription for NoResumeSubscription {}
 /// Never fatal to a run: the keepalive still detects a dead session on its
 /// own, only more slowly. The caller logs it and carries on.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("could not subscribe to system resume notifications: {reason}")]
+#[error("could not subscribe to system power notifications: {reason}")]
 pub struct ResumeSubscribeError {
     /// What the OS said.
     pub reason: String,
@@ -110,10 +130,34 @@ pub trait SystemResumeSource: std::fmt::Debug + Send + Sync {
         drop(listener);
         Ok(Box::new(NoResumeSubscription))
     }
+
+    /// Start delivering the console display's power state to `listener`
+    /// until the returned subscription is dropped — on an arbitrary thread,
+    /// under the same no-blocking, no-panic rules as [`Self::subscribe`].
+    ///
+    /// This reports *states*, not transitions: a platform may deliver the
+    /// current state when the subscription is made (Windows does) and may
+    /// repeat one. Telling a transition from a first report is the
+    /// listener's business, so that it is decided once, in portable code.
+    ///
+    /// The default reports nothing. Implementations must not guess a state:
+    /// a display reported off ends a peer's control of this machine.
+    ///
+    /// # Errors
+    ///
+    /// [`ResumeSubscribeError`] if the OS refused the registration.
+    fn subscribe_display(
+        &self,
+        listener: DisplayListener,
+    ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
+        drop(listener);
+        Ok(Box::new(NoResumeSubscription))
+    }
 }
 
 /// A [`SystemResumeSource`] for platforms with no implementation yet: it
-/// accepts the subscriptions and never reports a resume or a suspend.
+/// accepts the subscriptions and never reports a resume, a suspend or a
+/// display state.
 ///
 /// Silence is the honest answer here — the run behaves exactly as it did
 /// before resume notification existed, and keeping it in this crate means
@@ -152,8 +196,15 @@ mod tests {
                 seen.fetch_add(1, Ordering::Relaxed);
             }))
             .expect("the fallback never refuses");
+        let seen = Arc::clone(&calls);
+        let display = NoResumeSource
+            .subscribe_display(Box::new(move |_| {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }))
+            .expect("the fallback never refuses");
         drop(subscription);
         drop(suspend);
+        drop(display);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }
