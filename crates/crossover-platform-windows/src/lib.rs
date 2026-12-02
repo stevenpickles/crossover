@@ -41,6 +41,10 @@ pub mod link;
 // id-out half and the refresh rules are tested on every CI OS, though only
 // the Windows backend can fetch the device paths they consume.
 pub mod monitor_identity;
+// Pure reserved-chord rule (ADR 0007's 2026-12-02 addendum), deliberately
+// not Windows-gated for `edid`'s reason: the keyboard hook's Win+L decision
+// is unit-tested on every CI OS, though only the Windows hook calls it.
+pub mod reserved_chord;
 
 /// Bounded shutdown for the Win32 message-pump threads (see the module).
 /// Windows-gated with its callers: it logs through `tracing`, which is a

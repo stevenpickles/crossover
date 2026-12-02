@@ -63,6 +63,12 @@
 //! unreachable. Pressing both Control keys sets a flag the driver polls
 //! to hand control back — the local user's guaranteed way out.
 //!
+//! **Win+L is not forwarded either** ([`crate::reserved_chord`]). Windows
+//! locks this machine on Win+L beneath the hook, so the hook cannot stop
+//! it, but it still reports the L — which, forwarded, typed a bare `l` on
+//! the peer. The hook tracks the Windows keys the way it tracks Control and
+//! drops that L, with its release, so the peer's key state stays balanced.
+//!
 //! Known limitation (R-6): applications taking exclusive raw input
 //! (games, some remote-desktop clients) may not honour suppression.
 //! Out of scope for this phase.
@@ -103,6 +109,7 @@ use windows::core::w;
 
 use crate::input::CROSSOVER_INJECTION_TAG;
 use crate::keymap;
+use crate::reserved_chord::{self, VK_LWIN, VK_RWIN};
 
 /// Private message asking the pump thread to shut down.
 const WM_APP_SHUTDOWN: u32 = WM_APP + 1;
@@ -155,6 +162,14 @@ static RIGHT_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 /// polls and clears it to release control — the local user's way out
 /// while every other key is being captured and sent to the peer.
 static ESCAPE_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Left/right Windows key currently held, tracked for the Win+L rule
+/// ([`crate::reserved_chord`]).
+static LEFT_WIN_DOWN: AtomicBool = AtomicBool::new(false);
+static RIGHT_WIN_DOWN: AtomicBool = AtomicBool::new(false);
+/// Set while an L press is being dropped as the Win+L lock chord, so its
+/// auto-repeats and its release are dropped with it — the peer never sees
+/// half of the pair ([`reserved_chord::reserved_chord_verdict`]).
+static L_DROPPED: AtomicBool = AtomicBool::new(false);
 /// The pump window, as a raw handle the keyboard callback posts to so the
 /// pump wakes and drains [`KEY_QUEUE`]. Zero when no capture is installed.
 static PUMP_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -189,6 +204,14 @@ fn enqueue_key(raw: RawKey) {
     if queue.len() < MAX_KEY_QUEUE {
         queue.push_back(raw);
     }
+}
+
+/// Forget the Windows keys and any dropped L — on install and teardown, so
+/// state from one capture never decides a key in the next.
+fn reset_win_l_state() {
+    LEFT_WIN_DOWN.store(false, Ordering::Relaxed);
+    RIGHT_WIN_DOWN.store(false, Ordering::Relaxed);
+    L_DROPPED.store(false, Ordering::Relaxed);
 }
 
 /// Right Shift's Set-1 make code. Its extended flag is normalized away in
@@ -226,8 +249,8 @@ fn translate_key(raw: RawKey) -> Option<KeyEvent> {
 }
 
 /// The `WH_KEYBOARD_LL` callback. Near-zero work (R-2): read fields, track
-/// the Control modifiers for the escape chord, enqueue, wake the pump,
-/// return. No scan-code lookup or sink call here — those happen on the
+/// the Control modifiers for the escape chord and the Windows keys for the
+/// Win+L rule, enqueue, wake the pump, return. No scan-code lookup or sink call here — those happen on the
 /// pump after this returns.
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
@@ -255,6 +278,11 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         } else {
             false
         };
+        if vk == VK_LWIN {
+            LEFT_WIN_DOWN.store(pressed, Ordering::Relaxed);
+        } else if vk == VK_RWIN {
+            RIGHT_WIN_DOWN.store(pressed, Ordering::Relaxed);
+        }
 
         if SUPPRESSING.load(Ordering::Relaxed) {
             // The escape chord: a Control press while the other Control is
@@ -262,6 +290,21 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             // the gesture that ends its own control.
             if pressed && other_ctrl_held {
                 ESCAPE_REQUESTED.store(true, Ordering::Relaxed);
+                return LRESULT(1);
+            }
+            // Win+L: Windows locks this machine whatever we return, so the
+            // L is dropped rather than typed on the peer — still swallowed
+            // here, just never enqueued. A few comparisons (R-2).
+            let win_held =
+                LEFT_WIN_DOWN.load(Ordering::Relaxed) || RIGHT_WIN_DOWN.load(Ordering::Relaxed);
+            let verdict = reserved_chord::reserved_chord_verdict(
+                vk,
+                pressed,
+                win_held,
+                L_DROPPED.load(Ordering::Relaxed),
+            );
+            L_DROPPED.store(verdict.l_dropped, Ordering::Relaxed);
+            if !verdict.forward {
                 return LRESULT(1);
             }
             enqueue_key(RawKey {
@@ -719,6 +762,7 @@ impl Pump {
         PUMP_HWND.store(self.hwnd.0 as isize, Ordering::Relaxed);
         LEFT_CTRL_DOWN.store(false, Ordering::Relaxed);
         RIGHT_CTRL_DOWN.store(false, Ordering::Relaxed);
+        reset_win_l_state();
         ESCAPE_REQUESTED.store(false, Ordering::Relaxed);
         KEY_QUEUE
             .lock()
@@ -816,6 +860,10 @@ impl Pump {
         PUMP_HWND.store(0, Ordering::Relaxed);
         LEFT_CTRL_DOWN.store(false, Ordering::Relaxed);
         RIGHT_CTRL_DOWN.store(false, Ordering::Relaxed);
+        // The dropped L's release usually never comes: the lock moves to
+        // the secure desktop, where hooks do not run, and capture is torn
+        // down here. Forget it, so the next capture's first L is not eaten.
+        reset_win_l_state();
         ESCAPE_REQUESTED.store(false, Ordering::Relaxed);
         KEY_QUEUE
             .lock()
