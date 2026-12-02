@@ -66,6 +66,46 @@
 //! until the OS reports it up again — degrading to the unseeded behaviour
 //! rather than a spurious hand-back.
 //!
+//! # A Windows key ending control without opening the Start menu
+//!
+//! Windows opens the Start menu when it sees a Windows key go down and
+//! come up with no other key between — a *tap*. Two ends of control
+//! produce exactly that shape without the user having tapped anything
+//! (hardware, 2026-12-01), and both are fixed with the same "mask key"
+//! the seeded-Win repair already uses: an unassigned virtual key pressed
+//! and released while Win is down, so the eventual Win release completes
+//! a chord rather than a tap.
+//!
+//! - **The controlled machine**, when control ends with a Win it was sent
+//!   still held. `ReleaseAllInput` (the hand-back after Win+L, a crossing
+//!   back with Win held, a disconnect) releases it, and with the L dropped
+//!   — or the rest of the chord typed on the other machine — that release
+//!   follows the press with nothing between. So a *synthesized* release
+//!   is masked ([`win_release_mask_at`]): the mask goes in just before the
+//!   first Windows-key release of the batch. Forwarded input is never
+//!   masked — a Win the user really tapped on the controller still opens
+//!   the Start menu on the peer, as it would locally.
+//! - **The controller**, when capture ends with a Win physically held.
+//!   The hook swallowed its press, so the OS believes it up, and the
+//!   user's eventual release reaches the OS alone — a tap, by the OS's
+//!   reckoning. So teardown shows the OS the key held
+//!   ([`win_restore_at_teardown`]): a Win pressed during capture is
+//!   injected down and then masked; a *seeded* Win, whose press the OS
+//!   already saw, needs only the mask. The OS state then matches the
+//!   physical key, and the user's release completes a masked chord. This
+//!   is the seeded-Win repair's mirror image: that one shows the OS a
+//!   release it missed, this one a press.
+//!
+//! The controller-side restore must never leave Win held when the key is
+//! actually up: the user may let go between the hook's last word and the
+//! injection. So the keyboard hook stays installed (passing everything
+//! through) until it has seen the injected press, and judges it then
+//! ([`restored_win_verdict`]): the hook sees physical and injected events
+//! in the order the OS will act on them, so if the physical release came
+//! first the injected press is dropped. If the hook never sees it within a
+//! bound, the press is undone with a masked release — a possible Start
+//! menu, never a stuck key.
+//!
 //! **Deliberately not Windows-gated**, for [`crate::edid`]'s reason: the
 //! decision is pure (virtual-key codes in, a verdict out) and is unit-tested
 //! on every CI OS, though only the Windows hook calls it. It is a handful of
@@ -199,9 +239,164 @@ pub fn seeded_win_release(seeded: bool, pressed: bool) -> (bool, bool) {
     }
 }
 
+/// Whether a HID usage is one of the Windows (GUI) keys, as the injector
+/// receives them from the wire.
+#[must_use]
+pub fn is_win_usage(usage: u16) -> bool {
+    usage == crossover_platform::hid::LEFT_GUI || usage == crossover_platform::hid::RIGHT_GUI
+}
+
+/// Where the mask key goes in a batch of *synthesized releases* (see the
+/// module): the index of the first Windows-key release, before which the
+/// injector inserts one mask press and release, or `None` when the batch
+/// releases no Windows key. `keys` holds each event's `(usage, pressed)`,
+/// `None` for a pointer event. One mask covers both Windows keys: it comes
+/// after every Win press the batch releases, which is all a tap is judged
+/// by.
+///
+/// Only for releases that *end* control. Forwarded input is never passed
+/// through this, so a real Win tap from the controller stays a tap.
+#[must_use]
+pub fn win_release_mask_at(keys: &[Option<(u16, bool)>]) -> Option<usize> {
+    keys.iter()
+        .position(|key| matches!(key, Some((usage, false)) if is_win_usage(*usage)))
+}
+
+/// What capture teardown shows the OS about one Windows key (see the
+/// module).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinRestore {
+    /// Nothing: the key is up, or the OS's view of it does not matter.
+    Nothing,
+    /// The OS already saw the press (a seeded key still held): inject only
+    /// the mask, so the user's release is not a tap.
+    Mask,
+    /// The hook swallowed the press: inject the key down, then the mask, so
+    /// the OS state matches the physical key and its release is not a tap.
+    PressAndMask,
+}
+
+/// Decide [`WinRestore`] for one Windows key at teardown. `hook_down` is
+/// whether the hook believes the key physically held, `seeded` whether that
+/// hold dates from before capture (its press seen by the OS), and
+/// `locking` whether capture is ending because of Win+L — the machine is
+/// locking, the release will be made on the secure desktop, and nothing is
+/// to be gained by touching the key state of the desktop being left.
+#[must_use]
+pub fn win_restore_at_teardown(hook_down: bool, seeded: bool, locking: bool) -> WinRestore {
+    match (hook_down && !locking, seeded) {
+        (false, _) => WinRestore::Nothing,
+        (true, true) => WinRestore::Mask,
+        (true, false) => WinRestore::PressAndMask,
+    }
+}
+
+/// What the hook does with one of Crossover's own injected Windows-key
+/// events while a teardown restore of that key is pending (see the module).
+/// Returns `(pass, still_pending)`: the restoring press passes only if the
+/// key is still physically held by the time the hook sees it — otherwise
+/// the physical release came first and the press would stick. Anything else
+/// passes and leaves the restore pending.
+#[must_use]
+pub fn restored_win_verdict(pending: bool, pressed: bool, physically_down: bool) -> (bool, bool) {
+    if pending && pressed {
+        (physically_down, false)
+    } else {
+        (true, pending)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossover_platform::hid;
+
+    #[test]
+    fn a_synthesized_win_release_is_masked_before_the_first_win() {
+        // ReleaseAllInput's shape: buttons first, then keys in usage order.
+        let keys = [
+            None,
+            Some((hid::LEFT_SHIFT, false)),
+            Some((hid::LEFT_GUI, false)),
+            Some((hid::RIGHT_GUI, false)),
+        ];
+        assert_eq!(win_release_mask_at(&keys), Some(2));
+        assert_eq!(
+            win_release_mask_at(&[Some((hid::RIGHT_GUI, false))]),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_release_without_win_gets_no_mask() {
+        assert_eq!(win_release_mask_at(&[]), None);
+        assert_eq!(
+            win_release_mask_at(&[None, Some((hid::LEFT_SHIFT, false)), Some((hid::A, false))]),
+            None
+        );
+        // A Win *press* is not what a tap ends on.
+        assert_eq!(win_release_mask_at(&[Some((hid::LEFT_GUI, true))]), None);
+    }
+
+    #[test]
+    fn teardown_restores_a_win_held_only_as_the_os_needs() {
+        use WinRestore::{Mask, Nothing, PressAndMask};
+        // Up: nothing to show.
+        assert_eq!(win_restore_at_teardown(false, false, false), Nothing);
+        assert_eq!(win_restore_at_teardown(false, true, false), Nothing);
+        // Pressed during capture: the OS never saw it.
+        assert_eq!(win_restore_at_teardown(true, false, false), PressAndMask);
+        // Held since before capture: the OS has it down already.
+        assert_eq!(win_restore_at_teardown(true, true, false), Mask);
+        // Locking: the release happens on the secure desktop.
+        assert_eq!(win_restore_at_teardown(true, false, true), Nothing);
+        assert_eq!(win_restore_at_teardown(true, true, true), Nothing);
+    }
+
+    #[test]
+    fn a_restoring_press_passes_only_while_the_key_is_still_held() {
+        // Still held: the OS is shown the press, the restore is done.
+        assert_eq!(restored_win_verdict(true, true, true), (true, false));
+        // Released before the hook saw our press: drop it, or Win sticks.
+        assert_eq!(restored_win_verdict(true, true, false), (false, false));
+        // Our own releases (the repair, an undo) always pass.
+        assert_eq!(restored_win_verdict(true, false, false), (true, true));
+        // No restore pending: our injections pass untouched.
+        for (pressed, down) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(restored_win_verdict(false, pressed, down), (true, false));
+        }
+    }
+
+    #[test]
+    fn a_restore_never_leaves_win_held_after_the_physical_release() {
+        // Model the race: the OS acts on events in the order the hook sees
+        // them. Whether the physical release comes before or after the
+        // restoring press, once both are through the OS holds no Win.
+        for release_first in [true, false] {
+            let mut os_down = false; // the hook swallowed the press
+            let mut physical = true;
+            let mut pending = true;
+            // (ours, pressed): our restoring press, the physical release.
+            let mut events = vec![(true, true), (false, false)];
+            if release_first {
+                events.reverse();
+            }
+            for (ours, pressed) in events {
+                if ours {
+                    let (pass, still) = restored_win_verdict(pending, pressed, physical);
+                    pending = still;
+                    if pass {
+                        os_down = pressed;
+                    }
+                } else {
+                    physical = pressed;
+                    os_down = pressed; // passed through: not suppressing
+                }
+            }
+            assert!(!os_down, "release_first={release_first}: Win left held");
+            assert!(!pending);
+        }
+    }
 
     /// Feed a sequence of `(vk, pressed, win_held)` through the rule the
     /// way the hook does, returning the forwarded `(vk, pressed)` stream

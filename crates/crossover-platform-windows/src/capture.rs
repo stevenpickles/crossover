@@ -114,9 +114,9 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY,
-    VK_LCONTROL, VK_RCONTROL,
+    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY, VK_LCONTROL,
+    VK_RCONTROL,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT,
@@ -126,19 +126,20 @@ use windows::Win32::UI::Input::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP,
-    MSG, MSLLHOOKSTRUCT, PostMessageW, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
-    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
-    RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
-    RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, RegisterClassExW,
-    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SetTimer, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_ENDSESSION, WM_INPUT, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
+    MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostMessageW, RI_MOUSE_BUTTON_4_DOWN,
+    RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL,
+    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
+    RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
+    RI_MOUSE_WHEEL, RegisterClassExW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_ENDSESSION, WM_INPUT,
+    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
 };
 use windows::core::w;
 
-use crate::input::CROSSOVER_INJECTION_TAG;
+use crate::input::{CROSSOVER_INJECTION_TAG, mask_key_input};
 use crate::keymap;
-use crate::reserved_chord::{self, LKey, VK_LWIN, VK_RWIN};
+use crate::reserved_chord::{self, LKey, VK_LWIN, VK_RWIN, WinRestore};
 use crate::session_end::{self, SESSION_END_GRACE};
 
 /// Private message asking the pump thread to shut down.
@@ -153,11 +154,15 @@ const WM_APP_KEY_READY: u32 = WM_APP + 4;
 /// under capture, so the pump repairs the OS key state ([`REPAIR_LWIN`]).
 const WM_APP_REPAIR_WIN: u32 = WM_APP + 5;
 
-/// An unassigned virtual-key code, injected just before a repaired Win
-/// release so the OS does not read Win down … Win up with nothing between
-/// as a tap and open this machine's Start menu — the "menu mask key"
-/// technique (the `AutoHotkey` default mask key is this same code).
-const VK_MENU_MASK: u16 = 0xE8;
+/// Never posted: the filter `PeekMessageW` is given while teardown waits
+/// for the keyboard hook to judge a restoring Win press, so the wait
+/// dispatches hook calls without taking any queued message.
+const WM_APP_RESTORE_PROBE: u32 = WM_APP + 6;
+
+/// How long teardown waits for the keyboard hook to see a restoring Win
+/// press ([`restore_held_wins`]). The hook normally sees it within a
+/// millisecond; past this, the press is undone rather than trusted.
+const RESTORE_WAIT: Duration = Duration::from_millis(50);
 
 /// Watchdog timer identity and period. One period bounds how long a
 /// silently removed hook can leak input locally before detection.
@@ -225,6 +230,15 @@ static REPAIR_RWIN: AtomicBool = AtomicBool::new(false);
 /// Deliberately kept across captures — that is its whole purpose.
 static LWIN_UNTRUSTED: AtomicBool = AtomicBool::new(false);
 static RWIN_UNTRUSTED: AtomicBool = AtomicBool::new(false);
+/// Teardown injected this key down to match a physical hold the hook
+/// swallowed, and the hook has not yet judged that press
+/// (`reserved_chord::restored_win_verdict`). Only ever set during
+/// [`restore_held_wins`], on the pump thread the hook also runs on.
+static RESTORE_LWIN: AtomicBool = AtomicBool::new(false);
+static RESTORE_RWIN: AtomicBool = AtomicBool::new(false);
+/// A Win+L press was dropped this capture: the machine is locking, so
+/// teardown leaves the Windows keys' OS state alone.
+static LOCK_CHORD: AtomicBool = AtomicBool::new(false);
 /// The pump window, as a raw handle the keyboard callback posts to so the
 /// pump wakes and drains [`KEY_QUEUE`]. Zero when no capture is installed.
 static PUMP_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -270,6 +284,7 @@ fn reset_win_l_state() {
     LEFT_WIN_SEEDED.store(false, Ordering::Relaxed);
     RIGHT_WIN_SEEDED.store(false, Ordering::Relaxed);
     L_KEY.store(LKey::Up.to_u8(), Ordering::Relaxed);
+    LOCK_CHORD.store(false, Ordering::Relaxed);
 }
 
 /// Seed the Windows-key flags from the OS key state at install, so a Win
@@ -333,30 +348,12 @@ fn repair_win_releases() {
         let Ok(vk) = u16::try_from(vk) else {
             continue;
         };
-        let key = |vk: u16, flags| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: 0,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: CROSSOVER_INJECTION_TAG,
-                },
-            },
-        };
         let inputs = [
-            key(VK_MENU_MASK, KEYBD_EVENT_FLAGS(0)),
-            key(VK_MENU_MASK, KEYEVENTF_KEYUP),
-            key(vk, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY),
+            mask_key_input(true),
+            mask_key_input(false),
+            win_key_input(vk, false),
         ];
-        let Ok(size) = i32::try_from(size_of::<INPUT>()) else {
-            untrusted.store(true, Ordering::Relaxed);
-            continue;
-        };
-        // SAFETY: `inputs` is a live array of correctly initialised
-        // keyboard INPUTs and `size` is INPUT's size, as SendInput requires.
-        let accepted = unsafe { SendInput(&inputs, size) };
+        let accepted = send_tagged(&inputs);
         // A short count is one sign of refusal, but UIPI can block the
         // injection while SendInput still reports it accepted, so also
         // re-read the key. Injected input is processed asynchronously, so
@@ -365,7 +362,7 @@ fn repair_win_releases() {
         // seeding clears the mark as soon as the OS reports the key up.
         // SAFETY: GetAsyncKeyState has no preconditions.
         let still_down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-        if accepted as usize != inputs.len() || still_down {
+        if accepted != inputs.len() || still_down {
             untrusted.store(true, Ordering::Relaxed);
             tracing::warn!(
                 vk,
@@ -376,6 +373,142 @@ fn repair_win_releases() {
                  is not seeded until the OS reports it up"
             );
         }
+    }
+}
+
+/// One tagged press or release of a Windows key, by virtual key, so our
+/// own hook passes it rather than capturing it.
+fn win_key_input(vk: u16, pressed: bool) -> INPUT {
+    let mut flags = KEYEVENTF_EXTENDEDKEY;
+    if !pressed {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: CROSSOVER_INJECTION_TAG,
+            },
+        },
+    }
+}
+
+/// `SendInput` one batch of tagged keyboard events, returning how many
+/// Windows accepted (0 if the call could not be made).
+fn send_tagged(inputs: &[INPUT]) -> usize {
+    let Ok(size) = i32::try_from(size_of::<INPUT>()) else {
+        return 0;
+    };
+    // SAFETY: `inputs` is a live slice of correctly initialised keyboard
+    // INPUTs and `size` is INPUT's size, as SendInput requires.
+    unsafe { SendInput(inputs, size) as usize }
+}
+
+/// Show the OS a Windows key the user is still physically holding as
+/// capture ends, so its release does not open this machine's Start menu
+/// (`reserved_chord::win_restore_at_teardown`). Called by teardown on the
+/// pump thread, **with the keyboard hook still installed** (and no longer
+/// suppressing): a Win pressed during capture is injected down, then the
+/// mask key; a seeded Win, whose press the OS already saw, gets only the
+/// mask.
+///
+/// The injected press must never outlive the physical key. The user may
+/// let go after the hook's last word but before the injection; the OS acts
+/// on events in the order the hook sees them, so teardown waits (bounded,
+/// [`RESTORE_WAIT`]) for the hook to see the injected press, and the hook
+/// drops it if the physical release came first
+/// (`reserved_chord::restored_win_verdict`). If the hook never sees it —
+/// the injection was refused or the hook is gone — the press is undone
+/// with a masked release: at worst a Start menu, never a stuck Win.
+fn restore_held_wins() {
+    let locking = LOCK_CHORD.load(Ordering::Relaxed);
+    let plans = [
+        (VK_LWIN, &LEFT_WIN_DOWN, &LEFT_WIN_SEEDED, &RESTORE_LWIN),
+        (VK_RWIN, &RIGHT_WIN_DOWN, &RIGHT_WIN_SEEDED, &RESTORE_RWIN),
+    ]
+    .map(|(vk, down, seeded, pending)| {
+        let plan = reserved_chord::win_restore_at_teardown(
+            down.load(Ordering::Relaxed),
+            seeded.load(Ordering::Relaxed),
+            locking,
+        );
+        (u16::try_from(vk).unwrap_or(0), pending, plan)
+    });
+    if plans
+        .iter()
+        .all(|&(_, _, plan)| plan == WinRestore::Nothing)
+    {
+        return;
+    }
+    let mut inputs = Vec::with_capacity(4);
+    for &(vk, pending, plan) in &plans {
+        if plan == WinRestore::PressAndMask {
+            pending.store(true, Ordering::Relaxed);
+            inputs.push(win_key_input(vk, true));
+        }
+    }
+    inputs.push(mask_key_input(true));
+    inputs.push(mask_key_input(false));
+    let accepted = send_tagged(&inputs);
+    if accepted == 0 {
+        // Refused outright (UIPI: an elevated window in front): nothing
+        // landed, so there is nothing to undo. The release may open the
+        // Start menu here; it cannot stick.
+        for &(_, pending, _) in &plans {
+            pending.store(false, Ordering::Relaxed);
+        }
+        tracing::warn!(
+            "could not show the OS a Windows key held as capture ended; \
+             releasing it may open this machine's Start menu"
+        );
+        return;
+    }
+    // Let the hook judge each restoring press. PeekMessageW dispatches the
+    // hook's calls (sent to this thread) and, filtered to a message never
+    // posted, leaves the queue alone. Bounded: teardown must not hang.
+    let deadline = std::time::Instant::now() + RESTORE_WAIT;
+    while plans
+        .iter()
+        .any(|&(_, pending, _)| pending.load(Ordering::Relaxed))
+        && std::time::Instant::now() < deadline
+    {
+        let mut msg = MSG::default();
+        // SAFETY: a non-blocking peek on this thread's queue; the filter
+        // matches nothing we post, and PM_NOREMOVE takes nothing.
+        let _ = unsafe {
+            PeekMessageW(
+                &raw mut msg,
+                None,
+                WM_APP_RESTORE_PROBE,
+                WM_APP_RESTORE_PROBE,
+                PM_NOREMOVE,
+            )
+        };
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for &(vk, pending, _) in &plans {
+        if !pending.swap(false, Ordering::Relaxed) {
+            continue;
+        }
+        // Unjudged: the press may still reach the OS after the physical
+        // release. Follow it with a masked release so it cannot stick.
+        let undo = [
+            mask_key_input(true),
+            mask_key_input(false),
+            win_key_input(vk, false),
+        ];
+        let undone = send_tagged(&undo);
+        tracing::warn!(
+            vk,
+            accepted,
+            undone,
+            "the keyboard hook did not confirm a Windows key restored as capture \
+             ended; released it again rather than risk it sticking"
+        );
     }
 }
 
@@ -422,14 +555,35 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         // SAFETY: for code >= 0 the WH_KEYBOARD_LL contract says lparam
         // points to a valid KBDLLHOOKSTRUCT for the duration of the call.
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let pressed = info.flags.0 & LLKHF_UP.0 == 0;
+        let vk = info.vkCode;
         if info.dwExtraInfo == CROSSOVER_INJECTION_TAG {
-            // Our own injection: never capture it back (ADR 0007).
+            // Our own injection: never capture it back (ADR 0007). One
+            // exception: a Win press teardown injected to restore a held key
+            // is dropped if the physical release got here first, or it
+            // would stick (`restore_held_wins`). A few comparisons (R-2).
+            let restore = if vk == VK_LWIN {
+                Some((&RESTORE_LWIN, &LEFT_WIN_DOWN))
+            } else if vk == VK_RWIN {
+                Some((&RESTORE_RWIN, &RIGHT_WIN_DOWN))
+            } else {
+                None
+            };
+            if let Some((pending, down)) = restore {
+                let (pass, still_pending) = reserved_chord::restored_win_verdict(
+                    pending.load(Ordering::Relaxed),
+                    pressed,
+                    down.load(Ordering::Relaxed),
+                );
+                pending.store(still_pending, Ordering::Relaxed);
+                if !pass {
+                    return LRESULT(1);
+                }
+            }
             // SAFETY: forwarding exactly the arguments we received.
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
 
-        let pressed = info.flags.0 & LLKHF_UP.0 == 0;
-        let vk = info.vkCode;
         // Track Control state and note whether the *other* Control was
         // already held — that is what makes a Control press the escape.
         let other_ctrl_held = if vk == u32::from(VK_LCONTROL.0) {
@@ -491,6 +645,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             );
             L_KEY.store(verdict.l_key.to_u8(), Ordering::Relaxed);
             if verdict.hand_back {
+                LOCK_CHORD.store(true, Ordering::Relaxed);
                 ESCAPE_REQUESTED.store(true, Ordering::Relaxed);
             }
             if !verdict.forward {
@@ -949,7 +1104,7 @@ impl Pump {
             if installed.is_err() {
                 // Roll back whatever partially succeeded; we own the
                 // guard, so teardown is ours to run.
-                self.teardown_capture();
+                self.teardown_capture(false);
             }
             installed
         };
@@ -1027,7 +1182,14 @@ impl Pump {
     /// design: stop is what error paths call when state is uncertain,
     /// so individual teardown failures are ignored — including
     /// unhooking a hook Windows already removed (R-2).
-    fn teardown_capture(&mut self) {
+    ///
+    /// `restore_win` asks teardown to show the OS any Windows key still
+    /// physically held ([`restore_held_wins`]), so its release does not open
+    /// this machine's Start menu. Only an ordinary stop asks: after hook
+    /// loss the hook's key state is stale and cannot judge the restore, a
+    /// failed install never captured a key, and at the end of a session
+    /// the Start menu is moot and the pump must not wait.
+    fn teardown_capture(&mut self, restore_win: bool) {
         if !self.owns_capture {
             return; // idle instance: the statics belong to someone else
         }
@@ -1061,6 +1223,13 @@ impl Pump {
                 let _ = UnhookWindowsHookEx(hook);
             }
         }
+        if restore_win && self.keyboard_hook.is_some() {
+            // A repair already flagged injects a Win *release*; let it land
+            // first, so it cannot follow — and undo — a restoring press.
+            repair_win_releases();
+            // Before unhooking: the hook judges the restoring press.
+            restore_held_wins();
+        }
         if let Some(keyboard_hook) = self.keyboard_hook.take() {
             // SAFETY: unhooking the keyboard hook this thread installed;
             // an already-removed hook fails harmlessly.
@@ -1092,7 +1261,7 @@ impl Pump {
     }
 
     fn on_stop(&mut self) {
-        self.teardown_capture();
+        self.teardown_capture(true);
         self.reply(Ok(()));
     }
 
@@ -1114,7 +1283,7 @@ impl Pump {
                 raw_delta,
                 "low-level mouse hook lost (R-2); failing closed and releasing capture"
             );
-            self.teardown_capture();
+            self.teardown_capture(false);
         }
     }
 
@@ -1358,7 +1527,7 @@ fn end_session() {
     // nothing is suppressed — until the process exits.
     let mut torn_down = false;
     with_pump(|pump| {
-        pump.teardown_capture();
+        pump.teardown_capture(false);
         torn_down = true;
     });
     let waiting = session_end::begin();
@@ -1469,7 +1638,7 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
     }
 
     if let Some(mut pump) = PUMP.with(|slot| slot.borrow_mut().take()) {
-        pump.teardown_capture();
+        pump.teardown_capture(false);
     }
     // SAFETY: destroying the window this thread created.
     let _ = unsafe { DestroyWindow(hwnd) };
