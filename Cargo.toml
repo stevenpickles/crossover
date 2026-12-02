@@ -236,7 +236,7 @@ zeroize = "1"
 # not perform. Nothing in the workspace reads an archive — F9's guarantee
 # is that no archive parser ever meets untrusted input — which the reader
 # ban in clippy.toml holds mechanically.
-zip = { version = "8", default-features = false }
+zip = { version = "9", default-features = false }
 
 # `unsafe_code = "forbid"` enforces NFR-6 (docs/SPECIFICATION.md). Platform
 # crates may later relax it locally with documented justification.
