@@ -114,9 +114,9 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY,
-    VK_LCONTROL, VK_RCONTROL,
+    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY, VK_LCONTROL,
+    VK_RCONTROL,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT,
@@ -136,9 +136,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::input::CROSSOVER_INJECTION_TAG;
+use crate::input::{CROSSOVER_INJECTION_TAG, mask_key_input};
 use crate::keymap;
-use crate::reserved_chord::{self, LKey, VK_LWIN, VK_RWIN};
+use crate::reserved_chord::{self, LKey, VK_LWIN, VK_RWIN, WinEnd};
 use crate::session_end::{self, SESSION_END_GRACE};
 
 /// Private message asking the pump thread to shut down.
@@ -153,11 +153,17 @@ const WM_APP_KEY_READY: u32 = WM_APP + 4;
 /// under capture, so the pump repairs the OS key state ([`REPAIR_LWIN`]).
 const WM_APP_REPAIR_WIN: u32 = WM_APP + 5;
 
-/// An unassigned virtual-key code, injected just before a repaired Win
-/// release so the OS does not read Win down … Win up with nothing between
-/// as a tap and open this machine's Start menu — the "menu mask key"
-/// technique (the `AutoHotkey` default mask key is this same code).
-const VK_MENU_MASK: u16 = 0xE8;
+/// Posted by the lingering keyboard callback once every lingering Windows
+/// key has been released, so the pump removes the hook ([`LINGER_LWIN`]).
+const WM_APP_LINGER_DONE: u32 = WM_APP + 6;
+
+/// Timer bounding how long the keyboard hook lingers after capture for a
+/// Windows key still held ([`LINGER_LWIN`]). Past it the hook is removed
+/// and a later release reaches the OS alone — at worst a Start menu. Long
+/// enough to cover holding Win across a crossing and letting go; short
+/// enough that a stale belief does not swallow a later Win tap for long.
+const LINGER_TIMER_ID: usize = 2;
+const LINGER_BOUND_MS: u32 = 5_000;
 
 /// Watchdog timer identity and period. One period bounds how long a
 /// silently removed hook can leak input locally before detection.
@@ -225,6 +231,17 @@ static REPAIR_RWIN: AtomicBool = AtomicBool::new(false);
 /// Deliberately kept across captures — that is its whole purpose.
 static LWIN_UNTRUSTED: AtomicBool = AtomicBool::new(false);
 static RWIN_UNTRUSTED: AtomicBool = AtomicBool::new(false);
+/// Capture has ended with this Windows key believed held, its press
+/// swallowed so the OS believes it up: the keyboard hook lingers and
+/// swallows the key's events until its release, so the OS never sees a lone
+/// release (a Start-menu tap) — `reserved_chord::linger_verdict`. Set by
+/// teardown, cleared by the hook on the release, by the bound, and on
+/// install.
+static LINGER_LWIN: AtomicBool = AtomicBool::new(false);
+static LINGER_RWIN: AtomicBool = AtomicBool::new(false);
+/// A Win+L press was dropped this capture: the machine is locking, so
+/// teardown leaves the Windows keys' OS state alone.
+static LOCK_CHORD: AtomicBool = AtomicBool::new(false);
 /// The pump window, as a raw handle the keyboard callback posts to so the
 /// pump wakes and drains [`KEY_QUEUE`]. Zero when no capture is installed.
 static PUMP_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -270,6 +287,7 @@ fn reset_win_l_state() {
     LEFT_WIN_SEEDED.store(false, Ordering::Relaxed);
     RIGHT_WIN_SEEDED.store(false, Ordering::Relaxed);
     L_KEY.store(LKey::Up.to_u8(), Ordering::Relaxed);
+    LOCK_CHORD.store(false, Ordering::Relaxed);
 }
 
 /// Seed the Windows-key flags from the OS key state at install, so a Win
@@ -333,30 +351,12 @@ fn repair_win_releases() {
         let Ok(vk) = u16::try_from(vk) else {
             continue;
         };
-        let key = |vk: u16, flags| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: 0,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: CROSSOVER_INJECTION_TAG,
-                },
-            },
-        };
         let inputs = [
-            key(VK_MENU_MASK, KEYBD_EVENT_FLAGS(0)),
-            key(VK_MENU_MASK, KEYEVENTF_KEYUP),
-            key(vk, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY),
+            mask_key_input(true),
+            mask_key_input(false),
+            win_key_input(vk, false),
         ];
-        let Ok(size) = i32::try_from(size_of::<INPUT>()) else {
-            untrusted.store(true, Ordering::Relaxed);
-            continue;
-        };
-        // SAFETY: `inputs` is a live array of correctly initialised
-        // keyboard INPUTs and `size` is INPUT's size, as SendInput requires.
-        let accepted = unsafe { SendInput(&inputs, size) };
+        let accepted = send_tagged(&inputs);
         // A short count is one sign of refusal, but UIPI can block the
         // injection while SendInput still reports it accepted, so also
         // re-read the key. Injected input is processed asynchronously, so
@@ -365,7 +365,7 @@ fn repair_win_releases() {
         // seeding clears the mark as soon as the OS reports the key up.
         // SAFETY: GetAsyncKeyState has no preconditions.
         let still_down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-        if accepted as usize != inputs.len() || still_down {
+        if accepted != inputs.len() || still_down {
             untrusted.store(true, Ordering::Relaxed);
             tracing::warn!(
                 vk,
@@ -377,6 +377,100 @@ fn repair_win_releases() {
             );
         }
     }
+}
+
+/// One tagged press or release of a Windows key, by virtual key, so our
+/// own hook passes it rather than capturing it.
+fn win_key_input(vk: u16, pressed: bool) -> INPUT {
+    let mut flags = KEYEVENTF_EXTENDEDKEY;
+    if !pressed {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: CROSSOVER_INJECTION_TAG,
+            },
+        },
+    }
+}
+
+/// `SendInput` one batch of tagged keyboard events, returning how many
+/// Windows accepted (0 if the call could not be made).
+fn send_tagged(inputs: &[INPUT]) -> usize {
+    let Ok(size) = i32::try_from(size_of::<INPUT>()) else {
+        return 0;
+    };
+    // SAFETY: `inputs` is a live slice of correctly initialised keyboard
+    // INPUTs and `size` is INPUT's size, as SendInput requires.
+    unsafe { SendInput(inputs, size) as usize }
+}
+
+/// Keep a Windows key the user is still holding as capture ends from
+/// opening this machine's Start menu on release
+/// (`reserved_chord::win_end_at_teardown`). Called by teardown on the pump
+/// thread, suppression already off. **Never injects a Win press**: the
+/// hook's belief that a key is held may be stale, and a press nothing
+/// releases would stick.
+///
+/// A seeded Win (its press seen by the OS) gets the mask key now, so the
+/// release completes a chord. A Win pressed during capture is marked to
+/// linger ([`LINGER_LWIN`]); returns whether any key lingers, in which case
+/// the caller keeps the keyboard hook installed, bounded.
+fn end_held_wins() -> bool {
+    let locking = LOCK_CHORD.load(Ordering::Relaxed);
+    let mut mask = false;
+    let mut linger = false;
+    for (down, seeded, untrusted, lingering) in [
+        (
+            &LEFT_WIN_DOWN,
+            &LEFT_WIN_SEEDED,
+            &LWIN_UNTRUSTED,
+            &LINGER_LWIN,
+        ),
+        (
+            &RIGHT_WIN_DOWN,
+            &RIGHT_WIN_SEEDED,
+            &RWIN_UNTRUSTED,
+            &LINGER_RWIN,
+        ),
+    ] {
+        let key = reserved_chord::HeldWin {
+            hook_down: down.load(Ordering::Relaxed),
+            seeded: seeded.load(Ordering::Relaxed),
+            untrusted: untrusted.load(Ordering::Relaxed),
+        };
+        match reserved_chord::win_end_at_teardown(key, locking) {
+            WinEnd::Nothing => {}
+            WinEnd::Mask => mask = true,
+            WinEnd::Linger => {
+                lingering.store(true, Ordering::Relaxed);
+                linger = true;
+            }
+        }
+    }
+    if mask {
+        let inputs = [mask_key_input(true), mask_key_input(false)];
+        let accepted = send_tagged(&inputs);
+        if reserved_chord::mask_left_down(Some(0), accepted) {
+            let _ = send_tagged(&[mask_key_input(false)]);
+        }
+        if accepted != inputs.len() {
+            // Refused (UIPI): the release may open the Start menu here. The
+            // OS state is unchanged, so nothing can stick.
+            tracing::warn!(
+                accepted,
+                "could not mask a Windows key held as capture ended; releasing \
+                 it may open this machine's Start menu"
+            );
+        }
+    }
+    linger
 }
 
 /// Right Shift's Set-1 make code. Its extended flag is normalized away in
@@ -422,14 +516,14 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         // SAFETY: for code >= 0 the WH_KEYBOARD_LL contract says lparam
         // points to a valid KBDLLHOOKSTRUCT for the duration of the call.
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let pressed = info.flags.0 & LLKHF_UP.0 == 0;
+        let vk = info.vkCode;
         if info.dwExtraInfo == CROSSOVER_INJECTION_TAG {
             // Our own injection: never capture it back (ADR 0007).
             // SAFETY: forwarding exactly the arguments we received.
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
 
-        let pressed = info.flags.0 & LLKHF_UP.0 == 0;
-        let vk = info.vkCode;
         // Track Control state and note whether the *other* Control was
         // already held — that is what makes a Control press the escape.
         let other_ctrl_held = if vk == u32::from(VK_LCONTROL.0) {
@@ -491,6 +585,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             );
             L_KEY.store(verdict.l_key.to_u8(), Ordering::Relaxed);
             if verdict.hand_back {
+                LOCK_CHORD.store(true, Ordering::Relaxed);
                 ESCAPE_REQUESTED.store(true, Ordering::Relaxed);
             }
             if !verdict.forward {
@@ -504,6 +599,28 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             });
             wake_pump(WM_APP_KEY_READY);
             return LRESULT(1); // suppress locally (the point of capture)
+        }
+        // Capture is over. A Win key still lingering (held as capture ended,
+        // its press swallowed) has its events swallowed through its release,
+        // so the OS never sees a lone release — a Start-menu tap. Nothing
+        // else is touched. A few comparisons (R-2).
+        let lingering = if vk == VK_LWIN {
+            Some(&LINGER_LWIN)
+        } else if vk == VK_RWIN {
+            Some(&LINGER_RWIN)
+        } else {
+            None
+        };
+        if let Some(lingering) = lingering {
+            let (swallow, still) =
+                reserved_chord::linger_verdict(lingering.load(Ordering::Relaxed), pressed);
+            lingering.store(still, Ordering::Relaxed);
+            if swallow {
+                if !LINGER_LWIN.load(Ordering::Relaxed) && !LINGER_RWIN.load(Ordering::Relaxed) {
+                    wake_pump(WM_APP_LINGER_DONE);
+                }
+                return LRESULT(1);
+            }
         }
         // Passed through: the OS sees this Win event itself, so its key
         // state is true again and an earlier failed repair is moot.
@@ -910,6 +1027,9 @@ struct Pump {
     hook: Option<HHOOK>,
     /// The `WH_KEYBOARD_LL` hook, installed alongside the mouse hook.
     keyboard_hook: Option<HHOOK>,
+    /// The keyboard hook kept after capture while a Windows key lingers
+    /// ([`LINGER_LWIN`]); removed by [`Pump::end_linger`].
+    linger_hook: Option<HHOOK>,
     /// Whether this pump holds the process-wide capture (guards the
     /// statics: a second, idle instance must never touch them).
     owns_capture: bool,
@@ -944,12 +1064,15 @@ impl Pump {
         {
             Err("another WindowsInputCapture is already active in this process".to_owned())
         } else {
+            // A linger from the last capture gives way: the new capture
+            // installs its own hook and seeds the Windows keys afresh.
+            self.end_linger();
             self.owns_capture = true;
             let installed = self.install();
             if installed.is_err() {
                 // Roll back whatever partially succeeded; we own the
                 // guard, so teardown is ours to run.
-                self.teardown_capture();
+                self.teardown_capture(false);
             }
             installed
         };
@@ -974,6 +1097,9 @@ impl Pump {
         // a later, unrelated one.
         REPAIR_LWIN.store(false, Ordering::Relaxed);
         REPAIR_RWIN.store(false, Ordering::Relaxed);
+        // Another instance's linger, if any, gives way to this capture.
+        LINGER_LWIN.store(false, Ordering::Relaxed);
+        LINGER_RWIN.store(false, Ordering::Relaxed);
         seed_win_state();
         ESCAPE_REQUESTED.store(false, Ordering::Relaxed);
         KEY_QUEUE
@@ -1027,7 +1153,14 @@ impl Pump {
     /// design: stop is what error paths call when state is uncertain,
     /// so individual teardown failures are ignored — including
     /// unhooking a hook Windows already removed (R-2).
-    fn teardown_capture(&mut self) {
+    ///
+    /// `end_held_win` asks teardown to keep any Windows key still held from
+    /// opening this machine's Start menu on release ([`end_held_wins`]):
+    /// the mask for a seeded key, a bounded linger of the keyboard hook for
+    /// one pressed during capture. Only an ordinary stop asks: after hook
+    /// loss the hook is gone or its state stale, a failed install never
+    /// captured a key, and at the end of a session the Start menu is moot.
+    fn teardown_capture(&mut self, end_held_win: bool) {
         if !self.owns_capture {
             return; // idle instance: the statics belong to someone else
         }
@@ -1061,15 +1194,41 @@ impl Pump {
                 let _ = UnhookWindowsHookEx(hook);
             }
         }
+        let mut linger = false;
+        if end_held_win && self.keyboard_hook.is_some() {
+            // A repair already flagged releases a seeded Win; let it land
+            // first, so the seeded state judged below is current.
+            repair_win_releases();
+            linger = end_held_wins();
+        }
         if let Some(keyboard_hook) = self.keyboard_hook.take() {
-            // SAFETY: unhooking the keyboard hook this thread installed;
-            // an already-removed hook fails harmlessly.
-            unsafe {
-                let _ = UnhookWindowsHookEx(keyboard_hook);
+            if linger {
+                // Keep the hook, suppressing nothing but the lingering Win
+                // keys, until they are released or the bound passes.
+                self.linger_hook = Some(keyboard_hook);
+                // SAFETY: a timer on the window this thread owns; no
+                // callback, so WM_TIMER arrives through the pump.
+                let timer =
+                    unsafe { SetTimer(Some(self.hwnd), LINGER_TIMER_ID, LINGER_BOUND_MS, None) };
+                if timer == 0 {
+                    // Unbounded is not an option: give the linger up.
+                    self.end_linger();
+                    linger = false;
+                }
+            } else {
+                // SAFETY: unhooking the keyboard hook this thread installed;
+                // an already-removed hook fails harmlessly.
+                unsafe {
+                    let _ = UnhookWindowsHookEx(keyboard_hook);
+                }
             }
         }
-        // The keyboard callback must not reach a torn-down pump.
-        PUMP_HWND.store(0, Ordering::Relaxed);
+        if !linger {
+            // The keyboard callback must not reach a torn-down pump. A
+            // lingering hook still needs it, to report the release; the
+            // linger's end clears it.
+            PUMP_HWND.store(0, Ordering::Relaxed);
+        }
         LEFT_CTRL_DOWN.store(false, Ordering::Relaxed);
         RIGHT_CTRL_DOWN.store(false, Ordering::Relaxed);
         // The Win and L releases usually never come: the lock moves to the
@@ -1092,8 +1251,45 @@ impl Pump {
     }
 
     fn on_stop(&mut self) {
-        self.teardown_capture();
+        self.teardown_capture(true);
         self.reply(Ok(()));
+    }
+
+    /// End the post-capture linger, if any: forget the lingering keys, stop
+    /// the bound, remove the hook. Called when the lingering keys are
+    /// released, when the bound passes, before a new capture installs (which
+    /// installs its own hook), and when the session or the pump ends.
+    fn end_linger(&mut self) {
+        LINGER_LWIN.store(false, Ordering::Relaxed);
+        LINGER_RWIN.store(false, Ordering::Relaxed);
+        // SAFETY: cancelling a timer on this thread's window; a timer that
+        // does not exist is tolerated.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), LINGER_TIMER_ID);
+        }
+        if let Some(hook) = self.linger_hook.take() {
+            // SAFETY: unhooking the keyboard hook this thread installed; an
+            // already-removed hook fails harmlessly.
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+            // Clear the wake target only if it is still ours: another
+            // instance may have installed capture since, and zeroing its
+            // handle would leave its swallowed keys never forwarded.
+            let _ = PUMP_HWND.compare_exchange(
+                self.hwnd.0 as isize,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// The lingering hook reported its last key released.
+    fn on_linger_done(&mut self) {
+        if !LINGER_LWIN.load(Ordering::Relaxed) && !LINGER_RWIN.load(Ordering::Relaxed) {
+            self.end_linger();
+        }
     }
 
     fn on_watchdog_tick(&mut self) {
@@ -1114,7 +1310,7 @@ impl Pump {
                 raw_delta,
                 "low-level mouse hook lost (R-2); failing closed and releasing capture"
             );
-            self.teardown_capture();
+            self.teardown_capture(false);
         }
     }
 
@@ -1353,12 +1549,15 @@ fn end_session() {
     // locally whatever follows.
     SUPPRESSING.store(false, Ordering::Relaxed);
     // Unhook too, so no hook callback waits on this thread while it holds
-    // the message below (R-2). The pump state is not borrowed here in
-    // practice; if it were, the hooks stay — passing input through, since
-    // nothing is suppressed — until the process exits.
+    // the message below (R-2); that includes a keyboard hook lingering after
+    // capture for a held Win. The pump state is not borrowed here: nothing
+    // the pump runs while borrowed dispatches messages (teardown no longer
+    // waits on the hook). If it ever were, the hooks stay — passing input
+    // through, bar at most one lingering Win — until the process exits.
     let mut torn_down = false;
     with_pump(|pump| {
-        pump.teardown_capture();
+        pump.teardown_capture(false);
+        pump.end_linger();
         torn_down = true;
     });
     let waiting = session_end::begin();
@@ -1422,6 +1621,7 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
         hwnd,
         hook: None,
         keyboard_hook: None,
+        linger_hook: None,
         owns_capture: false,
         tracker: AbsoluteTracker::default(),
         events: Vec::new(),
@@ -1454,6 +1654,8 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
             // Not gated on owning capture: a repair posted just before
             // teardown must still reach the OS.
             WM_APP_REPAIR_WIN => repair_win_releases(),
+            WM_APP_LINGER_DONE => with_pump(Pump::on_linger_done),
+            WM_TIMER if msg.wParam.0 == LINGER_TIMER_ID => with_pump(Pump::end_linger),
             WM_TIMER if msg.wParam.0 == WATCHDOG_TIMER_ID => with_pump(Pump::on_watchdog_tick),
             WM_APP_START_CAPTURE => with_pump(Pump::on_start),
             WM_APP_STOP_CAPTURE => with_pump(Pump::on_stop),
@@ -1469,7 +1671,8 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
     }
 
     if let Some(mut pump) = PUMP.with(|slot| slot.borrow_mut().take()) {
-        pump.teardown_capture();
+        pump.teardown_capture(false);
+        pump.end_linger();
     }
     // SAFETY: destroying the window this thread created.
     let _ = unsafe { DestroyWindow(hwnd) };
@@ -1496,7 +1699,11 @@ mod tests {
         AbsoluteTracker, HookVerdict, RawKey, RawMouseReport, ScreenExtents, WindowsInputCapture,
         hook_lost, hook_verdict, is_our_injection, translate_key, translate_raw_mouse,
     };
+    use super::{
+        LEFT_WIN_DOWN, LEFT_WIN_SEEDED, LINGER_BOUND_MS, LINGER_LWIN, LWIN_UNTRUSTED, PUMP_HWND,
+    };
     use crate::input::CROSSOVER_INJECTION_TAG;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn keyboard_translation_maps_scancode_to_hid_by_the_table() {
@@ -1854,6 +2061,58 @@ mod tests {
         // Stop when already stopped: the error-path contract.
         capture.stop_capture().unwrap();
         assert!(!capture.is_capturing());
+    }
+
+    /// The post-capture linger (ADR 0007, feature/194) through the real
+    /// pump: a stop with a Win the hook believes held keeps the hook
+    /// lingering; a new capture ends it; and the bound ends it on its own,
+    /// releasing the wake target. The held Win is simulated by setting the
+    /// hook's belief directly — no key is pressed or injected.
+    #[test]
+    fn a_lingering_hook_gives_way_to_a_new_capture_and_to_its_bound() {
+        let _serial = capture_lock();
+        let capture = WindowsInputCapture::new().unwrap();
+        let held_through_stop = |capture: &WindowsInputCapture| {
+            let (sink, _seen) = collecting_sink();
+            capture.start_capture(sink).unwrap();
+            LWIN_UNTRUSTED.store(false, Ordering::Relaxed);
+            LEFT_WIN_SEEDED.store(false, Ordering::Relaxed);
+            LEFT_WIN_DOWN.store(true, Ordering::Relaxed);
+            capture.stop_capture().unwrap();
+        };
+
+        held_through_stop(&capture);
+        assert!(LINGER_LWIN.load(Ordering::Relaxed), "a held Win lingers");
+        assert_ne!(
+            PUMP_HWND.load(Ordering::Relaxed),
+            0,
+            "the linger can wake the pump"
+        );
+
+        // A new capture ends the linger and installs its own hook.
+        let (sink, _seen) = collecting_sink();
+        capture.start_capture(sink).unwrap();
+        assert!(!LINGER_LWIN.load(Ordering::Relaxed));
+        assert!(capture.is_capturing());
+        capture.stop_capture().unwrap();
+        assert!(
+            !LINGER_LWIN.load(Ordering::Relaxed),
+            "nothing held, no linger"
+        );
+
+        // Left alone, the bound ends it.
+        held_through_stop(&capture);
+        assert!(LINGER_LWIN.load(Ordering::Relaxed));
+        let deadline = std::time::Instant::now()
+            + Duration::from_millis(u64::from(LINGER_BOUND_MS))
+            + Duration::from_secs(3);
+        while LINGER_LWIN.load(Ordering::Relaxed) || PUMP_HWND.load(Ordering::Relaxed) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the linger outlived its bound"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// The capture window answers the end-of-session query itself, always

@@ -245,9 +245,74 @@ predates this addendum and is a follow-up, not addressed here.
 One consequence to watch: with the L dropped, the peer sees Win pressed
 and later released (by the hand-back's `ReleaseAllInput`) with nothing
 between, which Windows may read as a Win tap and open the peer's Start
-menu. That is visible and harmless where a typed `l` silently edits a
-document, so it is accepted; the hardware check records whether it
-happens.
+menu. The hardware check found that it does — and found its mirror
+image on the controller. Both are fixed below.
+
+**The mask-key rule on both sides (feature/194).** On hardware the same
+day, with A controlling B: Win+L on A opened **B's** Start menu at the
+hand-back; and holding Win on A, crossing back to A, then letting go
+opened B's Start menu at the crossing and **A's** at the release. Each is
+the same shape — a Windows key down and up with no other key between,
+which Windows reads as a tap — and each gets the mask key the seeded-Win
+repair already uses (`0xE8`, pressed and released while Win is down, so
+the release completes a chord):
+
+- *The controlled side masks the releases it synthesizes.* The engine
+  now emits a release-all (`ReleaseAllInput`, a disconnect, a withdrawn
+  grant, any drain of held input) as its own action, `ReleaseHeld`,
+  which the driver hands to a new `InputInjector::release_held` (the
+  default is `inject`). The Windows injector puts one tagged mask press
+  and release just before the batch's first Windows-key release, in the
+  same `SendInput` call. Forwarded input still goes through `inject`
+  untouched, so a Win the user really taps on the controller still opens
+  the peer's Start menu, as it would locally. Telling the two apart had
+  to come from core: the event streams are identical (a Win press, then
+  its release), only the reason differs. If `SendInput` accepts the batch
+  only up to the mask's press, the mask's release is sent on its own, so
+  the inert key is never left held.
+- *The controller keeps the release from reaching the OS alone.* The
+  hook swallowed the press, so the OS believes the key up, and the user's
+  release would reach it alone. What teardown does on an ordinary stop
+  depends on what the OS believes:
+  - A *seeded* key, whose press the OS saw, is still down to the OS:
+    teardown injects only the mask, and the release completes a chord.
+    Teardown first runs any repair still pending, so the seeded state it
+    judges is current.
+  - A key pressed *during* capture: teardown **injects no Win press**.
+    The hook's belief that the key is held can be stale. A release made on
+    a secure desktop (Ctrl+Alt+Del, a UAC prompt), skipped under a hook
+    timeout, or blocked from the hook by UIPI never reaches it. An injected
+    press nothing releases would be a stuck Win. Reading the key state
+    cannot settle it either: `GetAsyncKeyState` reports what the OS was
+    shown, not the physical key. Instead the keyboard hook **lingers**
+    after capture. It suppresses nothing else and swallows that key's
+    events through its release, so the OS sees neither half and there is
+    no tap. The presses are swallowed too (auto-repeat while held, or a
+    fresh press if the belief was stale; the low-level hook cannot tell
+    them apart), so the OS is never shown a Win press without its
+    release. A wrong belief therefore costs at most one swallowed Win tap,
+    never a stuck key.
+
+  The linger ends on that release (the hook posts to the pump, which
+  unhooks), after a bound of 5 s (a timer), before a new capture
+  installs (which seeds the Windows keys afresh), and at the end of the
+  session or the pump. A release after the bound reaches the OS alone,
+  which at worst opens the Start menu. Holding Win past the bound can
+  bring the Start menu back even so: once the hook is gone, the key's
+  auto-repeat reaches the OS as a press, and its release then completes
+  a tap. A key whose repair was refused (marked untrusted) does not
+  linger at all, because its physical release is what corrects the OS.
+
+Both controller-side steps are skipped where they cannot help: after hook
+loss (the hook is gone or its state stale), on a failed install, at the
+end of a session, and when capture ends because of Win+L — the machine
+is locking, the Win release is made on the secure desktop, and the
+desktop being left is not touched. As with the repair, the decisions are
+pure functions in `reserved_chord` (`win_release_mask_at`,
+`mask_left_down`, `win_end_at_teardown`, `linger_verdict`), unit-tested on
+every OS, including a model in which the hook missed the release; the
+Win32 glue is the `SendInput` calls, the kept hook, and its timer.
+
 ## Addendum: the capture window and the end of the session (2026-12-01)
 
 The pump's hidden window is top-level, because Raw Input is not delivered to

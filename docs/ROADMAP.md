@@ -870,6 +870,7 @@ Carried out of the phase, none of them blocking:
     suppressed by a hook, so the fix is to drop the key that coincides with
     the desktop switch, or to document it.
     Fixed in feature/188 (2026-12-01); awaiting hardware confirmation.
+    feature/194 (2026-12-01) masks Win releases so neither machine's Start menu opens on hand-back or crossing.
   - **A misleading edge warning.** "none of this machine's live screens
     matches the drawn arrangement" (`crossover-core/src/edge_driver.rs`)
     fires whenever the derived map has no crossings, including when a

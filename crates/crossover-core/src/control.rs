@@ -408,6 +408,13 @@ pub enum ControlAction {
     StopCapture,
     /// Inject these events into this machine, pointer and key interleaved.
     Inject(Vec<InputEvent>),
+    /// Inject these releases into this machine: every button and key the
+    /// peer left held, drained because control is ending or narrowing
+    /// (`ReleaseAllInput`, FR-4.4). Kept apart from [`Self::Inject`]
+    /// because a synthesized release is not the controller's input, and the
+    /// platform may need to keep it from reading as a gesture
+    /// (`InputInjector::release_held`).
+    ReleaseHeld(Vec<InputEvent>),
     /// Place this machine's cursor at the arriving entry point, as control
     /// arrives or returns here (ADR 0009, ADR 0018).
     ///
@@ -573,7 +580,7 @@ impl ControlEngine {
         if releases.is_empty() {
             Vec::new()
         } else {
-            vec![ControlAction::Inject(releases)]
+            vec![ControlAction::ReleaseHeld(releases)]
         }
     }
 
@@ -680,7 +687,7 @@ impl ControlEngine {
                     let releases = drain_releases(&mut controlled.applied_state);
                     let mut actions = Vec::new();
                     if !releases.is_empty() {
-                        actions.push(ControlAction::Inject(releases));
+                        actions.push(ControlAction::ReleaseHeld(releases));
                     }
                     actions.push(ControlAction::Send {
                         session: controlled.session,
@@ -732,7 +739,7 @@ impl ControlEngine {
         let releases = drain_releases(&mut controlled.applied_state);
         let mut actions = Vec::new();
         if !releases.is_empty() {
-            actions.push(ControlAction::Inject(releases));
+            actions.push(ControlAction::ReleaseHeld(releases));
         }
         actions.push(ControlAction::Send {
             session: controlled.session,
@@ -783,7 +790,7 @@ impl ControlEngine {
             let mut controlled = self.controlled.take().expect("checked just above");
             let releases = drain_releases(&mut controlled.applied_state);
             if !releases.is_empty() {
-                actions.push(ControlAction::Inject(releases));
+                actions.push(ControlAction::ReleaseHeld(releases));
             }
             actions.push(ControlAction::Notify(
                 ControlNotice::PeerControlLostOnDisconnect,
@@ -958,7 +965,7 @@ impl ControlEngine {
         let releases = drain_releases(&mut previous.applied_state);
         let mut actions = Vec::new();
         if !releases.is_empty() {
-            actions.push(ControlAction::Inject(releases));
+            actions.push(ControlAction::ReleaseHeld(releases));
         }
         actions.extend(self.grant(session, request));
         actions
@@ -1071,7 +1078,7 @@ impl ControlEngine {
             let releases = drain_releases(&mut controlled.applied_state);
             let mut actions = Vec::new();
             if !releases.is_empty() {
-                actions.push(ControlAction::Inject(releases));
+                actions.push(ControlAction::ReleaseHeld(releases));
             }
             actions.push(ControlAction::Notify(ControlNotice::PeerReleasedControl));
             return actions;
@@ -1171,7 +1178,7 @@ impl ControlEngine {
             if releases.is_empty() {
                 Vec::new()
             } else {
-                vec![ControlAction::Inject(releases)]
+                vec![ControlAction::ReleaseHeld(releases)]
             }
         } else {
             Vec::new()
@@ -1439,6 +1446,13 @@ mod tests {
     /// reason in pointer terms; the engine now injects the unified type.
     fn inject(events: Vec<PointerEvent>) -> ControlAction {
         ControlAction::Inject(events.into_iter().map(InputEvent::Pointer).collect())
+    }
+
+    /// A `ReleaseHeld` of pointer events: what the engine drains when
+    /// control ends or narrows, kept apart from forwarded input so the
+    /// platform can keep it from reading as a gesture.
+    fn released(events: Vec<PointerEvent>) -> ControlAction {
+        ControlAction::ReleaseHeld(events.into_iter().map(InputEvent::Pointer).collect())
     }
 
     /// A `Captured` of pointer events — same convenience for the capture
@@ -1711,7 +1725,7 @@ mod tests {
             "the grant holder's retry must refresh, not deny: {actions:?}"
         );
         assert!(
-            actions.contains(&inject(vec![PointerEvent::Button {
+            actions.contains(&released(vec![PointerEvent::Button {
                 button: PointerButton::Left,
                 pressed: false,
             }])),
@@ -2017,7 +2031,7 @@ mod tests {
         })));
         assert_eq!(
             released,
-            vec![ControlAction::Inject(vec![InputEvent::Key(
+            vec![ControlAction::ReleaseHeld(vec![InputEvent::Key(
                 KeyEvent::release(hid::LEFT_SHIFT)
             )])]
         );
@@ -2041,7 +2055,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                ControlAction::Inject(vec![
+                ControlAction::ReleaseHeld(vec![
                     InputEvent::Pointer(PointerEvent::Button {
                         button: PointerButton::Left,
                         pressed: false,
@@ -2074,7 +2088,7 @@ mod tests {
         });
         assert_eq!(
             actions,
-            vec![ControlAction::Inject(vec![InputEvent::Key(
+            vec![ControlAction::ReleaseHeld(vec![InputEvent::Key(
                 KeyEvent::release(hid::LEFT_SHIFT)
             )])]
         );
@@ -2172,7 +2186,7 @@ mod tests {
         })));
         assert_eq!(
             actions,
-            vec![inject(vec![
+            vec![released(vec![
                 PointerEvent::Button {
                     button: PointerButton::Left,
                     pressed: false,
@@ -2208,7 +2222,7 @@ mod tests {
         })));
 
         let actions = engine.handle(ControlEvent::SessionLost { session: SESSION });
-        assert!(actions.contains(&inject(vec![PointerEvent::Button {
+        assert!(actions.contains(&released(vec![PointerEvent::Button {
             button: PointerButton::Left,
             pressed: false,
         }])));
@@ -2230,7 +2244,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                inject(vec![PointerEvent::Button {
+                released(vec![PointerEvent::Button {
                     button: PointerButton::Middle,
                     pressed: false,
                 }]),
@@ -2261,7 +2275,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                inject(vec![PointerEvent::Button {
+                released(vec![PointerEvent::Button {
                     button: PointerButton::Left,
                     pressed: false,
                 }]),
@@ -2300,7 +2314,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                inject(vec![PointerEvent::Button {
+                released(vec![PointerEvent::Button {
                     button: PointerButton::Left,
                     pressed: false,
                 }]),
@@ -2357,7 +2371,7 @@ mod tests {
         // The session drops with both keys still held. The engine releases
         // them from its own record, in ascending usage order (NFR-2).
         let actions = engine.handle(ControlEvent::SessionLost { session: SESSION });
-        assert!(actions.contains(&ControlAction::Inject(vec![
+        assert!(actions.contains(&ControlAction::ReleaseHeld(vec![
             InputEvent::Key(KeyEvent::release(hid::A)), // 0x04
             InputEvent::Key(KeyEvent::release(hid::LEFT_CONTROL)), // 0xE0
         ])));
@@ -2972,7 +2986,9 @@ mod tests {
                 match action {
                     ControlAction::StartCapture => self.capture_active = true,
                     ControlAction::StopCapture => self.capture_active = false,
-                    ControlAction::Inject(events) => self.injected.apply_inputs(events),
+                    ControlAction::Inject(events) | ControlAction::ReleaseHeld(events) => {
+                        self.injected.apply_inputs(events);
+                    }
                     _ => {}
                 }
             }

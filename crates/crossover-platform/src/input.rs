@@ -296,6 +296,25 @@ pub trait InputInjector: Send + Sync {
     /// received them (UIPI, R-1).
     fn inject(&self, events: &[InputEvent]) -> Result<(), InputError>;
 
+    /// Replay `events` — releases this machine *synthesizes* because
+    /// control is ending or narrowing (`ReleaseAllInput`, FR-4.4), not
+    /// input the controller forwarded.
+    ///
+    /// The distinction matters where releasing a key with nothing since its
+    /// press is itself a gesture: on Windows, a Windows key pressed and
+    /// released alone opens the Start menu, so a release-all that lets go
+    /// of a forwarded Win would open it on a machine where the user tapped
+    /// nothing (ADR 0007, 2026-12-01). Implementations may add what keeps
+    /// such releases inert; forwarded input goes through [`Self::inject`]
+    /// untouched, so a real tap still acts. The default is [`Self::inject`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::inject`].
+    fn release_held(&self, events: &[InputEvent]) -> Result<(), InputError> {
+        self.inject(events)
+    }
+
     /// Place the pointer at an absolute `position` on the primary display
     /// (top-left origin, the same pixel space [`DisplayInfo`] reports).
     /// Seamless transfer uses this to make the cursor *appear* at the edge
