@@ -1447,7 +1447,13 @@ async fn release_on_suspend(
     control_events: mpsc::Sender<InputControlEvent>,
 ) {
     loop {
-        watch.suspending().await;
+        // `transition`, not `suspending`: should this task only run again
+        // after the machine has woken, the resume discards the suspend it
+        // never got to act on, rather than releasing control at the user
+        // just as they start working again.
+        if watch.transition().await != crossover_core::PowerTransition::Suspending {
+            continue;
+        }
         if control_events
             .try_send(InputControlEvent::ReleaseControl)
             .is_err()
@@ -3713,6 +3719,16 @@ mod tests {
             received.try_recv(),
             Ok(crossover_core::InputControlEvent::ReleaseControl)
         ));
+
+        // The task only runs again after the wake: the resume discards the
+        // suspend it never acted on, and nothing is released at the user.
+        notifier.notify_suspend();
+        notifier.notify();
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(
+            received.try_recv().is_err(),
+            "a stale suspend released control"
+        );
     }
 
     /// A full control queue cannot hold the session end up: the release is
