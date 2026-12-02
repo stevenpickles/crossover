@@ -16,6 +16,16 @@ Builds that are not tagged releases identify themselves as such —
 
 ### Fixed
 
+- **Shutting down or restarting Windows no longer waits on Crossover, and
+  the service no longer starts it again partway through.** The worker's
+  hidden input-capture window ignored the end-of-session messages, so
+  Windows briefly listed `crossover-input-capture` as preventing shutdown.
+  It now always allows the session to end. When the session ends, the
+  worker releases held input on both machines and exits cleanly. The
+  service now stops supervising at preshutdown and treats a session that
+  is logging off as gone. Before this, it could relaunch the worker into
+  a restart six seconds in. See the 2026-12-02 addenda to ADRs 0007 and
+  0011.
 - **A drawn layout no longer mis-maps onto the wrong monitor when Windows
   reorders its displays.** Monitors were identified by Windows' `\\.\DISPLAYn`
   names, which are assigned in enumeration order. After a lid or
