@@ -19,6 +19,19 @@
 //! - **A crash relaunches, but cannot spin.** Non-success exits relaunch after
 //!   an exponential backoff capped at a maximum; a worker that ran healthily
 //!   before crashing resets the backoff (mirrors the reconnect policy's intent).
+//! - **A session that is logging off is gone, whatever a probe says.** The
+//!   daemon learns the active session by probing for a user token, and a
+//!   session in the middle of logging off can still answer that probe. Once
+//!   the OS has said a session is logging off ([`SessionEvent::Logoff`]), the
+//!   supervisor treats it as absent until the OS reports a logon to it — so a
+//!   worker the system ended at logoff or shutdown is not relaunched into a
+//!   session that is being torn down (feature/187: a relaunch six seconds into
+//!   a restart).
+//! - **System shutdown stops supervision outright.** A shutdown is a stop with
+//!   its own reason ([`StopReason::SystemShutdown`]): nothing is launched or
+//!   relaunched from that point, and a worker still running is first given a
+//!   short grace to exit on its own — it is releasing input as its session
+//!   ends — before it is terminated.
 
 /// A Windows session identifier (as from `WTSGetActiveConsoleSessionId`).
 pub type SessionId = u32;
@@ -40,6 +53,12 @@ pub struct WorkerSupervisorConfig {
     /// relaunch, instead of the relaunch landing in a session that is going
     /// away.
     pub system_termination_settle_ms: u64,
+    /// How long, at system shutdown, a still-running worker is given to exit
+    /// by itself before it is terminated. The worker is told its session is
+    /// ending too, and uses the time to release held input on both machines;
+    /// terminating it first would skip that. Bounded well inside the SCM's
+    /// preshutdown timeout, so the service always reports its stop in time.
+    pub shutdown_exit_grace_ms: u64,
 }
 
 impl Default for WorkerSupervisorConfig {
@@ -51,6 +70,7 @@ impl Default for WorkerSupervisorConfig {
             max_backoff_ms: 30_000,
             healthy_run_ms: 10_000,
             system_termination_settle_ms: 5_000,
+            shutdown_exit_grace_ms: 3_000,
         }
     }
 }
@@ -62,14 +82,32 @@ impl Default for WorkerSupervisorConfig {
 /// timing (the 2026-08-19 silent-death incident: no exit code, no reason).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
-    /// The service itself is stopping or shutting down (`SERVICE_CONTROL_STOP`
-    /// / `SERVICE_CONTROL_SHUTDOWN`).
+    /// The service itself is being stopped (`SERVICE_CONTROL_STOP`: `sc stop`,
+    /// uninstall, an upgrade).
     ServiceStopping,
+    /// The machine is shutting down or restarting
+    /// (`SERVICE_CONTROL_PRESHUTDOWN` / `SERVICE_CONTROL_SHUTDOWN`). Unlike a
+    /// service stop, the worker is first given
+    /// [`WorkerSupervisorConfig::shutdown_exit_grace_ms`] to exit on its own.
+    SystemShutdown,
     /// No user is logged on to the console (logoff, or no console session).
     Logoff,
     /// The active console session changed while the worker was running in the
     /// previous one (fast user switch).
     SessionChanged,
+}
+
+/// A session lifecycle notification from the OS (`SERVICE_CONTROL_SESSIONCHANGE`
+/// with `WTS_SESSION_LOGON` / `WTS_SESSION_LOGOFF`), naming the session it is
+/// about. Other session-change kinds carry no lifecycle meaning here; the
+/// daemon answers them by re-probing the active session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// A user logged on to this session.
+    Logon(SessionId),
+    /// The user of this session is logging off (also part of every system
+    /// shutdown and restart).
+    Logoff(SessionId),
 }
 
 /// How the worker process ended, classified from its exit code.
@@ -146,7 +184,12 @@ pub struct WorkerSupervisor {
     active_session: Option<SessionId>,
     worker: Worker,
     consecutive_crashes: u32,
-    stopping: bool,
+    /// `Some` once a stop was requested, carrying why. Terminal.
+    stopping: Option<StopReason>,
+    /// The session the OS last said is logging off, until it reports a logon
+    /// to it. A probe that still finds a user token in this session is not
+    /// believed (see the module docs).
+    departing_session: Option<SessionId>,
     /// Set when `poll` emitted [`WorkerAction::StopWorker`] for a reason other
     /// than a service stop (logoff, or a session switch). The exit that follows
     /// is then neither a crash nor an intentional quit — it is a stop *we*
@@ -163,7 +206,8 @@ impl WorkerSupervisor {
             active_session: None,
             worker: Worker::Idle,
             consecutive_crashes: 0,
-            stopping: false,
+            stopping: None,
+            departing_session: None,
             stop_worker_pending: false,
         }
     }
@@ -171,7 +215,11 @@ impl WorkerSupervisor {
     /// Record the active console session: `Some(id)` on logon or a console
     /// connect, `None` on logoff or disconnect. A change to a *new* session
     /// clears any backoff/quiescence so the next `poll` launches afresh.
+    ///
+    /// A session the OS has said is logging off ([`SessionEvent::Logoff`]) is
+    /// recorded as no session, whatever the caller probed.
     pub fn note_active_session(&mut self, session: Option<SessionId>) {
+        let session = session.filter(|id| Some(*id) != self.departing_session);
         if session == self.active_session {
             return;
         }
@@ -186,12 +234,32 @@ impl WorkerSupervisor {
         // (it detects the session mismatch), keeping the stop path in one place.
     }
 
+    /// Record a session lifecycle notification. A logoff marks the session as
+    /// departing — absent from now on, even to a probe that still answers for
+    /// it — and a logon to it ends that. Call before re-probing the active
+    /// session for the same notification.
+    pub fn note_session_event(&mut self, event: SessionEvent) {
+        match event {
+            SessionEvent::Logoff(session) => {
+                self.departing_session = Some(session);
+                if self.active_session == Some(session) {
+                    self.note_active_session(None);
+                }
+            }
+            SessionEvent::Logon(session) => {
+                if self.departing_session == Some(session) {
+                    self.departing_session = None;
+                }
+            }
+        }
+    }
+
     /// Record that the worker process exited, and how. Ignored unless a
     /// worker was considered running.
     pub fn note_worker_exited(&mut self, exit: WorkerExit, now_ms: u64) {
         // During a stop, an exit just clears the worker; `poll` drives the
         // terminal transition, and backoff is irrelevant.
-        if self.stopping {
+        if self.stopping.is_some() {
             self.worker = Worker::Idle;
             return;
         }
@@ -237,7 +305,7 @@ impl WorkerSupervisor {
     /// Record that launching the worker failed. Treated as a crash so the same
     /// bounded backoff applies rather than a tight relaunch loop.
     pub fn note_launch_failed(&mut self, now_ms: u64) {
-        if self.stopping {
+        if self.stopping.is_some() {
             self.worker = Worker::Idle;
             return;
         }
@@ -250,14 +318,37 @@ impl WorkerSupervisor {
     /// Ask the service to shut down: the next `poll` stops any worker and then
     /// reports [`WorkerAction::Stopped`].
     pub fn request_stop(&mut self) {
-        self.stopping = true;
+        // A system shutdown already under way keeps its reason: it is the
+        // more specific one, and it governs how the worker is stopped.
+        if self.stopping.is_none() {
+            self.stopping = Some(StopReason::ServiceStopping);
+        }
+    }
+
+    /// The machine is shutting down or restarting: stop supervising. Nothing
+    /// is launched or relaunched from here on; the next `poll` stops a running
+    /// worker with [`StopReason::SystemShutdown`] and then reports
+    /// [`WorkerAction::Stopped`]. Overrides an earlier plain stop request.
+    pub fn request_system_shutdown(&mut self) {
+        self.stopping = Some(StopReason::SystemShutdown);
+    }
+
+    /// How long the driver should wait for the worker to exit by itself
+    /// before terminating it, when stopping it for `reason`. Zero means
+    /// terminate at once.
+    #[must_use]
+    pub fn exit_grace_ms(&self, reason: StopReason) -> u64 {
+        match reason {
+            StopReason::SystemShutdown => self.config.shutdown_exit_grace_ms,
+            StopReason::ServiceStopping | StopReason::Logoff | StopReason::SessionChanged => 0,
+        }
     }
 
     /// The single action to perform now, advancing internal state for launches.
     pub fn poll(&mut self, now_ms: u64) -> WorkerAction {
-        if self.stopping {
+        if let Some(reason) = self.stopping {
             return if matches!(self.worker, Worker::Running { .. }) {
-                WorkerAction::StopWorker(StopReason::ServiceStopping)
+                WorkerAction::StopWorker(reason)
             } else {
                 WorkerAction::Stopped
             };
@@ -313,7 +404,7 @@ impl WorkerSupervisor {
     /// next event".
     #[must_use]
     pub fn wake_deadline(&self) -> Option<u64> {
-        if self.stopping || self.active_session.is_none() {
+        if self.stopping.is_some() || self.active_session.is_none() {
             return None;
         }
         match self.worker {
@@ -333,7 +424,8 @@ impl WorkerSupervisor {
 #[cfg(test)]
 mod tests {
     use super::{
-        SessionId, StopReason, WorkerAction, WorkerExit, WorkerSupervisor, WorkerSupervisorConfig,
+        SessionEvent, SessionId, StopReason, WorkerAction, WorkerExit, WorkerSupervisor,
+        WorkerSupervisorConfig,
     };
 
     const SESSION: SessionId = 1;
@@ -345,6 +437,7 @@ mod tests {
             max_backoff_ms: 8_000,
             healthy_run_ms: 10_000,
             system_termination_settle_ms: 3_000,
+            shutdown_exit_grace_ms: 2_000,
         }
     }
 
@@ -561,5 +654,151 @@ mod tests {
         // system termination did not count toward the streak.
         sup.note_worker_exited(WorkerExit::Crashed, 3_200);
         assert_eq!(sup.wake_deadline(), Some(4_200));
+    }
+
+    /// The feature/187 restart: Windows ends the worker as the session logs
+    /// off for the restart, and a probe still finds the user's token past
+    /// the settle window. The logoff notification wins over the probe, so
+    /// nothing is relaunched into the departing session.
+    #[test]
+    fn a_logoff_notification_outweighs_a_probe_that_still_finds_the_user() {
+        let mut sup = WorkerSupervisor::new(config());
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+
+        sup.note_worker_exited(WorkerExit::TerminatedBySystem, 60_000);
+        sup.note_session_event(SessionEvent::Logoff(SESSION));
+        // The daemon re-probes after every notification; mid-logoff the
+        // token query can still succeed.
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.wake_deadline(), None);
+        assert_eq!(sup.poll(63_000), WorkerAction::Idle);
+        assert_eq!(sup.poll(120_000), WorkerAction::Idle);
+    }
+
+    /// A logoff notification while the worker is still running stops it,
+    /// exactly as a probe finding no user would.
+    #[test]
+    fn a_logoff_notification_stops_a_running_worker() {
+        let mut sup = WorkerSupervisor::new(config());
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+
+        sup.note_session_event(SessionEvent::Logoff(SESSION));
+        assert_eq!(
+            sup.poll(1_000),
+            WorkerAction::StopWorker(StopReason::Logoff)
+        );
+        sup.note_worker_exited(WorkerExit::Clean, 1_000);
+        assert_eq!(sup.poll(1_100), WorkerAction::Idle);
+    }
+
+    /// The departing mark lasts only until the OS reports a logon to that
+    /// session, and a logoff of another session leaves this one alone.
+    #[test]
+    fn a_logon_after_a_logoff_launches_again() {
+        let mut sup = WorkerSupervisor::new(config());
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+        sup.note_session_event(SessionEvent::Logoff(SESSION));
+        assert_eq!(sup.poll(100), WorkerAction::StopWorker(StopReason::Logoff));
+        sup.note_worker_exited(WorkerExit::Clean, 100);
+
+        // The same session id reused for the next logon.
+        sup.note_session_event(SessionEvent::Logon(SESSION));
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(2_000), WorkerAction::Launch(SESSION));
+
+        sup.note_session_event(SessionEvent::Logoff(OTHER_SESSION));
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(3_000), WorkerAction::Idle);
+    }
+
+    /// The usual case after a logoff — the next logon gets a new session id —
+    /// launches whether or not its logon notification was seen.
+    #[test]
+    fn a_new_session_after_a_logoff_is_not_masked() {
+        let mut sup = WorkerSupervisor::new(config());
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+        sup.note_session_event(SessionEvent::Logoff(SESSION));
+        let _ = sup.poll(100);
+        sup.note_worker_exited(WorkerExit::Clean, 100);
+
+        sup.note_active_session(Some(OTHER_SESSION));
+        assert_eq!(sup.poll(1_000), WorkerAction::Launch(OTHER_SESSION));
+    }
+
+    #[test]
+    fn system_shutdown_stops_the_worker_with_its_own_reason_and_grace() {
+        let mut sup = WorkerSupervisor::new(config());
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+
+        sup.request_system_shutdown();
+        assert_eq!(
+            sup.poll(1_000),
+            WorkerAction::StopWorker(StopReason::SystemShutdown)
+        );
+        assert_eq!(sup.exit_grace_ms(StopReason::SystemShutdown), 2_000);
+        sup.note_worker_exited(WorkerExit::Clean, 1_500);
+        assert_eq!(sup.poll(1_600), WorkerAction::Stopped);
+    }
+
+    /// Only a shutdown waits for the worker: every other stop terminates it
+    /// at once, as before.
+    #[test]
+    fn only_a_system_shutdown_gives_the_worker_time_to_exit() {
+        let sup = WorkerSupervisor::new(config());
+        assert_eq!(sup.exit_grace_ms(StopReason::ServiceStopping), 0);
+        assert_eq!(sup.exit_grace_ms(StopReason::Logoff), 0);
+        assert_eq!(sup.exit_grace_ms(StopReason::SessionChanged), 0);
+    }
+
+    /// The feature/187 restart from the service's side: once a shutdown is
+    /// under way, a worker the system ended is never relaunched — not after
+    /// the settle window, not after any backoff.
+    #[test]
+    fn nothing_is_relaunched_once_a_system_shutdown_is_under_way() {
+        let mut sup = WorkerSupervisor::new(config());
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+
+        sup.note_worker_exited(WorkerExit::TerminatedBySystem, 10_000);
+        sup.request_system_shutdown();
+        assert_eq!(sup.wake_deadline(), None);
+        assert_eq!(sup.poll(20_000), WorkerAction::Stopped);
+    }
+
+    /// A shutdown arriving after a plain stop request upgrades the reason (it
+    /// decides how the worker is stopped); a plain stop after a shutdown does
+    /// not downgrade it.
+    #[test]
+    fn a_system_shutdown_outranks_a_plain_stop() {
+        let mut sup = WorkerSupervisor::new(config());
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+
+        sup.request_stop();
+        sup.request_system_shutdown();
+        sup.request_stop();
+        assert_eq!(
+            sup.poll(100),
+            WorkerAction::StopWorker(StopReason::SystemShutdown)
+        );
+    }
+
+    /// The worker's own clean exit as its session ends (it handles
+    /// `WM_ENDSESSION` and exits 0) is an intentional quit: nothing is
+    /// relaunched and no timer is pending, whenever the logoff lands.
+    #[test]
+    fn a_clean_exit_at_session_end_is_not_relaunched() {
+        let mut sup = WorkerSupervisor::new(config());
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+
+        sup.note_worker_exited(WorkerExit::Clean, 60_000);
+        assert_eq!(sup.wake_deadline(), None);
+        assert_eq!(sup.poll(120_000), WorkerAction::Idle);
     }
 }

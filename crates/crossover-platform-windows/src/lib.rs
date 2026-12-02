@@ -100,7 +100,9 @@ pub use spool::WindowsSpoolStorage;
 pub use stdio::ensure_standard_streams;
 #[cfg(windows)]
 pub use virtual_file::WindowsVirtualFiles;
-pub use worker_supervisor::{SessionId, WorkerAction, WorkerSupervisor, WorkerSupervisorConfig};
+pub use worker_supervisor::{
+    SessionEvent, SessionId, WorkerAction, WorkerSupervisor, WorkerSupervisorConfig,
+};
 
 /// Repoint invalid standard streams so output never panics in a console-less
 /// session — a no-op off Windows, where a service-launched process still has
