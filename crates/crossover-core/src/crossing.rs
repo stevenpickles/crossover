@@ -584,6 +584,19 @@ impl CrossingMap {
         self.spans.is_empty()
     }
 
+    /// How many of this machine's live monitors the drawn arrangement
+    /// places — matched to a drawn rectangle by id.
+    ///
+    /// Distinguishes the two ways a map comes out [inert](Self::is_inert):
+    /// `0` means identity failed (nothing live is in the drawing, which
+    /// redrawing or a legacy-id warning explains), while a positive count
+    /// on an inert map means the screens *are* drawn but none abuts a peer
+    /// monitor right now.
+    #[must_use]
+    pub fn placed_monitors(&self) -> usize {
+        self.monitors.iter().filter(|m| m.drawn.is_some()).count()
+    }
+
     /// Every span the cursor is **crossing**, in derivation order.
     ///
     /// At most one span per (monitor, edge) can match, because spans on one

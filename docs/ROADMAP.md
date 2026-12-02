@@ -867,6 +867,7 @@ Carried out of the phase, none of them blocking:
     matches the drawn arrangement" (`crossover-core/src/edge_driver.rs`)
     fires whenever the derived map has no crossings, including when a
     screen *is* matched but abuts nothing — say "no crossing" instead.
+    Fixed in feature/189 (2026-12-01).
 
 ### How the phase was built
 

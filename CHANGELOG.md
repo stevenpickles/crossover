@@ -28,6 +28,13 @@ Builds that are not tagged releases identify themselves as such —
   is logging off as gone. Before this, it could relaunch the worker into
   a restart six seconds in. See the 2026-12-01 addenda to ADRs 0007 and
   0011.
+
+- **The edge warning no longer blames screen identity when the screens
+  are matched.** A machine whose only live screen is drawn but does not
+  touch the peer (a laptop with its lid open and its externals unplugged)
+  used to log that none of its screens "matches the drawn arrangement". It
+  now says the screens are placed but none touches the peer's, and keeps
+  the "not placed" wording for when no live screen is in the drawing.
 - **A drawn layout no longer mis-maps onto the wrong monitor when Windows
   reorders its displays.** Monitors were identified by Windows' `\\.\DISPLAYn`
   names, which are assigned in enumeration order. After a lid or
