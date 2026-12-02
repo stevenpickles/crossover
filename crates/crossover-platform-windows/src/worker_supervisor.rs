@@ -1026,6 +1026,15 @@ mod tests {
         assert_eq!(sup.classify_exit(0xC000_013A, now), WorkerExit::Crashed);
     }
 
+    /// A worker that waited out its whole cap after the settle window and is
+    /// then killed must still be inside the window.
+    #[test]
+    fn the_session_end_window_outlasts_the_settle_window_and_the_logoff_wait() {
+        let config = WorkerSupervisorConfig::default();
+        let cap_ms = u64::try_from(crate::session_end::LOGOFF_WAIT_CAP.as_millis()).unwrap();
+        assert!(config.session_end_exit_window_ms > config.system_termination_settle_ms + cap_ms);
+    }
+
     /// A new session is a fresh context: an earlier session's end says
     /// nothing about a worker in this one.
     #[test]

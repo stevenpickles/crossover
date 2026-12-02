@@ -135,6 +135,13 @@ pub(crate) fn begin() -> bool {
     PROCESS.begin()
 }
 
+/// The longest a starting `crossover run` waits while its session is logging
+/// off. Past it, `run` starts anyway: should the flag ever stay set after a
+/// cancelled shutdown, the worker must still come back. The service's window
+/// for a waiting worker's exit codes must outlast it
+/// ([`crate::worker_supervisor::WorkerSupervisorConfig::session_end_exit_window_ms`]).
+pub const LOGOFF_WAIT_CAP: Duration = Duration::from_mins(1);
+
 /// Whether this process's own Windows session is logging off, as part of a
 /// shutdown or restart or not (`SM_SHUTTINGDOWN`). Only meaningful in the
 /// user's session: it is documented for the caller's *current* session, so

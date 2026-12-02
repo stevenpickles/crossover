@@ -9,12 +9,8 @@
 
 use std::time::Duration;
 
+use crossover_platform_windows::session_end::LOGOFF_WAIT_CAP as MAX_WAIT;
 use tokio::time::Instant;
-
-/// The longest a starting `run` waits. Past it, `run` starts anyway: should
-/// the flag ever stay set after a cancelled shutdown, the worker must still
-/// come back.
-const MAX_WAIT: Duration = Duration::from_mins(1);
 
 /// How often the flag is re-read.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
