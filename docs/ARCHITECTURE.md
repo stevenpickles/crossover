@@ -169,6 +169,7 @@ trait DisplayProvider     // enumerate displays, dimensions, positions, DPI
 trait CursorController    // query/set pointer position, hide/show
 trait SecureStorage       // protect private key material at rest
 trait LinkStateProbe      // is the local interface carrying this peer up?
+trait SystemResumeSource  // tell me when the machine wakes from sleep
 ```
 
 Guidelines:
@@ -550,9 +551,40 @@ IDLE → CONNECTING → AUTHENTICATING → NEGOTIATING → ESTABLISHED
   transfer fallback above.
 - Every session captures a `LinkDiagnostics` at establishment — the peer
   socket address it actually uses, plus the platform's `LinkStateProbe` —
-  so the disconnect record can name the *local* link state (§10). It is read
-  only on the way to a log line: `RECONNECT_WAIT` and its backoff are
-  identical whatever it says.
+  so the disconnect record can name the *local* link state (§10). Beyond
+  that log field it has exactly one effect, in `RECONNECT_WAIT` (below): the
+  link *rising* cuts the wait short. Nothing it reports ever delays or
+  prevents an attempt.
+- **Reconnect after a wake** (hardware check 2026-12-01: the dialing laptop
+  took 15–30 s to come back). A session held across sleep carries no traffic
+  while the machine is away, so on wake it looks healthy until its own
+  keepalive times out — and attempts made while the network is still
+  returning (a dock's Ethernet takes seconds) fail with "network
+  unreachable" and grow the backoff toward its 30 s ceiling. So:
+  - The worker hears the wake itself, through `SystemResumeSource` (Windows:
+    `RegisterSuspendResumeNotification` with a callback, reporting only
+    `PBT_APMRESUMEAUTOMATIC`; other platforms: a no-op until ported). It
+    runs in the user session (ADR 0011), so the service launcher stays out
+    of it. Core's `resume` module fans the one callback out over a bounded
+    `watch`, so resumes a busy holder missed coalesce into one, and logs
+    `system resumed; ending the suspect session and reconnecting now`.
+  - **Either role** ends a session it holds at the resume, as
+    `SystemResumed`, through the ordinary disconnect path — so control ends
+    and held input is released exactly as for any other loss. On the
+    listener that also frees the one-session accept loop for the dialer's
+    reconnect instead of holding it for a keepalive timeout on a dead
+    session. A watch is taken per session, after it is established, so a
+    session made just after a wake is never ended by that wake. A resume
+    that was only a brief blip costs one reconnect.
+  - The dialer retries **immediately**, with the backoff reset. A resume
+    also abandons a connect attempt in flight (its SYN went out before the
+    sleep) and cuts a backoff wait short.
+  - While waiting, the supervisor polls `LinkStateProbe` every 500 ms (only
+    when it can answer: a probe exists and the peer address is known) and
+    treats the link going from down-or-unknown to **up** as the same reset:
+    failures while the wire was down said nothing about the peer. Only the
+    edge counts — a link that is up throughout never shortcuts the backoff,
+    so a peer that is genuinely gone is still retried ever more slowly.
 
 ### 5.4 Outbound send path: two priority classes
 
