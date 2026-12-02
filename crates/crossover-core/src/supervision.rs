@@ -400,8 +400,8 @@ async fn run_supervisor(
             trust: &trust_snapshot,
         };
         let link = LinkDiagnostics::new(peer_socket, config.session.link_probe.clone());
-        if link.is_askable() {
-            retry.note_link(link.state(), Instant::now(), &config.reconnect);
+        if link.is_askable() && retry.note_link(link.state(), Instant::now(), &config.reconnect) {
+            log_link_rise(&link);
         }
 
         // An attempt in flight when the machine slept is talking to a
@@ -593,7 +593,7 @@ impl RetryState {
     fn new() -> Self {
         Self {
             attempt: 0,
-            rise: LinkRise::from(LinkState::Unknown),
+            rise: LinkRise::unseeded(),
             last_link_reset: None,
         }
     }
@@ -639,23 +639,44 @@ impl RetryState {
 /// `Unknown` counts as "not up", because the commonest unknown during an
 /// outage is "no route to the peer at all", and the route reappearing *is*
 /// the link coming back.
+///
+/// A rise needs a *seeded* baseline: the first reading only sets it. A
+/// baseline invented before anything was read would turn the first
+/// reading of a link that was up all along into a rise — at startup, or
+/// once a peer named by hostname gets its first real address — and spend a
+/// backoff reset on a transition that never happened.
 #[derive(Debug, Clone, Copy)]
 struct LinkRise {
-    last: LinkState,
+    last: Option<LinkState>,
 }
 
 impl LinkRise {
-    /// Start watching from `state`.
+    /// Nothing read yet: the first reading seeds the baseline.
+    fn unseeded() -> Self {
+        Self { last: None }
+    }
+
+    /// Start watching from a known `state`.
+    #[cfg(test)]
     fn from(state: LinkState) -> Self {
-        Self { last: state }
+        Self { last: Some(state) }
     }
 
     /// Fold in a new reading; `true` exactly when it is the rise.
     fn observe(&mut self, now: LinkState) -> bool {
-        let rose = self.last != LinkState::Up && now == LinkState::Up;
-        self.last = now;
+        let rose = matches!(self.last, Some(last) if last != LinkState::Up) && now == LinkState::Up;
+        self.last = Some(now);
         rose
     }
+}
+
+/// Make every backoff reset a rising link caused visible in the log.
+fn log_link_rise(link: &LinkDiagnostics) {
+    tracing::info!(
+        peer = ?link.peer(),
+        local_link = LinkState::Up.as_field(),
+        "local link to the peer came up; retrying now"
+    );
 }
 
 /// What a reconnect wait listens to besides its own deadline.
@@ -706,11 +727,7 @@ async fn wait_to_retry(
             }
             _ = poll.tick(), if askable => {
                 if retry.note_link(link.state(), Instant::now(), policy) {
-                    tracing::info!(
-                        peer = ?link.peer(),
-                        local_link = LinkState::Up.as_field(),
-                        "local link to the peer came up; retrying now"
-                    );
+                    log_link_rise(link);
                     return RetryWake::LinkUp;
                 }
             }
@@ -2027,6 +2044,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let mut retry = RetryState::new();
 
+        retry.note_link(LinkState::Down, start, &policy);
         assert!(retry.note_link(LinkState::Up, start, &policy));
         retry.attempt = 4;
         retry.note_link(LinkState::Unknown, start + Duration::from_secs(1), &policy);
@@ -2044,6 +2062,59 @@ mod tests {
             retry.note_link(LinkState::Up, start + policy.reset_after, &policy),
             "the network returning after a wake must always count"
         );
+    }
+
+    /// Startup with a literal peer address and a link that is simply up:
+    /// the first reading seeds the baseline. It is not a rise, so it neither
+    /// resets the backoff nor spends the once-per-window reset that a real
+    /// outage later in the first 30 s will need.
+    #[test]
+    fn the_first_reading_seeds_the_baseline_and_is_not_a_rise() {
+        let policy = ReconnectPolicy::default();
+        let start = tokio::time::Instant::now();
+        let mut retry = RetryState::new();
+        retry.attempt = 3;
+        assert!(!retry.note_link(LinkState::Up, start, &policy));
+        assert_eq!(retry.attempt, 3);
+        assert_eq!(retry.last_link_reset, None);
+
+        // A genuine outage seconds later is still honoured.
+        let later = start + Duration::from_secs(5);
+        retry.note_link(LinkState::Down, later, &policy);
+        assert!(retry.note_link(LinkState::Up, later, &policy));
+        assert_eq!(retry.attempt, 0);
+
+        // Unknown seeds too: `Unknown` then `Up` is a rise only once seeded.
+        let mut unseeded = LinkRise::unseeded();
+        assert!(!unseeded.observe(LinkState::Up));
+        let mut from_unknown = LinkRise::unseeded();
+        assert!(!from_unknown.observe(LinkState::Unknown));
+        assert!(from_unknown.observe(LinkState::Up));
+    }
+
+    /// A peer named by hostname has no address to ask about until its first
+    /// session, so nothing was read before. When that session ends, the
+    /// wait's immediate first poll reads a link that was up all along: it
+    /// must seed, not cut the backoff short.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_first_askable_after_a_session_does_not_cut_the_wait() {
+        let (link, _probe) = probed(LinkState::Up);
+        let (_shutdown_tx, mut shutdown) = watch::channel(false);
+        let mut resumed = ResumeWatch::never();
+        let mut retry = RetryState::new();
+        retry.attempt = 4;
+        let started = tokio::time::Instant::now();
+        let woke = wait(
+            Duration::from_secs(30),
+            &mut shutdown,
+            &mut resumed,
+            &link,
+            &mut retry,
+        )
+        .await;
+        assert_eq!(woke, RetryWake::Elapsed);
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+        assert_eq!(retry.attempt, 4);
     }
 
     /// A literal peer address the wait can ask the probe about.
