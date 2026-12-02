@@ -202,6 +202,39 @@ the hook reports, and an injected one is inert on the peer (it cannot
 raise the secure attention sequence), so it stays a documented
 limitation rather than a guessed rule.
 
+**Seeding a Win held before capture, and keeping that seed honest.**
+The seed comes from `GetAsyncKeyState`, and a key event a low-level hook
+swallows never reaches that state. A Win held when capture starts (its
+press seen by the OS) and released during capture (its release
+swallowed) would leave the OS believing Win is down: a stuck Win on the
+controller after control returns, and a stale seed at every later
+install that drops the first plain L and hands control straight back.
+Three ways out were weighed:
+
+- *Pass that release through locally.* The OS state heals, but the OS
+  has then seen Win down and Win up with every key between swallowed —
+  a Win tap — and the controller's Start menu opens. Surprising.
+- *Do not seed; or seed from the hook's own last-seen state.* The hook
+  is not installed between captures, so its memory says nothing about a
+  Win pressed since; this is the unseeded behaviour either way, and it
+  leaves the stuck Win on the controller in place.
+- *Repair it* — chosen. The hook remembers which Win keys were seeded
+  down; on the first swallowed release of one it has the pump (off the
+  hook, R-2) inject that release, tagged so capture ignores it, preceded
+  by a press and release of the unassigned virtual key `0xE8`, so the OS
+  sees a key between Win down and Win up and does not treat it as a tap.
+  That is the established "menu mask key" technique (AutoHotkey's
+  default mask key is the same code). The OS state then matches the
+  physical key, on the controller and for the next seed. If the
+  injection is refused (UIPI, with an elevated window in front), the key
+  is marked untrusted and not seeded until the OS reports it up again,
+  degrading to the unseeded behaviour rather than to a spurious
+  hand-back.
+
+The same staleness applies in principle to any key held when capture
+starts and released during it (Shift, Control); that predates this
+addendum and is not addressed here.
+
 One consequence to watch: with the L dropped, the peer sees Win pressed
 and later released (by the hand-back's `ReleaseAllInput`) with nothing
 between, which Windows may read as a Win tap and open the peer's Start
