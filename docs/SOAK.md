@@ -516,6 +516,11 @@ as the mouse — one `c` takes both.
   character as the known limitation, not a defect.
 - Dead keys, IME composition, and global OS hotkeys the shell claims
   before the hook (e.g. `Ctrl+Alt+Del`) are out of scope for this phase.
+- **Win+L on A locks A, not B** — Windows takes the chord beneath the
+  hook, so it cannot be redirected. Since feature/188 the L is not
+  forwarded and control is handed back to A (ADR 0007's 2026-12-01
+  addendum), so nothing is typed on B; B may briefly open its Start menu
+  when the hand-back releases the Win key, which is the accepted cost.
 - **Apps with their own key handling interpret forwarded keys their own
   way.** A native editor or IDE that binds Home/End itself (smart-home to
   first non-whitespace, custom selection widgets like Scintilla) may
@@ -1425,8 +1430,10 @@ Two consequences of that desk for the checks below. Wherever a check says
 "A's two monitors", read it as any adjacent pair of A's three. And the
 arrangement saved on both machines before this session (revision 12,
 drawn on B) places only **two** of A's screens — the third was added
-afterwards and is `unplaced` in the editor — so `edge: none of this
-machine's live screens matches the drawn arrangement` appears
+afterwards and is `unplaced` in the editor — so an `edge: …` warning
+(`none of this machine's live screens is placed in the drawn
+arrangement`, or `… places this machine's live screens, but none of
+them touches the peer's`) appears
 transiently at every dock, sleep, and wake on A. That is check 2.5's
 diagnosed behaviour, not a finding; **redraw the arrangement for the
 three-screen desk in Pass 1 before reading anything else**, and only then
@@ -1764,9 +1771,12 @@ The lines Pass 2 is anchored to, all from the worker log:
 
 ```
 display topology changed; the crossing spans follow the new layout   monitors=[…] crossings=…
-edge: none of this machine's live screens matches the drawn arrangement; crossing by
-  cursor is off until one does (local input, the console, and the escape gesture still
-  end a grant)                                                revision=… publication=… monitors=…
+edge: none of this machine's live screens is placed in the drawn arrangement (their ids
+  do not match it); crossing by cursor is off until one is (local input, the console, and
+  the escape gesture still end a grant)                       revision=… publication=… monitors=…
+edge: the drawn arrangement places this machine's live screens, but none of them touches
+  the peer's, so there is no crossing from this machine right now (local input, the
+  console, and the escape gesture still end a grant)          revision=… publication=… monitors=… placed=…
 edge: the display stopped reporting its monitors; seamless detection is suspended
   until it answers again
 edge: the display is answering again; seamless detection resumes

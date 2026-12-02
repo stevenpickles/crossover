@@ -281,7 +281,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // Hold the guard for the whole process: dropping it flushes and stops the
     // rolling-file writer (docs/SOAK.md Phase 6 observability).
-    let _log_guard = logging::init()?;
+    let log_guard = logging::init()?;
     // Installed the moment there is somewhere for it to write: from here on,
     // a panic reaches the log file rather than a NUL stderr (ADR 0011).
     logging::install_panic_hook();
@@ -305,6 +305,23 @@ async fn main() -> anyhow::Result<()> {
     // interactive stderr message are unchanged.
     if let Err(error) = &outcome {
         tracing::error!(error = format!("{error:#}"), "command failed");
+    }
+    if crossover_platform_windows::session_end::is_ending() {
+        // The Windows session is ending and the capture window is holding
+        // `WM_ENDSESSION` until this process exits (feature/187). Exit now —
+        // returning normally would first wait on threads parked for exactly
+        // this exit — and with the dedicated session-ended code, whatever
+        // ended the run. Not success: the end can still be cancelled after we
+        // have gone (another application holds the shutdown and the user
+        // clicks Cancel), and the service reads a clean exit as a deliberate
+        // quit that is not relaunched until the next logon. With this code it
+        // waits out its settle window and relaunches only if the session
+        // survived. The log guard is dropped first so the last lines reach
+        // the file.
+        tracing::info!("exiting for the end of the Windows session");
+        drop(log_guard);
+        let code = crossover_platform_windows::WorkerExit::SESSION_ENDED;
+        std::process::exit(i32::try_from(code).unwrap_or(1));
     }
     outcome
 }

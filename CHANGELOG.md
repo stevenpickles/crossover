@@ -16,6 +16,15 @@ Builds that are not tagged releases identify themselves as such —
 
 ### Fixed
 
+- **Win+L on the controlling machine no longer types an `l` on the other
+  one.** Windows locks the local machine on Win+L beneath Crossover's
+  keyboard hook, which cannot stop it, but the hook still saw the L and
+  forwarded it, so a stray `l` landed in whatever had focus on the peer.
+  That L is now dropped, with its release, while a Windows key is held,
+  and control is handed back to the locking machine, which releases Win
+  on the other one. Other Windows-key shortcuts are forwarded unchanged.
+  See ADR 0007's 2026-12-01 addendum.
+
 - **Reconnecting after a laptop wakes from sleep no longer takes 15–30 s.**
   The machine that dials out held its dead session until its keepalive gave
   up, and attempts made while its network was still coming back pushed the
@@ -35,6 +44,26 @@ Builds that are not tagged releases identify themselves as such —
   from any other device, or one that fails to authenticate, never touches
   the held session. The log says `the peer reconnected; replacing its
   previous session`.
+
+- **Shutting down or restarting Windows no longer waits on Crossover, and
+  the service no longer starts it again partway through.** The worker's
+  hidden input-capture window ignored the end-of-session messages, so
+  Windows briefly listed `crossover-input-capture` as preventing shutdown.
+  It now always allows the session to end. When the session ends, the
+  worker releases held input on both machines and exits with a dedicated
+  session-ended code. The service starts it again only if the session
+  continues (a cancelled shutdown). The
+  service now stops supervising at preshutdown and treats a session that
+  is logging off as gone. Before this, it could relaunch the worker into
+  a restart six seconds in. See the 2026-12-01 addenda to ADRs 0007 and
+  0011.
+
+- **The edge warning no longer blames screen identity when the screens
+  are matched.** A machine whose only live screen is drawn but does not
+  touch the peer (a laptop with its lid open and its externals unplugged)
+  used to log that none of its screens "matches the drawn arrangement". It
+  now says the screens are placed but none touches the peer's, and keeps
+  the "not placed" wording for when no live screen is in the drawing.
 - **A drawn layout no longer mis-maps onto the wrong monitor when Windows
   reorders its displays.** Monitors were identified by Windows' `\\.\DISPLAYn`
   names, which are assigned in enumeration order. After a lid or

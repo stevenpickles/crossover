@@ -570,7 +570,16 @@ IDLE → CONNECTING → AUTHENTICATING → NEGOTIATING → ESTABLISHED
     only bumps that watch; the line
     `system resumed; ending the suspect session and reconnecting now` is
     logged from a task on the runtime, never on the power manager's thread,
-    where a blocking log writer would stall the OS.
+    where a blocking log writer would stall the OS. Because it is written
+    from the runtime, it may appear *after* the lines that act on the same
+    wake — the supervisor's `abandoning a connect attempt…` or a session
+    ending on resume — so read the lines around a wake as a group, not by
+    order.
+  - Every backoff reset a rising link causes is logged
+    (`local link to the peer came up; retrying now`), whether it is seen
+    while waiting or in the reading taken before an attempt. The first
+    reading only seeds the link baseline — at startup, or when a peer named
+    by hostname first gets an address — and is never itself a rise.
   - **Either role** ends a session it holds at the resume, as
     `SystemResumed`, through the ordinary disconnect path — so control ends
     and held input is released exactly as for any other loss. On the

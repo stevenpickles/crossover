@@ -210,6 +210,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Environment",
     # IO_STATUS_BLOCK, NtCreateFile's out-parameter.
     "Win32_System_IO",
+    # GetModuleHandleW: the instance the input-capture window class is
+    # registered under (its own window procedure answers end-of-session).
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
     # RegisterSuspendResumeNotification (callback form): the worker learns
