@@ -5471,6 +5471,54 @@ mod tests {
         rig.task.abort();
     }
 
+    /// A connection that connects and then says nothing occupies the one
+    /// handshake slot, and must cost the held session nothing: A keeps
+    /// answering it, nothing is lost or announced, and once the
+    /// establishment timeout frees the slot the held peer's own reconnect
+    /// still replaces it.
+    #[tokio::test]
+    async fn a_stalled_handshake_does_not_disturb_the_held_session() {
+        use crossover_core::InputControlEvent;
+
+        let a = Device::new("machine-a");
+        let mut b = Device::new("machine-b");
+        b.trust.add_peer(a.record()).unwrap();
+        let mut rig = listening_rig(a, &[&b]).await;
+
+        let mut session = b.dial(rig.addr).await.expect("first session");
+        let InputControlEvent::SessionEstablished { session: held } =
+            rig.next_session_event().await
+        else {
+            panic!("the first session was not announced");
+        };
+
+        let stall = tokio::net::TcpStream::connect(rig.addr).await.unwrap();
+
+        // The held session is still serviced while the slot is taken.
+        session.send(MessageType::Ping.wire(), &[]).await.unwrap();
+        let pong = tokio::time::timeout(std::time::Duration::from_secs(2), session.recv())
+            .await
+            .expect("A stopped answering the held session")
+            .expect("the held session failed");
+        assert_eq!(pong.message_type, MessageType::Pong.wire());
+        rig.assert_quiet().await;
+        assert_eq!(rig.live_sessions(), vec![held]);
+
+        // Bounded: past the establishment timeout the slot is free again.
+        tokio::time::sleep(loopback_options().establish_timeout).await;
+        let _new = b
+            .dial(rig.addr)
+            .await
+            .expect("the reconnect was not accepted");
+        let lost = rig.next_session_event().await;
+        assert!(
+            matches!(lost, InputControlEvent::SessionLost { session } if session == held),
+            "{lost:?}"
+        );
+        drop(stall);
+        rig.task.abort();
+    }
+
     /// A replaced session stuck inside a write to its dead socket never
     /// hears its kill switch; it is abandoned once the budget is spent, so
     /// the caller's teardown — held input released — is never held up by
