@@ -97,6 +97,7 @@ fn spawn_app_side(
             &session_events_tx,
             &mut session_outbound_rx,
             &mut shutdown_rx,
+            &mut crossover_core::ResumeWatch::never(),
             &keepalive,
         )
         .await

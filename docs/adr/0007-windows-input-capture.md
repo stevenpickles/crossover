@@ -248,3 +248,43 @@ between, which Windows may read as a Win tap and open the peer's Start
 menu. That is visible and harmless where a typed `l` silently edits a
 document, so it is accepted; the hardware check records whether it
 happens.
+## Addendum: the capture window and the end of the session (2026-12-01)
+
+The pump's hidden window is top-level, because Raw Input is not delivered to
+message-only windows. That makes it the worker's only window Windows asks
+at shutdown, restart, and logoff. Built from the prebuilt `STATIC` class, it
+handled no end-of-session message, and on 2026-12-01 Windows briefly listed
+`crossover-input-capture` as preventing shutdown.
+
+The window now has its own class and window procedure (feature/187):
+
+- `WM_QUERYENDSESSION` is always allowed. Crossover never blocks the end of a
+  session.
+- `WM_ENDSESSION` with `TRUE` is handled inside the procedure, because
+  Windows may end the process as soon as the procedure returns. Suppression
+  stops, capture is torn down, and the hooks are removed before anything
+  waits, so no hook callback stalls on the busy pump (R-2). The application
+  is then told through `crossover-platform-windows::session_end`, and the
+  message is held for at most 1.5 s. In that time the application ends
+  control through the ordinary release path (`ReleaseAllInput` to the peer,
+  or releasing what it injected) and exits with the session-ended code (75;
+  ADR 0011's 2026-12-01 addendum). The peer still releases everything on
+  disconnect if the message does not get out. If the hooks could not be
+  removed, the message is not held at all.
+- `WM_ENDSESSION` with `FALSE` (the end was cancelled) changes nothing.
+
+While the session is ending, `stop_capture` returns at once and refuses a
+new `start_capture`. The pump is parked in `WM_ENDSESSION` and could not
+answer either request, so a request would only stall the release.
+
+Known limits, each covered by the peer releasing on disconnect:
+
+- A start or stop request already in flight when the session starts ending
+  keeps waiting for its 5 s reply timeout, longer than the hold.
+- The run's teardown after the release is not bounded step by step. If it
+  overruns the hold, Windows ends the process.
+
+`WM_ENDSESSION` with `ENDSESSION_CLOSEAPP` (the Restart Manager closing the
+process so an installer can replace files) is handled as a session end on
+purpose. The worker releases input and exits, and the service relaunches it
+after its settle window, as for a cancelled shutdown.

@@ -22,6 +22,7 @@ use crate::input::{
     InputCapture, InputError, InputEvent, InputInjector, InputSink, KeyEvent, PointerEvent,
 };
 use crate::link::{LinkState, LinkStateProbe};
+use crate::power::{ResumeListener, ResumeSubscribeError, ResumeSubscription, SystemResumeSource};
 use crate::secure_storage::{SecureStorage, SecureStorageError};
 use crate::service::{ServiceError, ServiceManager, ServiceStatus};
 use crate::virtual_file::{VirtualFile, VirtualFileClipboard};
@@ -931,6 +932,80 @@ impl LinkStateProbe for FakeLinkStateProbe {
     fn link_state(&self, peer: SocketAddr) -> LinkState {
         lock(&self.asked_about).push(peer);
         *lock(&self.answer)
+    }
+}
+
+/// Scriptable [`SystemResumeSource`]: a test calls [`Self::resume`] where
+/// the OS would have woken the machine.
+///
+/// Holds at most one listener, like the real registration a run makes; the
+/// subscription it hands out clears that listener on drop, so a test can
+/// also check that an unsubscribed listener is never called.
+#[derive(Default)]
+pub struct FakeResumeSource {
+    listener: Arc<Mutex<Option<ResumeListener>>>,
+    refuse: Mutex<Option<String>>,
+}
+
+impl std::fmt::Debug for FakeResumeSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeResumeSource")
+            .field("subscribed", &self.is_subscribed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FakeResumeSource {
+    /// A source that accepts a subscription and reports nothing until told.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Make the next `subscribe` fail with `reason`.
+    pub fn refuse_next_subscribe(&self, reason: &str) {
+        *lock(&self.refuse) = Some(reason.to_owned());
+    }
+
+    /// Report one system resume to the current listener, if any.
+    pub fn resume(&self) {
+        if let Some(listener) = lock(&self.listener).as_ref() {
+            listener();
+        }
+    }
+
+    /// Whether a listener is currently subscribed.
+    #[must_use]
+    pub fn is_subscribed(&self) -> bool {
+        lock(&self.listener).is_some()
+    }
+}
+
+/// Clears the fake's listener on drop, as the real unregistration does.
+struct FakeResumeSubscription {
+    listener: Arc<Mutex<Option<ResumeListener>>>,
+}
+
+impl ResumeSubscription for FakeResumeSubscription {}
+
+impl Drop for FakeResumeSubscription {
+    fn drop(&mut self) {
+        *lock(&self.listener) = None;
+    }
+}
+
+impl SystemResumeSource for FakeResumeSource {
+    fn subscribe(
+        &self,
+        listener: ResumeListener,
+    ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
+        if let Some(reason) = lock(&self.refuse).take() {
+            return Err(ResumeSubscribeError { reason });
+        }
+        *lock(&self.listener) = Some(listener);
+        Ok(Box::new(FakeResumeSubscription {
+            listener: Arc::clone(&self.listener),
+        }))
     }
 }
 
