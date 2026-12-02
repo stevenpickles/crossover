@@ -30,7 +30,8 @@ Builds that are not tagged releases identify themselves as such —
   session until its keepalive gave up (15 s), and the redial sat queued
   behind it. Now, once a new connection fully authenticates as that same
   paired device, the listener ends the old session (releasing any held
-  input, as for any disconnect) and takes the new one at once. A connection
+  input, as for any disconnect) and takes the new one within about two
+  seconds, even if the old connection is wedged. A connection
   from any other device, or one that fails to authenticate, never touches
   the held session. The log says `the peer reconnected; replacing its
   previous session`.

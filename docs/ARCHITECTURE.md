@@ -610,13 +610,22 @@ IDLE → CONNECTING → AUTHENTICATING → NEGOTIATING → ESTABLISHED
   listener still holds the half-open session and used to leave the new
   connection queued until its own keepalive (15 s) gave up. Now the listener
   keeps accepting beside the session it holds, still **one handshake at a
-  time** under the establishment timeout and with the trust store read after
-  each connection arrives. A connection that completes the whole
-  establishment as the **same pinned SPKI fingerprint** as the held session
-  ends that session through its kill switch. The ordinary teardown follows
-  (route retired, control ended, held input released, clipboard state
-  voided, reason `Replaced`), and only then is the new session adopted and
-  announced. The listener logs `the peer reconnected; replacing its previous
+  time** under the establishment timeout. The trust store is read when each
+  connection arrives and **read again at adoption**, so a peer revoked
+  while its handshake was in flight is closed, not adopted. Both reads run on
+  the blocking pool, off the task that also drives the held session, so a
+  LAN host completing TCP connects cannot inject storage latency into it. A
+  connection that completes the whole establishment as the **same pinned
+  SPKI fingerprint** as the held session ends that session through its kill
+  switch. The session loop sees the kill only between frames, so it gets
+  `REPLACE_TEARDOWN_BUDGET` (2 s) to stop; if it is still inside a write to
+  the dead socket it is dropped, which closes the socket. The ordinary
+  teardown runs in both cases (route retired, control ended, held input
+  released, clipboard state voided, reason `Replaced`), and only then is the
+  new session adopted and announced. Worst case from the reconnect
+  authenticating to the new session's announcement: 2 s plus the teardown
+  itself, instead of up to the keepalive timeout plus the close budget
+  (~16 s) a stuck write could otherwise cost. The listener logs `the peer reconnected; replacing its previous
   session`. A failed handshake, an unknown or revoked identity, or a
   different trusted peer never reaches the held session; a different trusted
   peer is turned away. A session must have been held for 5 s
