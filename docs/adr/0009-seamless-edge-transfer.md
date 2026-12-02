@@ -441,3 +441,20 @@ controlled side, which revokes, so the controller returns to `LOCAL` on the
 resulting release with no transitional state of its own. ARCHITECTURE §5.1's
 diagram is corrected to the `LOCAL / REQUESTING / REMOTE` the code has always
 had.
+
+## Addendum (2026-12-02): a display turning off comes to rest in neutral
+
+The controlled machine's console display turning off joins the secure-desktop
+switch and genuine local input as a machine-driven give-up (feature/195): it
+drains what it holds, tells the peer to release, and neither machine then
+controls the other. Nothing the peer forwards can keep a machine going into
+Modern Standby awake. Only the controlled side acts; a controller's own
+display turning off changes nothing, since its user may be working on the
+peer.
+
+The release carries no entry point, so the controller's cursor is not moved:
+it stays where capture froze it, after an edge crossing on the crossing
+column itself. Detection restarts there primed, hence disarmed by the re-arm
+margin above, so jitter of less than `REARM_MARGIN` cannot cross back and
+wake the machine. Moving further than that into the screen and back to the
+edge is a deliberate crossing, and does.

@@ -856,7 +856,10 @@ Carried out of the phase, none of them blocking:
     feature/190 (2026-12-01) lets A replace the held session when the same
     peer reconnects, closing the gap when only B slept. feature/193
     (2026-12-01) ends the session cleanly at suspend so the controller gets
-    its cursor back at once.
+    its cursor back at once. feature/195 (2026-12-02) ends a peer's control
+    when the controlled machine's display turns off, which on a Modern
+    Standby laptop is how sleep begins; awaiting hardware confirmation
+    (SOAK.md check 2.7).
   - **The input-capture window briefly blocks Windows shutdown.** The
     hidden `crossover-input-capture` window
     (`crossover-platform-windows/src/capture.rs`) handles no
