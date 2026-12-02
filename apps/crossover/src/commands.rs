@@ -1317,7 +1317,9 @@ pub async fn run(
 
     // System resume, for both roles (docs/ARCHITECTURE.md §5.3); the
     // subscription lives as long as the run.
-    let (resume, _resume_subscription) = watch_for_resumes();
+    // Every suspend also releases input; the sessions end themselves on
+    // the same signal.
+    let (resume, _resume_subscription) = watch_for_resumes(&control_events);
 
     // Outbound role: supervised session with automatic reconnect.
     let (handle, events) = start_outbound(
@@ -1428,6 +1430,45 @@ async fn release_on_session_end(
     tokio::time::sleep(SESSION_END_RELEASE_FLUSH).await;
 }
 
+/// Each time the system announces a suspend: end control through the
+/// ordinary release path — a controller sends the peer `ReleaseAllInput`, a
+/// controlled machine releases what it injected and hands the cursor back —
+/// while every session spends `SUSPEND_RELEASE_FLUSH` flushing before it
+/// closes, so the release normally reaches the peer before the close
+/// (feature/193). Not strictly: it still has to pass the control driver and
+/// the mux, and a release that misses the window is covered by the close.
+///
+/// One `ReleaseControl` ends **one** control axis — the outbound one if this
+/// machine is controlling, otherwise a peer's grant over it — exactly as one
+/// press of the console's release does. Should both be live at once, the
+/// session close ends the other: the peer sees the disconnect and releases.
+/// Unlike a Windows session end the run carries on: the resume reconnects.
+///
+/// Never waits on a full control queue — the OS is not waiting for this —
+/// and never returns (it is spawned for the life of the run). A release
+/// that cannot be queued is covered by the close itself: the peer releases
+/// everything when the session drops.
+async fn release_on_suspend(
+    mut watch: crossover_core::ResumeWatch,
+    control_events: mpsc::Sender<InputControlEvent>,
+) {
+    loop {
+        // `transition`, not `suspending`: should this task only run again
+        // after the machine has woken, the resume discards the suspend it
+        // never got to act on, rather than releasing control at the user
+        // just as they start working again.
+        if watch.transition().await != crossover_core::PowerTransition::Suspending {
+            continue;
+        }
+        if control_events
+            .try_send(InputControlEvent::ReleaseControl)
+            .is_err()
+        {
+            tracing::warn!("could not queue the suspend release; the peer releases on disconnect");
+        }
+    }
+}
+
 /// End-of-run teardown: signal the outbound supervisor to stop, land the
 /// two files this run owns, account for sessions still live at shutdown,
 /// and print the execution metrics summary.
@@ -1528,12 +1569,16 @@ fn print_execution_metrics(metrics: &Metrics) {
     report.log(false);
 }
 
-/// A resume notifier subscribed to the platform's resume notifications,
-/// for the life of the returned subscription.
+/// A resume notifier subscribed to the platform's resume and suspend
+/// notifications, for the life of the returned subscription, with the task
+/// that releases input on each suspend ([`release_on_suspend`]) running
+/// beside it.
 ///
 /// A refusal is logged, never fatal: without it a wake is still recovered
 /// from, at keepalive speed rather than at once.
-fn watch_for_resumes() -> (
+fn watch_for_resumes(
+    control_events: &mpsc::Sender<InputControlEvent>,
+) -> (
     ResumeNotifier,
     Option<Box<dyn crossover_platform::ResumeSubscription>>,
 ) {
@@ -1541,6 +1586,7 @@ fn watch_for_resumes() -> (
     // The wake's log line, written here on the runtime rather than on the
     // power manager's thread, where a blocking writer would stall the OS.
     tokio::spawn(crossover_core::log_resumes(resume.watch()));
+    tokio::spawn(release_on_suspend(resume.watch(), control_events.clone()));
     let subscription = match resume.attach(&*crate::storage::open_resume_source()) {
         Ok(subscription) => Some(subscription),
         Err(error) => {
@@ -3138,6 +3184,9 @@ async fn hold_inbound_sessions(
         // Taken per session, after the accept: a resume that came
         // before this session existed is not this session's.
         let mut resumed = resume.watch();
+        // A second view of the same transitions, asked once the session is
+        // over: did the machine start going to sleep meanwhile?
+        let mut power = resume.watch();
         let (reason, replacement) = {
             // Boxed: both live across the select, and inline they would make
             // this loop's own future needlessly large.
@@ -3190,6 +3239,43 @@ async fn hold_inbound_sessions(
             info.peer_device_name
         );
         adopted = replacement;
+        if power.suspend_pending() {
+            hold_while_suspending(adopted.take(), power).await;
+        }
+    }
+}
+
+/// The listener's half of ending the session at suspend (feature/193): once
+/// the machine has announced it is going to sleep, accept nothing — not even
+/// a replacement already adopted — until it resumes.
+///
+/// The peer is awake and redials within a second of seeing the close. Were
+/// that connection accepted before the process froze, the new session's own
+/// resume watch would have been taken after the suspend, so it would never
+/// learn of it, and the machine would sleep holding it: the peer back to a
+/// 15 s keepalive silence, the very thing ending the session avoided.
+/// Connections that arrive meanwhile wait in the kernel's accept queue, and
+/// one still within its dialer's establishment timeout is accepted on the
+/// resume. A replacement adopted during the release flush is closed instead
+/// (within what is left of the suspend budget), which the dialer reads as an
+/// ordinary close.
+///
+/// Bounded by `SUSPEND_REDIAL_FALLBACK`, as the dialer is, in case the
+/// suspend was vetoed and no resume follows.
+async fn hold_while_suspending(
+    adopted: Option<EstablishedSession>,
+    mut power: crossover_core::ResumeWatch,
+) {
+    use crossover_core::supervision::{
+        SUSPEND_BUDGET, SUSPEND_REDIAL_FALLBACK, SUSPEND_RELEASE_FLUSH,
+    };
+    if let Some(session) = adopted {
+        let close_budget = SUSPEND_BUDGET.saturating_sub(SUSPEND_RELEASE_FLUSH);
+        let _ = tokio::time::timeout(close_budget, session.close()).await;
+    }
+    tracing::info!("system suspending; holding inbound connections until it resumes");
+    if !power.until_resumed(SUSPEND_REDIAL_FALLBACK).await {
+        tracing::info!("no resume followed the suspend; accepting connections again");
     }
 }
 
@@ -3600,6 +3686,55 @@ mod tests {
             Ok(crossover_core::InputControlEvent::ReleaseControl)
         ));
         assert!(received.try_recv().is_err(), "exactly one release");
+    }
+
+    /// Every suspend (feature/193) ends control through the ordinary release
+    /// path, once per announcement, and a full control queue neither blocks
+    /// the task nor stops it hearing the next suspend.
+    #[tokio::test(start_paused = true)]
+    async fn each_suspend_releases_control_once_without_waiting_on_the_queue() {
+        let notifier = crossover_core::ResumeNotifier::new();
+        let (events, mut received) = tokio::sync::mpsc::channel(1);
+        let task = super::release_on_suspend(notifier.watch(), events.clone());
+        tokio::pin!(task);
+        let quiet = std::time::Duration::from_secs(1);
+
+        notifier.notify_suspend();
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crossover_core::InputControlEvent::ReleaseControl)
+        ));
+        assert!(received.try_recv().is_err(), "exactly one release");
+
+        // A resume releases nothing.
+        notifier.notify();
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(received.try_recv().is_err());
+
+        // Queue full: the release is dropped, the task carries on.
+        events
+            .try_send(crossover_core::InputControlEvent::RequestControl)
+            .unwrap();
+        notifier.notify_suspend();
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        let _ = received.try_recv();
+        notifier.notify_suspend();
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crossover_core::InputControlEvent::ReleaseControl)
+        ));
+
+        // The task only runs again after the wake: the resume discards the
+        // suspend it never acted on, and nothing is released at the user.
+        notifier.notify_suspend();
+        notifier.notify();
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(
+            received.try_recv().is_err(),
+            "a stale suspend released control"
+        );
     }
 
     /// A full control queue cannot hold the session end up: the release is
@@ -5293,6 +5428,15 @@ mod tests {
     /// exactly `trusted`, with no holdoff so a replacement is visible
     /// without sleeping.
     async fn listening_rig(a: Device, trusted: &[&Device]) -> ListeningRig {
+        listening_rig_powered(a, trusted, crossover_core::ResumeNotifier::new()).await
+    }
+
+    /// [`listening_rig`], with the test holding the power notifications.
+    async fn listening_rig_powered(
+        a: Device,
+        trusted: &[&Device],
+        resume: crossover_core::ResumeNotifier,
+    ) -> ListeningRig {
         use crossover_platform::fakes::InMemorySecureStorage;
 
         use super::{InboundAccept, SessionFanout, hold_inbound_sessions};
@@ -5331,7 +5475,6 @@ mod tests {
         let rig_storage = Arc::clone(&storage);
         let task = tokio::spawn(async move {
             let metrics = Arc::new(crossover_core::Metrics::new());
-            let resume = crossover_core::ResumeNotifier::new();
             let options = loopback_options();
             let accept = InboundAccept {
                 listener: &listener,
@@ -5447,6 +5590,57 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(rig.live_sessions(), vec![new]);
+        rig.task.abort();
+    }
+
+    /// The listener's half of feature/193: once this machine announces a
+    /// suspend, the session it holds ends and a redial from the awake peer
+    /// is not established until the resume — otherwise the machine would
+    /// sleep holding a session that never heard of the suspend.
+    #[tokio::test]
+    async fn a_suspending_listener_holds_redials_until_it_resumes() {
+        use crossover_core::InputControlEvent;
+
+        let a = Device::new("machine-a");
+        let mut b = Device::new("machine-b");
+        b.trust.add_peer(a.record()).unwrap();
+        let power = crossover_core::ResumeNotifier::new();
+        let mut rig = listening_rig_powered(a, &[&b], power.clone()).await;
+
+        let _held = b.dial(rig.addr).await.expect("first session");
+        let InputControlEvent::SessionEstablished { session: first } =
+            rig.next_session_event().await
+        else {
+            panic!("the first session was not announced");
+        };
+
+        power.notify_suspend();
+        let lost = rig.next_session_event().await;
+        assert!(
+            matches!(lost, InputControlEvent::SessionLost { session } if session == first),
+            "the suspend did not end the held session: {lost:?}"
+        );
+
+        // The peer redials inside the suspend window: not established.
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(1500), b.dial(rig.addr)).await;
+        assert!(
+            !matches!(early, Ok(Ok(_))),
+            "a redial was established while suspending"
+        );
+        rig.assert_quiet().await;
+        assert!(rig.live_sessions().is_empty());
+
+        // After the resume it is.
+        power.notify();
+        let _again = b
+            .dial(rig.addr)
+            .await
+            .expect("the redial after the resume was not accepted");
+        assert!(matches!(
+            rig.next_session_event().await,
+            InputControlEvent::SessionEstablished { .. }
+        ));
         rig.task.abort();
     }
 

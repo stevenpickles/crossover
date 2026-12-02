@@ -1,6 +1,6 @@
 //! Platform abstraction traits for Crossover: clipboard, input capture and
 //! injection, display enumeration, cursor control, secure storage, local
-//! network-link state, and system resume notification.
+//! network-link state, and system resume and suspend notification.
 //!
 //! Trait definitions only — no OS dependencies. Platform crates such as
 //! `crossover-platform-windows` implement these traits; nothing above the

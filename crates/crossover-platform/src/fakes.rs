@@ -954,15 +954,18 @@ impl LinkStateProbe for FakeLinkStateProbe {
 }
 
 /// Scriptable [`SystemResumeSource`]: a test calls [`Self::resume`] where
-/// the OS would have woken the machine.
+/// the OS would have woken the machine, and [`Self::suspend`] where it would
+/// have announced a sleep.
 ///
-/// Holds at most one listener, like the real registration a run makes; the
-/// subscription it hands out clears that listener on drop, so a test can
-/// also check that an unsubscribed listener is never called.
+/// Holds at most one listener of each kind, like the real registrations a
+/// run makes; each subscription it hands out clears its listener on drop, so
+/// a test can also check that an unsubscribed listener is never called.
 #[derive(Default)]
 pub struct FakeResumeSource {
     listener: Arc<Mutex<Option<ResumeListener>>>,
+    suspend_listener: Arc<Mutex<Option<ResumeListener>>>,
     refuse: Mutex<Option<String>>,
+    refuse_suspend: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for FakeResumeSource {
@@ -983,6 +986,24 @@ impl FakeResumeSource {
     /// Make the next `subscribe` fail with `reason`.
     pub fn refuse_next_subscribe(&self, reason: &str) {
         *lock(&self.refuse) = Some(reason.to_owned());
+    }
+
+    /// Make the next `subscribe_suspend` fail with `reason`.
+    pub fn refuse_next_suspend_subscribe(&self, reason: &str) {
+        *lock(&self.refuse_suspend) = Some(reason.to_owned());
+    }
+
+    /// Report one imminent suspend to the current suspend listener, if any.
+    pub fn suspend(&self) {
+        if let Some(listener) = lock(&self.suspend_listener).as_ref() {
+            listener();
+        }
+    }
+
+    /// Whether a suspend listener is currently subscribed.
+    #[must_use]
+    pub fn is_suspend_subscribed(&self) -> bool {
+        lock(&self.suspend_listener).is_some()
     }
 
     /// Report one system resume to the current listener, if any.
@@ -1023,6 +1044,19 @@ impl SystemResumeSource for FakeResumeSource {
         *lock(&self.listener) = Some(listener);
         Ok(Box::new(FakeResumeSubscription {
             listener: Arc::clone(&self.listener),
+        }))
+    }
+
+    fn subscribe_suspend(
+        &self,
+        listener: ResumeListener,
+    ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
+        if let Some(reason) = lock(&self.refuse_suspend).take() {
+            return Err(ResumeSubscribeError { reason });
+        }
+        *lock(&self.suspend_listener) = Some(listener);
+        Ok(Box::new(FakeResumeSubscription {
+            listener: Arc::clone(&self.suspend_listener),
         }))
     }
 }

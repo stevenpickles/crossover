@@ -854,7 +854,9 @@ Carried out of the phase, none of them blocking:
     line. A power callback landing after a fast post-wake reconnect may end
     that fresh session once (one extra reconnect, not a loop).
     feature/190 (2026-12-01) lets A replace the held session when the same
-    peer reconnects, closing the gap when only B slept.
+    peer reconnects, closing the gap when only B slept. feature/193
+    (2026-12-01) ends the session cleanly at suspend so the controller gets
+    its cursor back at once.
   - **The input-capture window briefly blocks Windows shutdown.** The
     hidden `crossover-input-capture` window
     (`crossover-platform-windows/src/capture.rs`) handles no
