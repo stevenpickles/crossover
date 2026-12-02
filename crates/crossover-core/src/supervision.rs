@@ -840,19 +840,10 @@ async fn wait_to_retry(
     tokio::pin!(deadline);
     loop {
         tokio::select! {
-            () = &mut deadline => {
-                if suspended {
-                    tracing::info!(
-                        "no resume followed the suspend; reconnecting anyway"
-                    );
-                }
-                return RetryWake::Elapsed;
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return RetryWake::Shutdown;
-                }
-            }
+            // Biased, transition first: at wake the deadline (tokio's clock
+            // counts through sleep) and the resume are often ready together,
+            // and the resume must win — it resets the backoff and says why.
+            biased;
             transition = resumed.transition() => match transition {
                 PowerTransition::Resumed => {
                     retry.on_resume();
@@ -868,6 +859,19 @@ async fn wait_to_retry(
                         .reset(Instant::now() + SUSPEND_REDIAL_FALLBACK);
                 }
             },
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return RetryWake::Shutdown;
+                }
+            }
+            () = &mut deadline => {
+                if suspended {
+                    tracing::info!(
+                        "no resume followed the suspend; reconnecting anyway"
+                    );
+                }
+                return RetryWake::Elapsed;
+            }
             _ = poll.tick(), if askable && !suspended => {
                 if retry.note_link(link.state(), Instant::now(), policy) {
                     log_link_rise(link);
