@@ -21,10 +21,10 @@ use crossover_core::supervision::{
 };
 use crossover_core::{
     ClipboardConfig, ClipboardGrant, ControlConfig, ControlNotice, CrossingKind, CrossingMap,
-    EdgeCrossing, EdgeDetectDriver, FileReceive, FileSend, FrameTarget, InputControlEvent,
-    InputGrant, LiveLayout, LocalNode, Metrics, OutboundSender, ResumeNotifier, SeamlessInputs,
-    SessionCommand, SessionListener, SessionOptions, SyncEvent, clipboard_sync, edge_detect,
-    implicit_crossing_source, input_control, live_crossing_source, outbound_channel,
+    EdgeCrossing, EdgeDetectDriver, EstablishedSession, FileReceive, FileSend, FrameTarget,
+    InputControlEvent, InputGrant, LiveLayout, LocalNode, Metrics, OutboundSender, ResumeNotifier,
+    SeamlessInputs, SessionCommand, SessionListener, SessionOptions, SyncEvent, clipboard_sync,
+    edge_detect, implicit_crossing_source, input_control, live_crossing_source, outbound_channel,
 };
 use crossover_platform::DisplayInfo;
 use crossover_platform::SecureStorage;
@@ -3023,6 +3023,20 @@ async fn dispatch_command(
     }
 }
 
+/// The inbound role: hold one session at a time (two-machine scope), and
+/// keep accepting beside it so the held session's own peer can replace it.
+///
+/// Without the second accept, a dialer that slept while this machine stayed
+/// awake — or lost its cable, or changed docks — came back to find its
+/// connection queued behind its own dead session until this side's keepalive
+/// (15 s) gave up on it. Now a connection that fully authenticates as the
+/// **same** pinned identity ends the held session through the ordinary
+/// teardown (control ended, held input released, clipboard state voided) and
+/// is adopted: within [`REPLACE_TEARDOWN_BUDGET`] of authenticating, even
+/// if the old session is stuck writing to its dead socket. Anything else
+/// that connects meanwhile is rejected or turned away and the held session
+/// never notices (see
+/// [`InboundAccept::replacement_for`], docs/SECURITY.md T24).
 // Composition-root wiring: every argument is a distinct collaborator the run
 // loop already owns, and bundling them into a struct would only move the list.
 #[allow(clippy::too_many_arguments)]
@@ -3047,81 +3061,345 @@ async fn listener_loop(
     let Some(listener) = listener else {
         return std::future::pending().await;
     };
+    let accept = InboundAccept {
+        listener,
+        identity,
+        certified,
+        storage,
+        options,
+        replace_holdoff: REPLACE_HOLDOFF,
+    };
+    // Boxed so `run`'s future, which holds this one, stays small.
+    Box::pin(hold_inbound_sessions(
+        &accept, fanout, registry, metrics, resume,
+    ))
+    .await;
+}
+
+/// [`listener_loop`]'s body, once there is a listener: one session at a
+/// time, each raced against its own peer's replacement. Separate so a test
+/// can drive it with its own holdoff.
+async fn hold_inbound_sessions(
+    accept: &InboundAccept<'_>,
+    fanout: &SessionFanout,
+    registry: &SessionRegistry,
+    metrics: &Arc<Metrics>,
+    resume: &ResumeNotifier,
+) {
+    let storage = accept.storage;
     let keepalive = KeepaliveConfig::default();
+    // A session that has already authenticated and is waiting its turn: set
+    // only when the held session's own peer reconnected and replaced it.
+    let mut adopted: Option<EstablishedSession> = None;
     loop {
-        // Fresh trust per accept: pairings and revocations made by other
-        // crossover invocations apply to every new connection.
-        let trust = match TrustStore::load(&**storage) {
+        let session = match adopted.take() {
+            Some(session) => session,
+            None => match accept.authenticated().await {
+                Some(session) => session,
+                None => continue,
+            },
+        };
+        let info = session.info().clone();
+        println!(
+            "Session established with \"{}\" (inbound).",
+            info.peer_device_name
+        );
+        touch_last_connected(&**storage, info.peer_fingerprint);
+        metrics.record_session_established(true);
+        let established_at = Instant::now();
+
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let (outbound_tx, mut outbound_rx) = outbound_channel();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        // Kept for a replacement: it ends this session exactly the way a
+        // revocation or a violation does, so teardown is the ordinary one.
+        let replace_kill = shutdown_tx.clone();
+        let session_id = info.session_id;
+        registry_lock(registry).insert(
+            session_id,
+            SessionRoute {
+                sink: FrameSink::Inbound(outbound_tx),
+                kill: Some(shutdown_tx),
+                peer_fingerprint: info.peer_fingerprint,
+                features: info.features,
+                established_at,
+            },
+        );
+        fanout.established(&info).await;
+
+        let frame_sink = fanout.clone();
+        let drain = tokio::spawn(async move {
+            while let Some(event) = events_rx.recv().await {
+                if let SessionEvent::Frame(frame) = event {
+                    frame_sink.frame(session_id, frame).await;
+                }
+            }
+        });
+        // Taken per session, after the accept: a resume that came
+        // before this session existed is not this session's.
+        let mut resumed = resume.watch();
+        let (reason, replacement) = {
+            // Boxed: both live across the select, and inline they would make
+            // this loop's own future needlessly large.
+            let mut run = Box::pin(run_session(
+                session,
+                &events_tx,
+                &mut outbound_rx,
+                &mut shutdown_rx,
+                &mut resumed,
+                &keepalive,
+            ));
+            let mut replacement =
+                Box::pin(accept.replacement_for(info.peer_fingerprint, established_at));
+            tokio::select! {
+                // A session that has already ended is reported for what
+                // ended it, not as replaced.
+                biased;
+                reason = &mut run => (reason, None),
+                arriving = &mut replacement => {
+                    tracing::info!(
+                        session_id = %session_id,
+                        replacement = %arriving.info().session_id,
+                        peer_id = %info.peer_fingerprint,
+                        "the peer reconnected; replacing its previous session"
+                    );
+                    if !end_replaced_session(
+                        run.as_mut(),
+                        &replace_kill,
+                        REPLACE_TEARDOWN_BUDGET,
+                    )
+                    .await
+                    {
+                        // Stuck writing to the dead socket: dropped below,
+                        // which closes it. The release path still runs.
+                        tracing::warn!(
+                            session_id = %session_id,
+                            "replaced session did not stop within its budget; dropping it"
+                        );
+                    }
+                    (DisconnectReason::Replaced, Some(arriving))
+                }
+            }
+        };
+        metrics.record_session_ended(&reason, established_at.elapsed());
+        // The whole ordinary teardown — route retired, control ended, held
+        // input released — completes before the replacement is announced.
+        finish_session(outbound_rx, registry, session_id, events_tx, drain, fanout).await;
+        println!(
+            "Session with \"{}\" ended: {reason}.",
+            info.peer_device_name
+        );
+        adopted = replacement;
+    }
+}
+
+/// How long an inbound session must have been held before a reconnect from
+/// its own peer may replace it.
+///
+/// The rate limit on replacement. A reconnect is not refused inside the
+/// window, only left in the kernel's accept queue until the window closes,
+/// well inside the dialer's establishment timeout. It never delays the case
+/// replacement exists for: a session left half-open by a sleep or a pulled
+/// cable has been held far longer than this. What it bounds is a peer
+/// dialing in a tight loop, a buggy build, or two processes running as the
+/// one identity: they cannot churn this machine's teardown, with its
+/// release-all and clipboard reset, faster than once per window. The
+/// dialer's own backoff then slows them further, because a replaced session
+/// dies young and young sessions do not reset it.
+const REPLACE_HOLDOFF: Duration = Duration::from_secs(5);
+
+/// What an authenticated connection that arrives while a session is held
+/// means for that session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhileHeld {
+    /// The same pinned identity as the held session: its peer has come back
+    /// on a new connection, so the held one is presumed dead and replaced.
+    Replace,
+    /// Any other identity. Turned away, and the held session is untouched:
+    /// a peer can end its own session and nobody else's.
+    TurnAway,
+}
+
+/// Judge a connection that authenticated as `arriving` while a session with
+/// `held` is live. Only the TLS-authenticated SPKI fingerprint counts: the
+/// device id and name in `Hello` are self-reported, so matching on them
+/// would let one trusted peer end another's session by claiming its id.
+fn judge_while_held(held: SpkiFingerprint, arriving: SpkiFingerprint) -> WhileHeld {
+    if arriving == held {
+        WhileHeld::Replace
+    } else {
+        WhileHeld::TurnAway
+    }
+}
+
+/// How much longer a session held for `held_for` waits before a replacement
+/// may be accepted, given a `holdoff` of [`REPLACE_HOLDOFF`].
+fn replacement_wait(holdoff: Duration, held_for: Duration) -> Duration {
+    holdoff.saturating_sub(held_for)
+}
+
+/// How long turning away a different peer's connection may spend on a
+/// polite close before the socket is simply dropped.
+const TURN_AWAY_CLOSE_BUDGET: Duration = Duration::from_secs(1);
+
+/// Read the trust store on the blocking pool rather than on the calling
+/// task.
+///
+/// The accept path calls this for every inbound connection, and beside a
+/// held session that path is polled on the same task as the session loop.
+/// A load is a file read plus, on Windows, a DPAPI unprotect: blocking
+/// syscalls whose timing anyone on the LAN who can complete a TCP connect
+/// would otherwise inject into the held session's input path. Not cached
+/// by modification time: this read is what revocation rests on, and a
+/// cache adds a staleness rule to get wrong for a cost the blocking pool
+/// already removes. The TLS server config built from the result stays on
+/// the task: pure CPU over a handful of pinned keys, one connection at a
+/// time.
+async fn load_trust_off_task(storage: &Arc<dyn SecureStorage>) -> Result<TrustStore, String> {
+    let storage = Arc::clone(storage);
+    match tokio::task::spawn_blocking(move || TrustStore::load(&*storage)).await {
+        Ok(Ok(trust)) => Ok(trust),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(format!("trust store read did not complete: {error}")),
+    }
+}
+
+/// How long a replaced session's loop gets to notice its kill switch before
+/// it is dropped where it stands.
+///
+/// The loop sees the kill only between frames; if it is inside a write to
+/// the half-open socket that write's own deadline could hold it for most of
+/// the keepalive timeout. Dropping it closes the socket, and the ordinary
+/// teardown — held input released — runs either way, so the old session
+/// is gone, and the new one adopted, within this budget of the reconnect
+/// authenticating.
+const REPLACE_TEARDOWN_BUDGET: Duration = Duration::from_secs(2);
+
+/// End a session being replaced: fire its kill switch and give its loop
+/// `budget` to finish. `false` if it had to be abandoned instead; the
+/// caller runs the full teardown in both cases.
+async fn end_replaced_session<F>(
+    run: std::pin::Pin<&mut F>,
+    kill: &watch::Sender<bool>,
+    budget: Duration,
+) -> bool
+where
+    F: std::future::Future<Output = DisconnectReason>,
+{
+    let _ = kill.send(true);
+    tokio::time::timeout(budget, run).await.is_ok()
+}
+
+/// The inbound role's way to get one authenticated session, shared by the
+/// idle accept and the accept that runs beside a held session, so both
+/// read trust the same way and are bounded the same way.
+struct InboundAccept<'a> {
+    listener: &'a SessionListener,
+    identity: &'a DeviceIdentity,
+    certified: &'a CertifiedIdentity,
+    storage: &'a Arc<dyn SecureStorage>,
+    options: &'a SessionOptions,
+    /// [`REPLACE_HOLDOFF`], except under test.
+    replace_holdoff: Duration,
+}
+
+impl InboundAccept<'_> {
+    /// Accept one connection and establish it, or `None` after logging why
+    /// not. One handshake at a time, bounded by the establishment timeout.
+    ///
+    /// Trust is read **after** the connection arrives and before its
+    /// handshake: pairings and revocations made by other crossover
+    /// invocations — including while this listener sat idle — apply to it.
+    async fn authenticated(&self) -> Option<EstablishedSession> {
+        let pending = match self.listener.accept_connection().await {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(error = %error, "inbound accept failed");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                return None;
+            }
+        };
+        let trust = match load_trust_off_task(self.storage).await {
             Ok(trust) => trust,
             Err(error) => {
+                // Fail closed: the connection is dropped unjudged.
                 tracing::error!(error = %error, "trust store unreadable; retrying");
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+                return None;
             }
         };
         let local = LocalNode {
-            identity,
-            certified,
+            identity: self.identity,
+            certified: self.certified,
             trust: &trust,
         };
-        match listener.accept(&local, options).await {
-            Ok(session) => {
-                let info = session.info().clone();
-                println!(
-                    "Session established with \"{}\" (inbound).",
-                    info.peer_device_name
-                );
-                touch_last_connected(&**storage, info.peer_fingerprint);
-                metrics.record_session_established(true);
-                let established_at = Instant::now();
-
-                let (events_tx, mut events_rx) = mpsc::channel(64);
-                let (outbound_tx, mut outbound_rx) = outbound_channel();
-                let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-                let session_id = info.session_id;
-                registry_lock(registry).insert(
-                    session_id,
-                    SessionRoute {
-                        sink: FrameSink::Inbound(outbound_tx),
-                        kill: Some(shutdown_tx),
-                        peer_fingerprint: info.peer_fingerprint,
-                        features: info.features,
-                        established_at,
-                    },
-                );
-                fanout.established(&info).await;
-
-                let frame_sink = fanout.clone();
-                let drain = tokio::spawn(async move {
-                    while let Some(event) = events_rx.recv().await {
-                        if let SessionEvent::Frame(frame) = event {
-                            frame_sink.frame(session_id, frame).await;
-                        }
-                    }
-                });
-                // Taken per session, after the accept: a resume that came
-                // before this session existed is not this session's.
-                let mut resumed = resume.watch();
-                let reason = run_session(
-                    session,
-                    &events_tx,
-                    &mut outbound_rx,
-                    &mut shutdown_rx,
-                    &mut resumed,
-                    &keepalive,
-                )
-                .await;
-                metrics.record_session_ended(&reason, established_at.elapsed());
-                finish_session(outbound_rx, registry, session_id, events_tx, drain, fanout).await;
-                println!(
-                    "Session with \"{}\" ended: {reason}.",
-                    info.peer_device_name
-                );
-            }
+        let session = match pending.establish(&local, self.options).await {
+            Ok(session) => session,
             Err(error) => {
                 tracing::warn!(error = %error, "inbound session failed");
                 // Avoid a hot loop if the failure is instantaneous.
                 tokio::time::sleep(Duration::from_millis(500)).await;
+                return None;
+            }
+        };
+        // Judged again at the moment of adoption. The handshake can take up
+        // to the establishment timeout, and a peer revoked inside it would
+        // otherwise get a fresh session — and, beside a held one, end it —
+        // until the next revocation poll noticed.
+        let fingerprint = session.info().peer_fingerprint;
+        let still_trusted = load_trust_off_task(self.storage)
+            .await
+            .is_ok_and(|trust| trust.find_by_fingerprint(fingerprint).is_some());
+        if !still_trusted {
+            tracing::warn!(
+                session_id = %session.info().session_id,
+                peer_id = %fingerprint,
+                "peer revoked (or trust store unreadable) during its handshake; not adopted"
+            );
+            let _ = tokio::time::timeout(TURN_AWAY_CLOSE_BUDGET, session.close()).await;
+            return None;
+        }
+        Some(session)
+    }
+
+    /// Keep accepting while a session with `held` is live, and resolve with
+    /// the first connection that authenticates as that same peer.
+    ///
+    /// Every connection goes through [`Self::authenticated`] — the same
+    /// trust read, the same mutual TLS, the same timeout, one at a time —
+    /// so nothing short of a fully established session from the held
+    /// session's own pinned identity resolves this. A failed handshake, an
+    /// unknown or revoked identity, or a different trusted peer leaves the
+    /// held session exactly as it was. Waits out [`REPLACE_HOLDOFF`] first.
+    ///
+    /// Dropped, not finished, when the held session ends on its own: a
+    /// handshake in flight then is abandoned, and its dialer retries.
+    async fn replacement_for(
+        &self,
+        held: SpkiFingerprint,
+        established_at: Instant,
+    ) -> EstablishedSession {
+        tokio::time::sleep(replacement_wait(
+            self.replace_holdoff,
+            established_at.elapsed(),
+        ))
+        .await;
+        loop {
+            let Some(arriving) = self.authenticated().await else {
+                continue;
+            };
+            let info = arriving.info();
+            match judge_while_held(held, info.peer_fingerprint) {
+                WhileHeld::Replace => return arriving,
+                WhileHeld::TurnAway => {
+                    tracing::warn!(
+                        session_id = %info.session_id,
+                        peer_id = %info.peer_fingerprint,
+                        peer_name = %info.peer_device_name,
+                        "another trusted peer connected while a session is held; turned away"
+                    );
+                    let _ = tokio::time::timeout(TURN_AWAY_CLOSE_BUDGET, arriving.close()).await;
+                }
             }
         }
     }
@@ -4907,5 +5185,455 @@ mod tests {
             clipboard_grants(&InMemorySecureStorage::new(), &[fingerprint(1)]),
             (Denied, Denied)
         );
+    }
+
+    /// Only the held session's own pinned identity may replace it. The
+    /// fingerprint is the whole test: a different one — however trusted —
+    /// is turned away, which is what keeps one paired peer from ending
+    /// another's session.
+    #[test]
+    fn only_the_held_peers_own_identity_replaces_its_session() {
+        use crossover_security::SpkiFingerprint;
+
+        use super::{WhileHeld, judge_while_held};
+
+        let held = SpkiFingerprint::from([1; 32]);
+        assert_eq!(judge_while_held(held, held), WhileHeld::Replace);
+        assert_eq!(
+            judge_while_held(held, SpkiFingerprint::from([2; 32])),
+            WhileHeld::TurnAway
+        );
+    }
+
+    /// The holdoff counts from establishment and never goes negative: a
+    /// young session waits out the rest of it, an old one waits not at all.
+    #[test]
+    fn a_replacement_waits_out_only_the_rest_of_the_holdoff() {
+        use std::time::Duration;
+
+        use super::{REPLACE_HOLDOFF, replacement_wait};
+
+        assert_eq!(
+            replacement_wait(REPLACE_HOLDOFF, Duration::ZERO),
+            REPLACE_HOLDOFF
+        );
+        assert_eq!(
+            replacement_wait(REPLACE_HOLDOFF, Duration::from_secs(2)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            replacement_wait(REPLACE_HOLDOFF, Duration::from_mins(10)),
+            Duration::ZERO
+        );
+    }
+
+    /// One machine on the loopback interface, set up the way `run` sets up
+    /// the listening side, with the control driver's queue held by the test
+    /// so it can see every session announced and every session lost — the
+    /// loss being what releases held input (FR-4.4).
+    struct ListeningRig {
+        addr: std::net::SocketAddr,
+        control: tokio::sync::mpsc::Receiver<crossover_core::InputControlEvent>,
+        registry: SessionRegistry,
+        /// A's own trust store, so a test can revoke a peer mid-run.
+        storage: Arc<dyn crossover_platform::SecureStorage>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    /// A device for the loopback tests: its identity and the trust store it
+    /// dials with.
+    struct Device {
+        identity: crossover_security::DeviceIdentity,
+        certified: crossover_security::CertifiedIdentity,
+        trust: crossover_security::TrustStore,
+    }
+
+    impl Device {
+        fn new(name: &str) -> Self {
+            let identity = crossover_security::DeviceIdentity::generate(name).unwrap();
+            let certified =
+                crossover_security::CertifiedIdentity::from_identity(&identity).unwrap();
+            Self {
+                identity,
+                certified,
+                trust: crossover_security::TrustStore::default(),
+            }
+        }
+
+        fn record(&self) -> crossover_security::TrustedPeer {
+            crossover_security::TrustedPeer::new(
+                self.identity.device_id(),
+                self.identity.device_name(),
+                self.certified.fingerprint(),
+            )
+            .unwrap()
+        }
+
+        async fn dial(
+            &self,
+            addr: std::net::SocketAddr,
+        ) -> Result<crossover_core::EstablishedSession, crossover_core::SessionError> {
+            let local = crossover_core::LocalNode {
+                identity: &self.identity,
+                certified: &self.certified,
+                trust: &self.trust,
+            };
+            crossover_core::connect(addr, &local, &loopback_options()).await
+        }
+    }
+
+    fn loopback_options() -> crossover_core::SessionOptions {
+        crossover_core::SessionOptions {
+            establish_timeout: std::time::Duration::from_secs(5),
+            ..crossover_core::SessionOptions::default()
+        }
+    }
+
+    /// Start machine A's inbound role as `listener_loop` runs it, trusting
+    /// exactly `trusted`, with no holdoff so a replacement is visible
+    /// without sleeping.
+    async fn listening_rig(a: Device, trusted: &[&Device]) -> ListeningRig {
+        use crossover_platform::fakes::InMemorySecureStorage;
+
+        use super::{InboundAccept, SessionFanout, hold_inbound_sessions};
+
+        let storage = InMemorySecureStorage::new();
+        let mut store = crossover_security::TrustStore::default();
+        for device in trusted {
+            store.add_peer(device.record()).unwrap();
+        }
+        store.save(&storage).unwrap();
+        let storage: Arc<dyn crossover_platform::SecureStorage> = Arc::new(storage);
+
+        let listener = crossover_core::SessionListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry: SessionRegistry =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (sync, mut sync_rx) = tokio::sync::mpsc::channel(64);
+        let (control, control_rx) = tokio::sync::mpsc::channel(64);
+        // Nothing here is about the clipboard or topology: drained so they
+        // never back the fan-out up, and otherwise ignored.
+        tokio::spawn(async move { while sync_rx.recv().await.is_some() {} });
+        let (topology, mut topology_rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move { while topology_rx.recv().await.is_some() {} });
+        let fanout = SessionFanout {
+            sync,
+            control,
+            topology,
+            metrics: None,
+            storage: Arc::clone(&storage),
+            registry: Arc::clone(&registry),
+            spool_open: false,
+        };
+        let loop_registry = Arc::clone(&registry);
+        let rig_storage = Arc::clone(&storage);
+        let task = tokio::spawn(async move {
+            let metrics = Arc::new(crossover_core::Metrics::new());
+            let resume = crossover_core::ResumeNotifier::new();
+            let options = loopback_options();
+            let accept = InboundAccept {
+                listener: &listener,
+                identity: &a.identity,
+                certified: &a.certified,
+                storage: &storage,
+                options: &options,
+                replace_holdoff: std::time::Duration::ZERO,
+            };
+            Box::pin(hold_inbound_sessions(
+                &accept,
+                &fanout,
+                &loop_registry,
+                &metrics,
+                &resume,
+            ))
+            .await;
+        });
+        ListeningRig {
+            addr,
+            control: control_rx,
+            registry,
+            storage: rig_storage,
+            task,
+        }
+    }
+
+    impl ListeningRig {
+        /// The next session announcement or loss, skipping grants.
+        async fn next_session_event(&mut self) -> crossover_core::InputControlEvent {
+            use crossover_core::InputControlEvent;
+
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let event = self.control.recv().await.expect("control queue closed");
+                    if matches!(
+                        event,
+                        InputControlEvent::SessionEstablished { .. }
+                            | InputControlEvent::SessionLost { .. }
+                    ) {
+                        return event;
+                    }
+                }
+            })
+            .await
+            .expect("no session event arrived")
+        }
+
+        /// Assert that nothing happens to any session for a while.
+        async fn assert_quiet(&mut self) {
+            use crossover_core::InputControlEvent;
+
+            let quiet = tokio::time::timeout(std::time::Duration::from_millis(750), async {
+                loop {
+                    match self.control.recv().await {
+                        Some(
+                            event @ (InputControlEvent::SessionEstablished { .. }
+                            | InputControlEvent::SessionLost { .. }),
+                        ) => return event,
+                        Some(_) => {}
+                        None => std::future::pending::<()>().await,
+                    }
+                }
+            })
+            .await;
+            assert!(quiet.is_err(), "the held session was disturbed: {quiet:?}");
+        }
+
+        fn live_sessions(&self) -> Vec<Uuid> {
+            registry_lock(&self.registry).keys().copied().collect()
+        }
+    }
+
+    /// The fix itself, over real mutual TLS: B's old session is still held
+    /// when B dials again, and A ends the old one through the ordinary loss
+    /// path — the control driver hears `SessionLost`, which is what releases
+    /// held input — before announcing the new one, promptly rather than
+    /// after a keepalive timeout.
+    #[tokio::test]
+    async fn the_same_peer_reconnecting_replaces_its_held_session() {
+        use crossover_core::InputControlEvent;
+
+        let a = Device::new("machine-a");
+        let mut b = Device::new("machine-b");
+        b.trust.add_peer(a.record()).unwrap();
+        let mut rig = listening_rig(a, &[&b]).await;
+
+        let _old = b.dial(rig.addr).await.expect("first session");
+        let InputControlEvent::SessionEstablished { session: old } = rig.next_session_event().await
+        else {
+            panic!("the first session was not announced");
+        };
+
+        // B wakes and dials again, its old connection never closed.
+        let started = std::time::Instant::now();
+        let _new = b
+            .dial(rig.addr)
+            .await
+            .expect("the reconnect was not accepted");
+        let lost = rig.next_session_event().await;
+        assert!(
+            matches!(lost, InputControlEvent::SessionLost { session } if session == old),
+            "the held session was not ended through the loss path first: {lost:?}"
+        );
+        let InputControlEvent::SessionEstablished { session: new } = rig.next_session_event().await
+        else {
+            panic!("the replacement was not announced");
+        };
+        assert_ne!(new, old);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "replacement took {:?}; the keepalive would have been as quick",
+            started.elapsed()
+        );
+        assert_eq!(rig.live_sessions(), vec![new]);
+        rig.task.abort();
+    }
+
+    /// Nothing but the held peer's own identity touches the held session:
+    /// an unknown device fails TLS, a connection that never completes a
+    /// handshake fails on its own, and a different *trusted* peer is
+    /// established and then turned away. The held session sees none of it.
+    #[tokio::test]
+    async fn other_connections_leave_the_held_session_alone() {
+        use tokio::io::AsyncWriteExt;
+
+        use crossover_core::InputControlEvent;
+
+        let a = Device::new("machine-a");
+        let mut b = Device::new("machine-b");
+        let mut c = Device::new("machine-c");
+        let mut stranger = Device::new("stranger");
+        b.trust.add_peer(a.record()).unwrap();
+        c.trust.add_peer(a.record()).unwrap();
+        // The stranger trusts A; A has never heard of it.
+        stranger.trust.add_peer(a.record()).unwrap();
+        let mut rig = listening_rig(a, &[&b, &c]).await;
+
+        let _held = b.dial(rig.addr).await.expect("first session");
+        let InputControlEvent::SessionEstablished { session: held } =
+            rig.next_session_event().await
+        else {
+            panic!("the first session was not announced");
+        };
+
+        // An unknown identity: rejected in the handshake.
+        assert!(stranger.dial(rig.addr).await.is_err());
+        rig.assert_quiet().await;
+
+        // Not a TLS client at all: bytes, then gone.
+        let mut junk = tokio::net::TcpStream::connect(rig.addr).await.unwrap();
+        junk.write_all(b"not a handshake").await.unwrap();
+        drop(junk);
+        rig.assert_quiet().await;
+
+        // A different trusted peer: authenticated, and turned away.
+        let mut other = c
+            .dial(rig.addr)
+            .await
+            .expect("a trusted peer completes the handshake before it is judged");
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), other.recv())
+            .await
+            .expect("the other peer was not turned away");
+        assert!(ended.is_err(), "the other peer got a frame: {ended:?}");
+        rig.assert_quiet().await;
+
+        assert_eq!(rig.live_sessions(), vec![held]);
+        rig.task.abort();
+    }
+
+    /// A TCP relay to `target` that connects through at once — so A has the
+    /// connection, and has read its trust store for it — but carries no
+    /// bytes until `release` fires: a handshake held in flight for exactly
+    /// as long as a test needs.
+    async fn held_relay(
+        target: std::net::SocketAddr,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = relay.local_addr().unwrap();
+        let (release, released) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut inbound, _) = relay.accept().await.unwrap();
+            let mut outbound = tokio::net::TcpStream::connect(target).await.unwrap();
+            let _ = released.await;
+            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+        });
+        (addr, release)
+    }
+
+    /// A peer revoked while its handshake is in flight passed the trust read
+    /// taken when its connection arrived; the second read, at adoption,
+    /// must turn it away. Beside a held session that matters twice: the
+    /// revoked peer must neither get a session nor end the held one.
+    #[tokio::test]
+    async fn a_peer_revoked_during_its_handshake_is_not_adopted() {
+        use crossover_core::InputControlEvent;
+        use crossover_security::TrustStore;
+
+        let a = Device::new("machine-a");
+        let mut b = Device::new("machine-b");
+        b.trust.add_peer(a.record()).unwrap();
+        let b_id = b.identity.device_id();
+        let mut rig = listening_rig(a, &[&b]).await;
+
+        let _held = b.dial(rig.addr).await.expect("first session");
+        let InputControlEvent::SessionEstablished { session: held } =
+            rig.next_session_event().await
+        else {
+            panic!("the first session was not announced");
+        };
+
+        // B redials through the relay: A accepts and reads trust, B trusted.
+        let (relay, release) = held_relay(rig.addr).await;
+        let dial = tokio::spawn(async move { b.dial(relay).await.map(|_| ()) });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        // Revoked mid-handshake, then the handshake is let through.
+        let mut store = TrustStore::load(&*rig.storage).unwrap();
+        assert!(store.remove_by_peer_id(b_id).is_some());
+        store.save(&*rig.storage).unwrap();
+        release.send(()).unwrap();
+        let _ = dial.await;
+
+        rig.assert_quiet().await;
+        assert_eq!(rig.live_sessions(), vec![held]);
+        rig.task.abort();
+    }
+
+    /// A connection that connects and then says nothing occupies the one
+    /// handshake slot, and must cost the held session nothing: A keeps
+    /// answering it, nothing is lost or announced, and once the
+    /// establishment timeout frees the slot the held peer's own reconnect
+    /// still replaces it.
+    #[tokio::test]
+    async fn a_stalled_handshake_does_not_disturb_the_held_session() {
+        use crossover_core::InputControlEvent;
+
+        let a = Device::new("machine-a");
+        let mut b = Device::new("machine-b");
+        b.trust.add_peer(a.record()).unwrap();
+        let mut rig = listening_rig(a, &[&b]).await;
+
+        let mut session = b.dial(rig.addr).await.expect("first session");
+        let InputControlEvent::SessionEstablished { session: held } =
+            rig.next_session_event().await
+        else {
+            panic!("the first session was not announced");
+        };
+
+        let stall = tokio::net::TcpStream::connect(rig.addr).await.unwrap();
+
+        // The held session is still serviced while the slot is taken.
+        session.send(MessageType::Ping.wire(), &[]).await.unwrap();
+        let pong = tokio::time::timeout(std::time::Duration::from_secs(2), session.recv())
+            .await
+            .expect("A stopped answering the held session")
+            .expect("the held session failed");
+        assert_eq!(pong.message_type, MessageType::Pong.wire());
+        rig.assert_quiet().await;
+        assert_eq!(rig.live_sessions(), vec![held]);
+
+        // Bounded: past the establishment timeout the slot is free again.
+        tokio::time::sleep(loopback_options().establish_timeout).await;
+        let _new = b
+            .dial(rig.addr)
+            .await
+            .expect("the reconnect was not accepted");
+        let lost = rig.next_session_event().await;
+        assert!(
+            matches!(lost, InputControlEvent::SessionLost { session } if session == held),
+            "{lost:?}"
+        );
+        drop(stall);
+        rig.task.abort();
+    }
+
+    /// A replaced session stuck inside a write to its dead socket never
+    /// hears its kill switch; it is abandoned once the budget is spent, so
+    /// the caller's teardown — held input released — is never held up by
+    /// it for longer than that.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_session_stuck_mid_write_is_abandoned_within_its_budget() {
+        use super::{DisconnectReason, REPLACE_TEARDOWN_BUDGET, end_replaced_session};
+
+        let (kill, _watching) = watch::channel(false);
+        let mut stuck = Box::pin(std::future::pending::<DisconnectReason>());
+        let started = tokio::time::Instant::now();
+        assert!(!end_replaced_session(stuck.as_mut(), &kill, REPLACE_TEARDOWN_BUDGET).await);
+        assert_eq!(started.elapsed(), REPLACE_TEARDOWN_BUDGET);
+        assert!(*kill.borrow(), "the kill switch was never fired");
+    }
+
+    /// The ordinary case: the loop hears the kill and finishes in time.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_session_that_hears_its_kill_ends_cleanly() {
+        use super::{DisconnectReason, REPLACE_TEARDOWN_BUDGET, end_replaced_session};
+
+        let (kill, mut watching) = watch::channel(false);
+        let mut run = Box::pin(async move {
+            let _ = watching.changed().await;
+            DisconnectReason::ShutdownRequested
+        });
+        assert!(end_replaced_session(run.as_mut(), &kill, REPLACE_TEARDOWN_BUDGET).await);
     }
 }

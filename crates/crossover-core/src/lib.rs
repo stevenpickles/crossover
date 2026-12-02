@@ -54,8 +54,8 @@ pub use input::{
 pub use link::LinkDiagnostics;
 pub use metrics::{FrameClass, Metrics, Report};
 pub use net::{
-    EstablishedSession, LocalNode, SessionError, SessionInfo, SessionListener, SessionOptions,
-    connect,
+    EstablishedSession, LocalNode, PendingInbound, SessionError, SessionInfo, SessionListener,
+    SessionOptions, connect,
 };
 pub use outbound::{
     MAX_BACKGROUND_QUEUE_BYTES, MAX_BACKGROUND_QUEUE_FRAMES, MAX_HIGH_QUEUE_FRAMES, OutboundClosed,

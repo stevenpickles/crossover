@@ -224,6 +224,15 @@ pub enum DisconnectReason {
     /// agree only delays the reconnect (see [`crate::resume`]).
     #[error("system resumed from sleep; the session was presumed dead")]
     SystemResumed,
+    /// The peer reconnected — a new connection completed mutual TLS and the
+    /// `Hello` exchange as the **same** pinned identity — while this session
+    /// was still held, so the listener ended this one in favour of the new
+    /// one. Never produced by [`run_session`] itself: the listener ends the
+    /// session through its kill switch and reports this reason for it, so the
+    /// record says the peer moved on rather than that someone asked to stop.
+    /// A connection from any other identity never ends a held session.
+    #[error("the peer reconnected; this session was replaced by its new one")]
+    Replaced,
     /// The local side asked the supervisor to stop.
     #[error("shutdown requested locally")]
     ShutdownRequested,
