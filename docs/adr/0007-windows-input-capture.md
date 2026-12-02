@@ -297,7 +297,11 @@ the release completes a chord):
   unhooks), after a bound of 5 s (a timer), before a new capture
   installs (which seeds the Windows keys afresh), and at the end of the
   session or the pump. A release after the bound reaches the OS alone,
-  which at worst opens the Start menu.
+  which at worst opens the Start menu. Holding Win past the bound can
+  bring the Start menu back even so: once the hook is gone, the key's
+  auto-repeat reaches the OS as a press, and its release then completes
+  a tap. A key whose repair was refused (marked untrusted) does not
+  linger at all, because its physical release is what corrects the OS.
 
 Both controller-side steps are skipped where they cannot help: after hook
 loss (the hook is gone or its state stale), on a failed install, at the
