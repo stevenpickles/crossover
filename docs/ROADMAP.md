@@ -865,7 +865,9 @@ Carried out of the phase, none of them blocking:
     Fixed in feature/187 (2026-12-01); awaiting hardware confirmation.
   - **The service relaunched the worker six seconds into a restart**, the
     restart counterpart of the logoff relaunch closed in feature/177.
-    Fixed in feature/187 (2026-12-01); awaiting hardware confirmation.
+    Fixed in feature/187 (2026-12-01). The 2026-12-02 check found a restart
+    slower than its settle window still relaunching; feature/196 makes the
+    relaunched worker wait out the logoff; awaiting hardware confirmation.
   - **Win+L on the controller leaks a bare `l` to the peer.** Windows
     consumes Win+L to lock the controller, but the hook still forwards the
     L press; Win itself is released, so nothing is held. Win+L cannot be

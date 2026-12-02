@@ -352,4 +352,6 @@ Known limits, each covered by the peer releasing on disconnect:
 `WM_ENDSESSION` with `ENDSESSION_CLOSEAPP` (the Restart Manager closing the
 process so an installer can replace files) is handled as a session end on
 purpose. The worker releases input and exits, and the service relaunches it
-after its settle window, as for a cancelled shutdown.
+after its settle window, as for a cancelled shutdown. The relaunched worker
+first waits while its session is still logging off (ADR 0011's 2026-12-02
+addendum).

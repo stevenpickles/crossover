@@ -224,7 +224,8 @@ Fix (feature/187), within the responsibilities above:
   departing, and the service is not stopping. The logoff and shutdown guards
   above are what keep that relaunch out of a real restart.
 
-**Accepted limitation (2026-12-01 review).** Suppose another application
+**Accepted limitation (2026-12-01 review; narrowed by the 2026-12-02
+addendum below).** Suppose another application
 holds a shutdown ("This app is preventing shutdown") for longer than the
 5 s settle window, and the worker has already received `WM_ENDSESSION`
 (`TRUE`) and exited with 75. The supervisor then sees exactly the state a
@@ -251,9 +252,69 @@ cancelled.
 The hardware check that settles it: hold a shutdown with unsaved Notepad
 text for 10 s, then choose "Shut down anyway". In the service log, look for
 a `launched worker in user session` line between the worker's session-end
-exit and `service stop requested control=Preshutdown`.
+exit and `service stop requested control=Preshutdown`. (Superseded: the
+2026-12-02 addendum's checks replace this one.)
 
 The service's inputs are still only OS session state and its child's exit
 code, and the decisions stay in the pure `WorkerSupervisor`. The
 minimal-service invariant is unchanged: `crossover-svc` gains no
 dependency.
+
+## Addendum: a relaunched worker waits out a logoff (2026-12-02)
+
+The accepted limitation above turned out to need no application holding the
+shutdown. On an ordinary Start > Restart of machine B, the worker ended at
+13:13:23.677 (`DBG_TERMINATE_PROCESS`), the settle window passed, and the
+service relaunched it at 13:13:28.693. It reconnected to the peer for about
+3 s before Windows ended it at 13:13:31.171. The logoff notice came at
+13:13:32.846, 9.2 s after the exit, and preshutdown at 13:13:33.830.
+
+A longer settle window would only be a larger guess, paid for on every
+cancelled shutdown. Exit code 75 does not prove the end either: a shutdown
+can be cancelled after the worker has gone. And the service cannot ask:
+`GetSystemMetrics(SM_SHUTTINGDOWN)` is documented for the caller's *current
+session*, and the service is in session 0. A worker in the user's session
+can ask.
+
+Decision (feature/196):
+
+- **`crossover run` waits first.** Before it reads configuration, opens a
+  window, or uses the network, it polls `SM_SHUTTINGDOWN` every 250 ms while
+  it is set, for at most **60 s**. If the flag clears, it starts at once. An
+  interactive `run` waits too, and prints one line saying why.
+- **Past the cap it starts anyway**, so a flag that stayed set after a
+  cancelled shutdown costs a minute and not the worker. From there the old
+  limitation applies again, for the reasons it was accepted.
+- **A waiting worker does not hold up a stop.** It has no window, so it has
+  no end-of-session message to answer late. At the logoff or preshutdown the
+  service gives it the 3 s grace and then terminates it (5 s bound), inside
+  the 10 s wait hint; a test holds the three constants to that.
+- **Two exit codes are read in context.** A waiting worker might end with
+  `0xC000013A` (`STATUS_CONTROL_C_EXIT`), or a relaunch fail to start with
+  `0xC0000142` (`STATUS_DLL_INIT_FAILED`). Both have ordinary causes, so they
+  stay crashes, except within 70 s of a session-end exit in the same session,
+  where they are treated as a system termination. The window runs from the
+  first such exit and these codes do not extend it, so a persistent failure
+  still reaches crash backoff. The log keeps the real code.
+
+Rejected: a console control handler that exits 75 during the wait.
+`CREATE_NO_WINDOW` gives a process a windowless console, but Windows does
+not call such a handler for `CTRL_LOGOFF_EVENT` or `CTRL_SHUTDOWN_EVENT` in
+a process that has loaded `user32.dll` (`SetConsoleCtrlHandler`, Microsoft
+Learn), and the worker has.
+
+**Unverified until hardware:** whether the flag is set by the time of the
+relaunch and while Windows shows "apps are preventing shutdown"; whether it
+clears after Cancel; and which code a waiting worker actually ends with
+(either code above, `0x40010004`, or another). The checks, on both machines;
+record `exit_code_hex` from the service log each time:
+
+1. Start > Restart: after the session-end exit, a relaunched worker logs the
+   wait and never a connection; no exit is logged `crashed=true`.
+2. Hold a shutdown with unsaved Notepad text for 10 s, then Cancel: the
+   worker logs the clear (or the 60 s cap) and reconnects. Record the
+   elapsed time.
+3. The same, then "Shut down anyway": no connection after the first exit.
+4. Sign out, and sign back in: no connection until the new logon.
+
+The service's inputs are unchanged, and it gains no dependency or IPC.
