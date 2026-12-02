@@ -566,25 +566,43 @@ IDLE → CONNECTING → AUTHENTICATING → NEGOTIATING → ESTABLISHED
     `PBT_APMRESUMEAUTOMATIC`; other platforms: a no-op until ported). It
     runs in the user session (ADR 0011), so the service launcher stays out
     of it. Core's `resume` module fans the one callback out over a bounded
-    `watch`, so resumes a busy holder missed coalesce into one, and logs
-    `system resumed; ending the suspect session and reconnecting now`.
+    `watch`, so resumes a busy holder missed coalesce into one. The callback
+    only bumps that watch; the line
+    `system resumed; ending the suspect session and reconnecting now` is
+    logged from a task on the runtime, never on the power manager's thread,
+    where a blocking log writer would stall the OS.
   - **Either role** ends a session it holds at the resume, as
     `SystemResumed`, through the ordinary disconnect path — so control ends
     and held input is released exactly as for any other loss. On the
     listener that also frees the one-session accept loop for the dialer's
     reconnect instead of holding it for a keepalive timeout on a dead
-    session. A watch is taken per session, after it is established, so a
-    session made just after a wake is never ended by that wake. A resume
-    that was only a brief blip costs one reconnect.
+    session. On the listener a watch is taken per session, after it is
+    established, so a session accepted just after a wake is never ended by
+    that wake. The dialer instead holds one watch for the supervisor's
+    life: a resume is consumed by whichever step is running — the session,
+    the connect attempt, or the backoff wait — so it acts exactly once and
+    never carries over to end a later session. A resume that was only a
+    brief blip costs one reconnect.
   - The dialer retries **immediately**, with the backoff reset. A resume
     also abandons a connect attempt in flight (its SYN went out before the
     sleep) and cuts a backoff wait short.
-  - While waiting, the supervisor polls `LinkStateProbe` every 500 ms (only
-    when it can answer: a probe exists and the peer address is known) and
-    treats the link going from down-or-unknown to **up** as the same reset:
-    failures while the wire was down said nothing about the peer. Only the
-    edge counts — a link that is up throughout never shortcuts the backoff,
-    so a peer that is genuinely gone is still retried ever more slowly.
+  - The supervisor samples `LinkStateProbe` before every attempt and polls
+    it every 500 ms while waiting (only when it can answer: a probe exists
+    and the peer address is known), and treats the link going from
+    down-or-unknown to **up** as the same reset: failures while the wire
+    was down said nothing about the peer. Sampling before the attempt means
+    a link that rises *during* an attempt still counts. Only the edge counts
+    — a link that is up throughout never shortcuts the backoff — and a rise
+    resets the backoff **at most once per `reset_after` (30 s)**, so a link
+    that oscillates (Wi-Fi roaming, a flaky dock) against a peer that is
+    genuinely gone cannot pin retries at the floor delay. A resume reopens
+    that window: the network's return after a wake always counts.
+  - Accepted edges, both bounded: tokio's clock on Windows counts through
+    sleep, so the keepalive may end the old session and a fast reconnect
+    may be up before the power callback lands; the resume then ends that
+    fresh session once — one extra reconnect, not a loop. And the
+    listener's accept is not abandoned on a resume: a handshake in flight
+    across the sleep fails on its own within the establishment timeout.
 
 ### 5.4 Outbound send path: two priority classes
 

@@ -849,7 +849,10 @@ Carried out of the phase, none of them blocking:
     and attempts made while its network is still down grow the backoff
     toward 30 s. Likely fix: on resume, drop the session and reset the
     backoff. B's log around a wake would confirm which half dominates.
-    Fixed in feature/186 (2026-12-02); awaiting hardware confirmation.
+    Fixed in feature/186 (2026-12-01); awaiting hardware confirmation,
+    which should also confirm one wake logs exactly one `system resumed`
+    line. A power callback landing after a fast post-wake reconnect may end
+    that fresh session once (one extra reconnect, not a loop).
   - **The input-capture window briefly blocks Windows shutdown.** The
     hidden `crossover-input-capture` window
     (`crossover-platform-windows/src/capture.rs`) handles no
