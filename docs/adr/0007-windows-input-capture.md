@@ -345,9 +345,13 @@ chord meant for B is pressed on B.
   saw its press and the peer was already sent its release. If it is still
   held when that capture ends it lingers again.
 - *Reserved chords and the escape are judged first.* Control and Win
-  tracking stays ahead of the rule, so the both-Control escape works with a
-  seeded Control, and Win+L drops the L and hands back even if a stale seed
-  covers the L: the machine is locking either way.
+  tracking stays ahead of the rule, and the Control and Win flags are set at
+  install for a held Control, a seeded Win, and a carried one, since a held
+  key stops repeating once another is pressed. So the both-Control escape
+  works with a seeded Control, and Win+L with a seeded or carried Win drops
+  the L and hands back, even if a stale seed covers the L: the machine is
+  locking either way. A stale Control or Win flag costs an early escape or
+  hand-back, the safe direction.
 
 **A wrong belief is bounded.** The hook can miss a seeded key's release, and
 the OS can report down a key that is up. The next press is then taken for a
@@ -365,16 +369,27 @@ keypad (`NumLock` or Shift trades `VK_NUMPAD1` and `VK_END`), Pause, the
 lock keys, and the IME and Japanese keys. A release under the other code
 would otherwise reach the peer with no press. They behave as before:
 forwarded, with this machine's view of one held across the crossing left
-stale. The phantom left Shift the driver synthesizes around navigation keys
-does not end a seed. Two keys sharing a code (the two Enter keys) share a
+stale. A phantom Shift synthesized around navigation keys does not end a
+seed: the left Shift as `E0 0x2A`, or either Shift under a scan code past a
+byte. The second shape is unverified until hardware shows it. Two keys sharing a code (the two Enter keys) share a
 seed; holding both across a crossing can cost the peer a stray release,
 which is harmless. A key the OS reads as up though held (off the input
 desktop) is not seeded and keeps the old behaviour.
 
+**Known limits, accepted.** A Win whose repair was refused (*untrusted*) is
+not seeded, so holding it across a crossing can still open the peer's Start
+menu. Holding both Enter keys across a crossing can send a stray Enter
+release. The Control press that triggers the escape is swallowed, but its
+release, if it arrives before teardown, is forwarded: a stray release, as
+before this addendum.
+
 The rule needs what only Windows knows, so it lives in
-`crossover-platform-windows` (`seeded_keys`), pure and unit-tested on every
-OS, including histories in which the hook missed any event; core and the
-protocol are unchanged.
+`crossover-platform-windows` (`seeded_keys`); core and the protocol are
+unchanged. The decisions are pure and unit-tested on every OS, including
+every short history of an ordinary key in which the hook missed any event.
+The same check through the hook procedure, adding the Windows keys (seeded
+and carried), phantom Shifts and the escape, runs on Windows only. Neither
+tests the seeding of a really held key or the mask reaching the OS.
 
 ## Addendum: the capture window and the end of the session (2026-12-01)
 

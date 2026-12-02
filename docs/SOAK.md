@@ -1431,7 +1431,11 @@ may be left held on either** (release-blocking).
 | 5i | Hold Alt on A, cross onto B, release on B | No menu activates on A or B; Alt is up on A after crossing back |
 | 5j | As 5h without the C, with "show location of pointer when I press CTRL" on in A's mouse settings | Unverified: record whether A's pointer locator shows |
 | 5k | As 5g, then press Shift again while on B and type a letter | A capital on B: a fresh press is B's |
-| 5l | Hold left Control on A, cross onto B, press right Control | Control returns to A (the escape); no Control left on B |
+| 5l | Hold left Control on A (still repeating), cross onto B, press right Control | Control returns to A (the escape); no Control left on B |
+| 5m | Hold left Control on A, tap another key so it stops repeating, cross onto B, press right Control | As 5l |
+| 5n | Hold AltGr on A (a layout that has it, such as German), cross onto B, release on B | Nothing on B; no menu on A or B; neither Alt nor Control is held on A after crossing back |
+| 5o | Hold Win on A, cross onto B, press L | A locks, control returns to A; no `l` on B and no Win held on either machine after unlocking |
+| 5p | Hold Win while on B, cross to A and back onto B within 5 s still holding, press L | As 5o (the lock on A and the hand-back are unverified: record what happens) |
 
 ### Setup
 
