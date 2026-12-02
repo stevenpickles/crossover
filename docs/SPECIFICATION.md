@@ -314,6 +314,9 @@ that touch them:
   prompts, lock screen, Ctrl+Alt+Del). Decide and document the supported
   behavior: run elevated, degrade gracefully, or both. Injection silently
   failing against an elevated window must at least be detectable.
+  Driving the secure desktop (lock and sign-in screen, UAC prompts) from a
+  peer is proposed in [ADR 0024](adr/0024-secure-desktop-input.md): a
+  minimal SYSTEM injector fed by the user worker, default off.
 - **R-2 Low-level hook timeout.** Windows silently removes low-level
   keyboard/mouse hooks whose callbacks exceed the system timeout. Hook
   callbacks must do near-zero work (enqueue and return); the capture design
