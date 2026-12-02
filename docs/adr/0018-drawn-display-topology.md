@@ -107,7 +107,10 @@ carries the device it belongs to, its monitor identity, and its rectangle.
   seamless transfer degrades observably rather than describing a desk with
   screens missing.
 - **Monitor identity is the platform-supplied device string** — on Windows,
-  `GetMonitorInfoW`'s `szDevice` (`\\.\DISPLAY1` and friends) — carried as at
+  `GetMonitorInfoW`'s `szDevice` (`\\.\DISPLAY1` and friends); **superseded
+  on 2026-12-01, see that amendment at the end of this ADR: an id now names
+  the physical display connection, and `szDevice` is an enumeration-order
+  name that hardware showed to be unsafe as one** — carried as at
   most `MAX_MONITOR_ID_BYTES` (64) bytes of printable ASCII (twice Windows'
   `CCHDEVICENAME`, headroom for other platforms' device strings), unique
   within a machine. It is chosen over a bare enumeration index because an index is
@@ -116,7 +119,8 @@ carries the device it belongs to, its monitor identity, and its rectangle.
   that is hardest to see. A device string is stable across restarts for a
   given display configuration, and where it does change, the layout says so
   observably — the monitor is simply unknown (below) rather than confidently
-  mismatched.
+  mismatched. *(That last claim was wrong for a permutation of ids that all
+  still exist; the 2026-12-01 amendment records the finding.)*
 - **Rectangles are bounded**: `1 ≤ width, height ≤ MAX_MONITOR_EXTENT`
   (65 535) and `|x|, |y| ≤ MAX_LAYOUT_COORDINATE` (2^24). A zero-sized
   monitor is refused because it has no edge to cross. The coordinate bound is
@@ -542,8 +546,9 @@ This ADR is the crate-creation record `adr/README.md` requires.
   so nobody has to deduce it from a cursor that will not cross.
 - **The platform display trait grows an identity.** `MonitorRect` today is
   bare geometry; matching live monitors to a layout needs a stable id per
-  monitor, which on Windows is `GetMonitorInfoW`'s `szDevice`. A stable
-  per-monitor identifier thereby becomes a requirement on the future macOS
+  monitor, which on Windows was `GetMonitorInfoW`'s `szDevice` (replaced by
+  a connection-derived id on 2026-12-01; see the amendment at the end). A
+  stable per-monitor identifier thereby becomes a requirement on the future macOS
   and Linux backends as well — recorded ahead of Phase 9, alongside the
   risks in [platform-risks-linux.md](../platform-risks-linux.md).
 - **Security:** the peer-supplied layout is a new peer-influenced local state
@@ -919,3 +924,128 @@ did not name. That sentence describes the **default** graph, which remains
 `serde` and `thiserror`; `toml_edit` and `serde_json` are both what the
 non-default `config` feature adds, and `crossover-protocol` will take the
 default graph exactly as the decision intends.
+
+**Amendment (2026-12-01), a monitor id names the physical display
+connection, never an enumeration-order name.** The decision above chose
+`GetMonitorInfoW`'s `szDevice` as identity and claimed that where it
+changes, "the monitor is simply unknown rather than confidently
+mismatched". Hardware disproved the claim.
+
+*The finding.* On machine B (PicklesWorkDell: laptop panel, DELL U2720Q,
+DELL U3225QE) the layout had been drawn with `\\.\DISPLAY1` = the internal
+panel, `\\.\DISPLAY2` = the U2720Q and `\\.\DISPLAY3` = the U3225QE, the
+U3225QE abutting machine A. After a lid or display-set change B reported
+`\\.\DISPLAY1` = U2720Q, `\\.\DISPLAY2` = U3225QE, `\\.\DISPLAY3` = internal.
+Every drawn id still existed, so nothing was unknown: the layout silently
+mapped A's edge onto the laptop panel. With the lid closed the return edge
+could vanish altogether, leaving only the both-Control escape. `szDevice`
+is assigned in enumeration order by the OS, so it is positional in exactly
+the way this ADR rejected a bare index for being; a *permutation* of
+existing names defeats the "unknown" safety the decision relied on, because
+that safety only covers names that go missing.
+
+*The rule (platform-neutral).* A monitor id names the **physical display
+connection** — the thing that is the same screen on the same cable and port
+whatever order the OS lists it in. A monitor whose identity cannot be
+resolved **has no id**: it is unaddressable, the reason is logged, and it is
+never given a fallback enumeration name. Unknown-versus-mismatched is
+thereby restored: an id that is not reported is unknown, and an id that is
+reported means the same screen it meant when the layout was drawn.
+
+*Windows.* The id is derived from
+`DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorDevicePath`, canonicalised: strip
+the `\\?\` prefix, take the `DISPLAY#<hwid>#<instance>#{guid}` form, and
+keep `<HWID>#<INSTANCE>` upper-cased — for example
+`DELA1C3#5&1A2B3C4D&0&UID4353`. A path that does **not have that shape**,
+or whose readable form would not be a valid id (over
+`MAX_MONITOR_ID_BYTES`, 64, or not printable ASCII), gets `HASH:` followed
+by 32 uppercase hex characters of the SHA-256 of the whole upper-cased
+device path instead — still a deterministic function of the connection,
+merely not readable. A readable id always contains `#` and a hashed one
+never does, so the two forms cannot collide.
+An empty device path (remote desktop, virtual machines) yields `HASH:` of
+the adapter's device path, `#`, and the target id. In clone mode, where one
+source drives several targets, the smallest canonical id among the source's
+targets is used, so the choice does not depend on enumeration order. The
+PnP instance is keyed to adapter and connector, so the id is expected to be
+stable across lid, sleep, and reboot (**to be verified on hardware**,
+[SOAK.md](../SOAK.md)); moving a cable or dock to a different port yields a
+new id, which reads as *unknown* — the safe failure. Two identical twin
+monitors stay distinct because their connectors differ.
+
+*Caching.* `monitor_layout()` is on the edge-poll hot path, so the Windows
+backend keeps a `szDevice` → id cache. Every roughly 1 Hz description sweep
+rewrites it; it is refreshed synchronously when the live set of
+(`szDevice`, rectangle) pairs changes, and after a maximum age. A refresh
+that fails yields no id for the affected monitor, never a stale one.
+
+*macOS (future port).* The same rule applies; the display's UUID from
+`CGDisplayCreateUUIDFromDisplayID` (36 ASCII characters) fits the bound.
+
+*Legacy layouts.* There is **no automatic migration**. Mapping `DISPLAYn`
+to a stable id at upgrade time is exactly the unreliable mapping this
+amendment exists to remove, and doing it silently would reproduce the
+defect for every existing layout. Instead, a layout id of the legacy
+`\\.\DISPLAY` form that is absent from its device's live report triggers a
+warning to redraw with `crossover layout`. A layout is redrawn once after
+upgrading.
+
+*Wire.* The bytes are unchanged — the same bounded printable-ASCII string —
+but the **semantics** changed, and there is **no protocol version bump**.
+Lockstep upgrade is therefore not enforced by negotiation, and safety does
+not need it: `crossing::derive` matches only the **local** machine's live
+ids against the layout's rectangles for that machine, and a peer's id is
+only ever an address handed back to the peer, which resolves it against
+its own report. Each machine's half of a layout is judged by that machine
+alone, so in a mixed pair (one machine upgraded, one not):
+
+- a layout saved **before** the upgrade is stale on the upgraded side —
+  its own half names `\\.\DISPLAYn` ids it no longer reports, so it
+  derives no spans and cannot leave (and the legacy-id warning fires) —
+  while the not-yet-upgraded side still matches its own `\\.\DISPLAYn`
+  half and can still cross over;
+- a layout **redrawn** against the mixed pair (each machine's half under
+  the ids it currently reports) crosses both ways, but the not-yet-upgraded
+  side's half is still keyed on enumeration-order names and so still
+  exposed to the permutation defect, and upgrading that side later makes
+  its half stale in turn.
+
+Nothing in that mix mis-maps a screen that the unmixed old build would not
+already have mis-mapped, which is why a bump was not needed. It is also why
+the upgrade note says to upgrade both machines and *then* redraw once.
+
+*No-way-back diagnostic.* The failure also showed that nothing noticed the
+layout giving a crossing *into* the peer while none of the peer's reported
+monitors had a span *back*. The worker now warns in that case. It is a
+diagnostic only. Suppressing spans onto peer monitors the peer does not
+report is a possible future change to derivation, left **open** as a
+follow-up rather than done here: it changes what the topology derives, and
+the 2026-08-21 amendment's choice (an unreported monitor derives inert,
+never invented) already keeps it fail-closed.
+
+*Alternatives rejected.*
+
+- **The EDID serial number.** Identical twin monitors frequently carry no
+  serial, or the same one, and would collide — the one case that must
+  stay distinct.
+- **The adapter LUID.** Not stable across reboots, so it would turn every
+  restart into an unknown layout.
+- **Storing the label or physical size in the layout to detect a
+  mismatch.** This ADR already decided label and size are never identity;
+  using them to catch a permutation would make a display-only caption
+  load-bearing for correctness, and two same-model monitors would defeat it.
+- **Mapping legacy `DISPLAYn` ids to stable ids automatically at upgrade.**
+  See above: it is the unreliable mapping itself.
+- **Falling back to `szDevice` when the stable id cannot be resolved.**
+  That reintroduces the permutation defect on exactly the machines (remote,
+  virtual) where resolution is hardest; no id, with a log line, is safer.
+
+*Consequences.* A drawn arrangement survives lid, sleep, reboot, and
+undock on the same connectors, which the original decision aimed for but
+did not deliver. Every existing layout is redrawn once. Moving a monitor to
+another port or dock connector invalidates its id by design. The
+identity requirement recorded in the Consequences above now reads "a
+stable per-*connection* id", for the macOS and Linux backends too.
+[PROTOCOL.md](../PROTOCOL.md) §6.2, [ARCHITECTURE.md](../ARCHITECTURE.md),
+[SOAK.md](../SOAK.md), and the [ROADMAP.md](../ROADMAP.md) Phase 8
+follow-ups carry the same amendment.

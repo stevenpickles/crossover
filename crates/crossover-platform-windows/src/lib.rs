@@ -36,6 +36,11 @@ pub mod input;
 pub mod keymap;
 #[cfg(windows)]
 pub mod link;
+// Pure monitor-identity canonicalisation and its cache (ADR 0018),
+// deliberately not Windows-gated for `edid`'s reason: the string-in /
+// id-out half and the refresh rules are tested on every CI OS, though only
+// the Windows backend can fetch the device paths they consume.
+pub mod monitor_identity;
 
 /// Bounded shutdown for the Win32 message-pump threads (see the module).
 /// Windows-gated with its callers: it logs through `tracing`, which is a

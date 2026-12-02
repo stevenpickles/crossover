@@ -107,7 +107,7 @@ use std::collections::BTreeSet;
 
 use crossover_topology::{
     DeviceId, DevicePair, Layout, LayoutError, LayoutRect, LayoutState, LiveMonitor, MonitorId,
-    MonitorKey, MonitorLabel, PlacedMonitor, TopologyState,
+    MonitorKey, MonitorLabel, PlacedMonitor, TopologyState, is_legacy_monitor_id, stale_legacy_ids,
 };
 
 use crate::seeding::{self, MachineScale};
@@ -124,6 +124,10 @@ use crate::viewport::{LayoutBounds, Viewport};
 const SEED_GROUP_GAP: i64 = 96;
 
 /// One monitor as the editor draws it.
+// Four independent facts about one rectangle, each read by name where it
+// matters; packing them into flags would trade grep-able field names for
+// nothing — the same call `crossover-security`'s permission set makes.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrawnMonitor {
     /// Its platform-supplied identity — what a caption falls back to when
@@ -192,6 +196,18 @@ pub struct DrawnMonitor {
     /// exactly as a dragged position is, and the once-a-second poll must no
     /// more resize it than move it.
     pub size_edited: bool,
+    /// `true` when this rectangle is placed under a legacy `\\.\DISPLAYn`
+    /// id that its machine has reported live monitors **without** — the
+    /// caption's cue to say "redraw" ([`crate::caption::LEGACY_ID_BADGE`]).
+    ///
+    /// Decided by [`crossover_topology::stale_legacy_ids`], the same rule
+    /// the worker's warning uses, so the editor and the log never disagree
+    /// about which screens are stale. In particular a machine that has
+    /// reported *nothing* — no monitors in the state file, as for a peer
+    /// before its first `MonitorTopology` or a display that would not
+    /// enumerate — flags nothing: "absent from a report nobody made" is not
+    /// evidence. Always `false` for a seed, which is a live monitor.
+    pub stale_legacy_id: bool,
 }
 
 /// One machine's monitors, drawn.
@@ -220,6 +236,7 @@ impl MachineGroup {
                 ordinal: monitor.ordinal,
                 native_size: monitor.native_size,
                 size_estimated: monitor.size_estimated,
+                stale_legacy_id: monitor.stale_legacy_id,
             })
             .collect()
     }
@@ -251,6 +268,35 @@ fn has_a_live_match(group: &MachineGroup) -> bool {
         .monitors
         .iter()
         .any(|monitor| monitor.authoritative && monitor.native_size.is_some())
+}
+
+/// Why a saved arrangement matching no live monitor was set aside — the
+/// specific reason when it is one a user can act on.
+///
+/// An arrangement saved before monitor ids named the physical connection
+/// still places screens under Windows' enumeration-order `\\.\DISPLAYn`
+/// names, which an upgraded machine no longer reports. That is not a
+/// mystery to guess at (`generic` asks "device ids changed?"); it is
+/// known, and the fix is a redraw, so the reason says so.
+///
+/// But only when it is the legacy ids that failed to match: `checked` are
+/// the groups whose failure to match set the arrangement aside, and the
+/// specific reason is given only when **every** placed monitor in them
+/// that matched nothing is legacy. A legacy id elsewhere in the layout —
+/// on a half that was not checked, or beside stable ids that also matched
+/// nothing — does not explain the failure, and blaming it would send the
+/// user after the wrong cause.
+fn no_live_match(checked: &[&MachineGroup], generic: &str) -> String {
+    let mut unmatched = checked
+        .iter()
+        .flat_map(|group| &group.monitors)
+        .filter(|monitor| monitor.authoritative && monitor.native_size.is_none())
+        .peekable();
+    if unmatched.peek().is_some() && unmatched.all(|monitor| is_legacy_monitor_id(&monitor.id)) {
+        "it predates stable monitor ids, so no live monitor matches it".to_owned()
+    } else {
+        generic.to_owned()
+    }
 }
 
 /// A drag in progress: which machine is moving, where the pointer took
@@ -523,7 +569,10 @@ impl Model {
             // rather than re-seeding a guess that would contradict it.
             // `peer: None` still routes the session to `WaitingForPeer`.
             if !has_a_live_match(&local) {
-                return Err("no live monitor matches the saved arrangement".to_owned());
+                return Err(no_live_match(
+                    &[&local],
+                    "no live monitor matches the saved arrangement",
+                ));
             }
             return Ok(Self::assemble(
                 local,
@@ -545,9 +594,10 @@ impl Model {
             // Every id in the saved arrangement is a stranger to both
             // machines' current live monitors (driver-renamed devices,
             // most likely) — nothing left to call authoritative about it.
-            return Err(
-                "no live monitor matches the saved arrangement (device ids changed?)".to_owned(),
-            );
+            return Err(no_live_match(
+                &[&local, &peer_group],
+                "no live monitor matches the saved arrangement (device ids changed?)",
+            ));
         }
         Ok(Self::assemble(
             local,
@@ -1423,6 +1473,7 @@ fn seed_monitors(
             size_estimated: seeded.estimated,
             detected_size_mm: seeding::measured_mm(monitor),
             size_edited: false,
+            stale_legacy_id: false,
         })
         .collect()
 }
@@ -1575,6 +1626,17 @@ fn authoritative_group(
     // given input, independent of how the worker happened to list them.
     placed.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
 
+    // The worker's own rule for "placed under a legacy name this machine no
+    // longer reports" — with an empty live list read as *no report*, since
+    // the state file cannot otherwise tell a peer that has not reported yet
+    // from one that reported nothing, and the first must never be flagged.
+    let reported: Vec<MonitorId> = live.iter().map(|monitor| monitor.id.clone()).collect();
+    let legacy_absent = stale_legacy_ids(
+        layout,
+        device,
+        (!reported.is_empty()).then_some(reported.as_slice()),
+    );
+
     let mut monitors: Vec<DrawnMonitor> = placed
         .iter()
         .enumerate()
@@ -1602,6 +1664,7 @@ fn authoritative_group(
                 // when a saved rectangle is the one that is wrong.
                 detected_size_mm: live.and_then(seeding::measured_mm),
                 size_edited: false,
+                stale_legacy_id: legacy_absent.contains(&monitor.id),
             }
         })
         .collect();
@@ -1996,6 +2059,143 @@ mod tests {
         ));
         assert!(scene.seeded);
         assert!(scene.rejected_layout.is_some(), "{scene:?}");
+    }
+
+    /// The commonest way to match nothing after the move to stable ids is
+    /// a layout saved under `\\.\DISPLAYn`, and the reason says that
+    /// rather than guessing; an arrangement of stable ids that matches
+    /// nothing keeps the generic guess.
+    #[test]
+    fn a_pre_stable_id_layout_matching_nothing_says_why() {
+        let scene = Model::from_state(&state(
+            vec![live("DELA1C3#5&1A2B3C4D&0&UID4353", 0, 1920, 1080, 100)],
+            vec![live(
+                "HASH:0123456789abcdef0123456789abcdef",
+                0,
+                1920,
+                1080,
+                100,
+            )],
+            Some(side_by_side_layout()),
+        ));
+        let reason = scene.rejected_layout.expect("set aside");
+        assert!(reason.contains("predates stable monitor ids"), "{reason}");
+
+        let pair = DevicePair::new(LOCAL, PEER).unwrap();
+        let stable = Layout::new(
+            5,
+            LOCAL,
+            vec![
+                placed(LOCAL, "GONE-LOCAL", 0, 1920, 1080),
+                placed(PEER, "GONE-PEER", 1920, 1920, 1080),
+            ],
+            &pair,
+        )
+        .unwrap();
+        let scene = Model::from_state(&state(
+            vec![live("RENAMED-LOCAL", 0, 1920, 1080, 100)],
+            vec![live("RENAMED-PEER", 0, 1920, 1080, 100)],
+            Some(LayoutState::from_layout(&stable)),
+        ));
+        let reason = scene.rejected_layout.expect("set aside");
+        assert!(reason.contains("device ids changed?"), "{reason}");
+    }
+
+    /// Only the halves whose failure set the arrangement aside are blamed:
+    /// with no peer this run, the local half alone is checked, and a
+    /// legacy id on the *peer's* half does not explain why stable local
+    /// ids matched nothing.
+    #[test]
+    fn legacy_ids_are_blamed_only_where_they_failed_to_match() {
+        let pair = DevicePair::new(LOCAL, PEER).unwrap();
+        let layout = Layout::new(
+            5,
+            LOCAL,
+            vec![
+                placed(LOCAL, "GONE-LOCAL", 0, 1920, 1080),
+                placed(PEER, r"\\.\DISPLAY1", 1920, 1920, 1080),
+            ],
+            &pair,
+        )
+        .unwrap();
+        let mut alone = state(
+            vec![live("RENAMED-LOCAL", 0, 1920, 1080, 100)],
+            Vec::new(),
+            Some(LayoutState::from_layout(&layout)),
+        );
+        alone.peer = None;
+        let reason = Model::from_state(&alone)
+            .rejected_layout
+            .expect("set aside");
+        assert!(!reason.contains("predates stable monitor ids"), "{reason}");
+
+        // Both halves checked, one stable and one legacy, both unmatched:
+        // the legacy id is not the whole story either.
+        let scene = Model::from_state(&state(
+            vec![live("RENAMED-LOCAL", 0, 1920, 1080, 100)],
+            vec![live("RENAMED-PEER", 0, 1920, 1080, 100)],
+            Some(LayoutState::from_layout(&layout)),
+        ));
+        let reason = scene.rejected_layout.expect("set aside");
+        assert!(reason.contains("device ids changed?"), "{reason}");
+    }
+
+    /// The redraw badge follows the worker's rule
+    /// (`crossover_topology::stale_legacy_ids`): a legacy id is stale only
+    /// against a machine that has reported monitors without it. A peer
+    /// that is connected but has not stated its monitors yet lists none,
+    /// and its legacy rectangles are *unknown*, not stale.
+    #[test]
+    fn the_redraw_badge_waits_for_the_machine_s_report() {
+        let pair = DevicePair::new(LOCAL, PEER).unwrap();
+        let layout = Layout::new(
+            5,
+            LOCAL,
+            vec![
+                placed(LOCAL, "DESK-STABLE", 0, 1920, 1080),
+                placed(LOCAL, r"\\.\DISPLAY2", -1920, 1920, 1080),
+                placed(PEER, r"\\.\DISPLAY1", 1920, 1920, 1080),
+            ],
+            &pair,
+        )
+        .unwrap();
+        let drawn = |peer_live: Vec<LiveMonitor>| {
+            Model::from_state(&state(
+                vec![live("DESK-STABLE", 0, 1920, 1080, 100)],
+                peer_live,
+                Some(LayoutState::from_layout(&layout)),
+            ))
+        };
+        let stale = |group: &super::MachineGroup, id: &str| {
+            group
+                .monitors
+                .iter()
+                .find(|monitor| monitor.id.as_str() == id)
+                .expect("drawn")
+                .stale_legacy_id
+        };
+
+        // The peer has not reported: only this machine's legacy rectangle
+        // is stale; the peer's is unknown.
+        let scene = drawn(Vec::new());
+        assert!(scene.rejected_layout.is_none(), "{scene:?}");
+        assert!(stale(&scene.local, r"\\.\DISPLAY2"));
+        assert!(!stale(&scene.local, "DESK-STABLE"));
+        let peer = scene.peer.as_ref().expect("peer group");
+        assert!(!stale(peer, r"\\.\DISPLAY1"));
+        let badged = peer
+            .caption_inputs()
+            .iter()
+            .any(|input| input.stale_legacy_id);
+        assert!(!badged, "an unreported peer is not told to redraw");
+
+        // The peer reports, without its legacy name: now it is stale.
+        let scene = drawn(vec![live("PEER-STABLE", 0, 1920, 1080, 100)]);
+        assert!(stale(scene.peer.as_ref().unwrap(), r"\\.\DISPLAY1"));
+
+        // A peer that has not upgraded still reports it live: a match.
+        let scene = drawn(vec![live(r"\\.\DISPLAY1", 0, 1920, 1080, 100)]);
+        assert!(!stale(scene.peer.as_ref().unwrap(), r"\\.\DISPLAY1"));
     }
 
     /// Issue 5: a live monitor the saved layout does not name is drawn,

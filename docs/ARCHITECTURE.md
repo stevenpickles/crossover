@@ -196,8 +196,14 @@ Guidelines:
   - `monitor_layout()` — adds the per-monitor identity a drawn layout
     addresses (ADR 0018). **Also a hot query**: with a drawn arrangement
     in force this is what edge detection polls, because matching a live
-    screen to a drawn rectangle is a match on device string. It must stay
-    about as cheap as `monitors()`.
+    screen to a drawn rectangle is a match on its id. The id names the
+    physical display *connection*, never an enumeration-order name such as
+    Windows' `szDevice`, and a monitor whose identity cannot be resolved
+    has no id (ADR 0018, 2026-12-01 amendment). It must stay about as
+    cheap as `monitors()`, so a backend that resolves identity through a
+    slower API (Windows' `DISPLAYCONFIG`) caches it, refreshing on a
+    change of the live set and after a maximum age, and yields no id —
+    never a stale one — when a refresh fails.
   - `monitor_descriptions()` — adds what the platform *says about* a
     monitor rather than where it is: the human-readable name the editor
     captions with, and the panel's physical size in millimetres, which the
@@ -916,7 +922,7 @@ origin = "8f8b1a2c-3d4e-5f60-7182-93a4b5c6d7e8"
 
 [[layout.monitor]]
 device = "8f8b1a2c-3d4e-5f60-7182-93a4b5c6d7e8"
-id = '\\.\DISPLAY1'
+id = 'DELA1C3#5&1A2B3C4D&0&UID4353'   # a display connection, not an enumeration name (ADR 0018)
 x = 0
 y = 0
 width = 1920

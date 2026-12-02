@@ -37,6 +37,12 @@
 > follow-up, a ~72 ms tail in the interactive lane — both listed under the
 > phases that found them.
 >
+> **Open, being fixed:** monitor ids on Windows reshuffled under a lid
+> change and mis-mapped a drawn layout (found 2026-12-01, feature/185,
+> verified on hardware the same day). Its hardware check also found five
+> small follow-ups in other code, none blocking — all under Phase 8's
+> follow-ups.
+>
 > Keep this marker short: what the current phase is, what is next, what is
 > open. The history of how a phase was built and closed belongs in that
 > phase's own section, and the reasons for the phase order in *Sequencing
@@ -817,6 +823,48 @@ Carried out of the phase, none of them blocking:
 - **Phase 7's follow-ups** (the ~72 ms interactive-lane tail, the logoff
   relaunch, `0x40010004` labelled `crashed=true`) remain open, listed under
   Phase 7.
+- **A defect in the drawn topology's monitor identity, found on hardware
+  2026-12-01 and being fixed in feature/185.** The layout keyed monitors on
+  Windows' `szDevice` (`\\.\DISPLAYn`), an enumeration-order name. On
+  machine B, after a lid or display-set change, the three names permuted
+  (DISPLAY1/2/3 = internal/U2720Q/U3225QE became U2720Q/U3225QE/internal);
+  every id still existed, so the layout silently mapped A's edge onto the
+  laptop panel, and with the lid closed the return edge could vanish. This
+  is a defect in what the soak above signed off: the soak never changed the
+  display set under a *drawn* layout in a way that reordered names. The fix
+  is [ADR 0018](adr/0018-drawn-display-topology.md)'s 2026-12-01 amendment —
+  an id names the physical display connection — with a stable-id check in
+  [SOAK.md](SOAK.md) (2.6) to close it on hardware. A layout is redrawn
+  once after upgrading, and both machines must be upgraded together (no
+  protocol bump). Open follow-up: whether derivation should suppress spans
+  onto peer monitors the peer does not report; today only a warning marks a
+  crossing with no way back.
+  **Verified on hardware 2026-12-01** on the 0.4.0-dev.732 build (SOAK.md,
+  "Check 2.6 on hardware"): B's three ids held across lid, sleep and wake,
+  reboot, undock and re-dock, lock and UAC, and an unplanned dock failure.
+- **Found during that hardware check, outside feature/185's scope** (each
+  in code the branch does not touch; none left input stuck):
+  - **Slow reconnect after wake.** B (the dialer) took ~15–30 s to come
+    back: it learns its old session is dead only from the 15 s keepalive,
+    and attempts made while its network is still down grow the backoff
+    toward 30 s. Likely fix: on resume, drop the session and reset the
+    backoff. B's log around a wake would confirm which half dominates.
+  - **The input-capture window briefly blocks Windows shutdown.** The
+    hidden `crossover-input-capture` window
+    (`crossover-platform-windows/src/capture.rs`) handles no
+    end-of-session message, so Windows waits on the worker. Handle it:
+    release all input, then exit promptly.
+  - **The service relaunched the worker six seconds into a restart**, the
+    restart counterpart of the logoff relaunch closed in feature/177.
+  - **Win+L on the controller leaks a bare `l` to the peer.** Windows
+    consumes Win+L to lock the controller, but the hook still forwards the
+    L press; Win itself is released, so nothing is held. Win+L cannot be
+    suppressed by a hook, so the fix is to drop the key that coincides with
+    the desktop switch, or to document it.
+  - **A misleading edge warning.** "none of this machine's live screens
+    matches the drawn arrangement" (`crossover-core/src/edge_driver.rs`)
+    fires whenever the derived map has no crossings, including when a
+    screen *is* matched but abuts nothing — say "no crossing" instead.
 
 ### How the phase was built
 

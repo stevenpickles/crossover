@@ -31,8 +31,8 @@
 //! - **Both are hot.** Which one the edge detector polls every few
 //!   milliseconds depends on the arrangement in force: `monitors()` for a
 //!   side-model (geometry-only) crossing source, `monitor_layout()` for a
-//!   drawn one, which matches live screens to drawn rectangles by device
-//!   string (`crossover-core`'s `CrossingSource`). So neither may become
+//!   drawn one, which matches live screens to drawn rectangles by monitor
+//!   id (`crossover-core`'s `CrossingSource`). So neither may become
 //!   expensive, and — the point of the split — neither may lose a monitor
 //!   for want of a *name*. A monitor missing from either list would move
 //!   the desktop's outer edge inward, turning an interior seam into a
@@ -108,13 +108,18 @@ pub struct MonitorRect {
 /// One monitor's bounds together with the identity a drawn layout
 /// addresses it by, when the platform could supply one (ADR 0018).
 ///
-/// The id is the **platform-supplied device string** — on Windows,
-/// `GetMonitorInfoW`'s `szDevice` (`\\.\DISPLAY1` and friends) — and it is
-/// what makes a saved arrangement survive a reboot. An enumeration index is
-/// positional: unplug a monitor and index 1 silently becomes a different
-/// screen, so a layout drawn against indices would be wrong in the way that
-/// is hardest to see. A device string that *does* change leaves the monitor
-/// simply unknown, which is observable.
+/// **The id names the physical display connection, never an
+/// enumeration-order name; unresolvable means `None`.** That rule is what
+/// makes a saved arrangement survive a reboot, a closed laptop lid, or a
+/// dock change. An enumeration-order name is positional however it is
+/// spelled — an index, or a name the OS hands out in attach order (Windows'
+/// `szDevice`, `\\.\DISPLAY1`, is renumbered whenever the attached display
+/// set changes) — and after a re-enumeration it silently names a different
+/// screen, so a layout drawn against it would be wrong in the way that is
+/// hardest to see. A connection id that *does* change leaves the monitor
+/// simply unknown, which is observable. How a backend derives one is its
+/// own business; the Windows backend's display module documents its
+/// derivation.
 ///
 /// `id` is an `Option` for exactly that reason, and the `None` case is a
 /// state to represent rather than a failure to hide. It means *this
@@ -137,8 +142,8 @@ pub struct MonitorRect {
 /// module's header).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
-    /// The platform's device string for this monitor, or `None` if it
-    /// could not be read.
+    /// The id of the physical display connection this monitor is on, or
+    /// `None` if the platform could not resolve one.
     pub id: Option<String>,
     /// Its bounds, normalized to the desktop origin, exactly as
     /// [`MonitorRect`] describes.
@@ -263,8 +268,9 @@ pub trait DisplayInfo: Send + Sync {
     /// monitors.
     fn monitors(&self) -> Result<Vec<MonitorRect>, DisplayError>;
 
-    /// Every monitor, with the device string a drawn layout addresses it
-    /// by where the platform supplies one (ADR 0018).
+    /// Every monitor, with the id a drawn layout addresses it by where the
+    /// platform can resolve one (ADR 0018; [`MonitorInfo`] states the rule
+    /// an id obeys).
     ///
     /// The list holds **the same rectangles [`DisplayInfo::monitors`]
     /// reports, always** — identity is added per monitor, best effort, and
@@ -273,9 +279,14 @@ pub trait DisplayInfo: Send + Sync {
     ///
     /// **This is a hot query whenever a drawn layout is in force**: the
     /// edge detector polls it every few milliseconds to match live screens
-    /// to drawn rectangles by device string. It must therefore stay about
-    /// as cheap as [`DisplayInfo::monitors`] — anything more expensive
-    /// belongs behind [`DisplayInfo::monitor_descriptions`] instead.
+    /// to drawn rectangles by id. It must therefore stay about as cheap as
+    /// [`DisplayInfo::monitors`] **on average** — anything more expensive
+    /// belongs behind [`DisplayInfo::monitor_descriptions`] instead. A
+    /// backend whose identity read is expensive may cache it, provided the
+    /// cache is re-read whenever the live monitor set or geometry changes
+    /// and a failed re-read reports `None` rather than the previous ids: a
+    /// stale id is the positional mismatch [`MonitorInfo`] exists to rule
+    /// out.
     ///
     /// Defaulted to the geometry enumeration with nothing named, so a
     /// backend with no stable per-monitor identifier is still a working
@@ -306,20 +317,25 @@ pub trait DisplayInfo: Send + Sync {
     ///
     /// **Not on the hot path, and that is the point.** This is the query
     /// the ~1 s topology poll uses to fill the state file and the peer's
-    /// `MonitorTopology`; edge detection keeps calling `monitors()` every
-    /// few milliseconds and never comes here. A backend is free to make
-    /// this the expensive one (on Windows it is a whole
-    /// `QueryDisplayConfig` sweep).
+    /// `MonitorTopology`; edge detection polls `monitors()` or
+    /// `monitor_layout()` every few milliseconds and never comes here. A
+    /// backend is free to make this the expensive one (on Windows it is a
+    /// whole `QueryDisplayConfig` sweep plus an EDID read per monitor).
     ///
     /// Defaulted to the identified enumeration with nothing described, so a
     /// backend with no way to ask for product names or panel sizes is still
-    /// a working backend: its monitors caption by device string and draw by
+    /// a working backend: its monitors caption by id and draw by
     /// pixel count, which is what the editor did before either existed.
     ///
     /// # Errors
     ///
     /// [`DisplayError::Unavailable`] if the platform cannot enumerate the
-    /// monitors. Failing to *describe* one is not an error.
+    /// monitors — or if its identity read failed **as a whole** (on Windows,
+    /// `QueryDisplayConfig` refused, as it does on the lock screen). That
+    /// one is an error rather than a list with every id `None`, because a
+    /// caller that omits unidentified monitors would take such a list for
+    /// a desk with no screens, where an error says "nothing new to report".
+    /// Failing to *identify* or *describe* one monitor is not an error.
     fn monitor_descriptions(&self) -> Result<Vec<MonitorDescription>, DisplayError> {
         Ok(self
             .monitor_layout()?

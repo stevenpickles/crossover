@@ -534,7 +534,7 @@ side = "right"                      # "left" | "right"
 #
 # [[layout.monitor]]
 # device = "8f8b1a2c-3d4e-5f60-7182-93a4b5c6d7e8"
-# id = '\\.\DISPLAY1'
+# id = 'DELA1C3#5&1A2B3C4D&0&UID4353'
 # x = 0
 # y = 0
 # width = 1920
