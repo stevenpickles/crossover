@@ -2550,6 +2550,64 @@ mod tests {
         );
     }
 
+    /// feature/195: a peer giving this controller up with a bare release (no
+    /// entry point) leaves the cursor where capture froze it — on the
+    /// crossing column — and detection restarts there disarmed. Jitter inside
+    /// the re-arm margin must not cross back; travelling clear of it and
+    /// returning is a deliberate crossing and does.
+    #[tokio::test]
+    async fn a_bare_release_re_primes_the_controller_disarmed_where_it_rests() {
+        let mut rig = edge_detecting_rig();
+        make_controlling(&mut rig).await;
+        // Where an edge crossing leaves it; detection is idle meanwhile.
+        let resting = CursorPoint { x: 1919, y: 540 };
+        rig.display.set_cursor(resting);
+
+        rig.events
+            .send(frame(
+                MessageType::ControlRelease,
+                ControlRelease { entry: None }.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_notice(&mut rig).await,
+            ControlNotice::ControlEnded(crate::control::ControlEndReason::Revoked)
+        );
+        generation_at(&mut rig, EdgeMode::Leaving).await;
+        edge_polls(4).await;
+        assert_eq!(rig.display.cursor_position().unwrap(), resting);
+
+        // Jitter, up to the margin itself.
+        let margin = i32::try_from(REARM_MARGIN).unwrap();
+        for inset in [2, 10, margin] {
+            rig.display.set_cursor(CursorPoint {
+                x: resting.x - inset,
+                ..resting
+            });
+            edge_polls(4).await;
+            rig.display.set_cursor(resting);
+            edge_polls(4).await;
+        }
+        assert!(
+            timeout(Duration::from_millis(200), rig.commands.recv())
+                .await
+                .is_err(),
+            "jitter at the seam crossed back"
+        );
+
+        rig.display.set_cursor(CursorPoint {
+            x: resting.x - margin - 1,
+            ..resting
+        });
+        edge_polls(4).await;
+        rig.display.set_cursor(resting);
+        let SessionCommand::SendFrame { message_type, .. } = next_command(&mut rig).await else {
+            panic!("expected a deliberate crossing to request control");
+        };
+        assert_eq!(message_type, MessageType::ControlRequest.wire());
+    }
+
     /// feature/195: a console display turning off gives a controlling peer up
     /// through the driver, as its own notice.
     #[tokio::test]
