@@ -2977,8 +2977,10 @@ async fn dispatch_command(
 /// (15 s) gave up on it. Now a connection that fully authenticates as the
 /// **same** pinned identity ends the held session through the ordinary
 /// teardown (control ended, held input released, clipboard state voided) and
-/// is adopted at once. Anything else that connects meanwhile is rejected or
-/// turned away and the held session never notices (see
+/// is adopted: within [`REPLACE_TEARDOWN_BUDGET`] of authenticating, even
+/// if the old session is stuck writing to its dead socket. Anything else
+/// that connects meanwhile is rejected or turned away and the held session
+/// never notices (see
 /// [`InboundAccept::replacement_for`], docs/SECURITY.md T24).
 // Composition-root wiring: every argument is a distinct collaborator the run
 // loop already owns, and bundling them into a struct would only move the list.
@@ -3106,10 +3108,20 @@ async fn hold_inbound_sessions(
                         peer_id = %info.peer_fingerprint,
                         "the peer reconnected; replacing its previous session"
                     );
-                    let _ = replace_kill.send(true);
-                    // Bounded: the session loop sees the kill between frames,
-                    // and every write it may be inside has its own deadline.
-                    let _ = run.await;
+                    if !end_replaced_session(
+                        run.as_mut(),
+                        &replace_kill,
+                        REPLACE_TEARDOWN_BUDGET,
+                    )
+                    .await
+                    {
+                        // Stuck writing to the dead socket: dropped below,
+                        // which closes it. The release path still runs.
+                        tracing::warn!(
+                            session_id = %session_id,
+                            "replaced session did not stop within its budget; dropping it"
+                        );
+                    }
                     (DisconnectReason::Replaced, Some(arriving))
                 }
             }
@@ -3195,6 +3207,32 @@ async fn load_trust_off_task(storage: &Arc<dyn SecureStorage>) -> Result<TrustSt
         Ok(Err(error)) => Err(error.to_string()),
         Err(error) => Err(format!("trust store read did not complete: {error}")),
     }
+}
+
+/// How long a replaced session's loop gets to notice its kill switch before
+/// it is dropped where it stands.
+///
+/// The loop sees the kill only between frames; if it is inside a write to
+/// the half-open socket that write's own deadline could hold it for most of
+/// the keepalive timeout. Dropping it closes the socket, and the ordinary
+/// teardown — held input released — runs either way, so the old session
+/// is gone, and the new one adopted, within this budget of the reconnect
+/// authenticating.
+const REPLACE_TEARDOWN_BUDGET: Duration = Duration::from_secs(2);
+
+/// End a session being replaced: fire its kill switch and give its loop
+/// `budget` to finish. `false` if it had to be abandoned instead; the
+/// caller runs the full teardown in both cases.
+async fn end_replaced_session<F>(
+    run: std::pin::Pin<&mut F>,
+    kill: &watch::Sender<bool>,
+    budget: Duration,
+) -> bool
+where
+    F: std::future::Future<Output = DisconnectReason>,
+{
+    let _ = kill.send(true);
+    tokio::time::timeout(budget, run).await.is_ok()
 }
 
 /// The inbound role's way to get one authenticated session, shared by the
@@ -5431,5 +5469,34 @@ mod tests {
         rig.assert_quiet().await;
         assert_eq!(rig.live_sessions(), vec![held]);
         rig.task.abort();
+    }
+
+    /// A replaced session stuck inside a write to its dead socket never
+    /// hears its kill switch; it is abandoned once the budget is spent, so
+    /// the caller's teardown — held input released — is never held up by
+    /// it for longer than that.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_session_stuck_mid_write_is_abandoned_within_its_budget() {
+        use super::{DisconnectReason, REPLACE_TEARDOWN_BUDGET, end_replaced_session};
+
+        let (kill, _watching) = watch::channel(false);
+        let mut stuck = Box::pin(std::future::pending::<DisconnectReason>());
+        let started = tokio::time::Instant::now();
+        assert!(!end_replaced_session(stuck.as_mut(), &kill, REPLACE_TEARDOWN_BUDGET).await);
+        assert_eq!(started.elapsed(), REPLACE_TEARDOWN_BUDGET);
+        assert!(*kill.borrow(), "the kill switch was never fired");
+    }
+
+    /// The ordinary case: the loop hears the kill and finishes in time.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_session_that_hears_its_kill_ends_cleanly() {
+        use super::{DisconnectReason, REPLACE_TEARDOWN_BUDGET, end_replaced_session};
+
+        let (kill, mut watching) = watch::channel(false);
+        let mut run = Box::pin(async move {
+            let _ = watching.changed().await;
+            DisconnectReason::ShutdownRequested
+        });
+        assert!(end_replaced_session(run.as_mut(), &kill, REPLACE_TEARDOWN_BUDGET).await);
     }
 }
