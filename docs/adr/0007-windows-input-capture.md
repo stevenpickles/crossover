@@ -229,11 +229,18 @@ Three ways out were weighed:
   injection is refused (UIPI, with an elevated window in front), the key
   is marked untrusted and not seeded until the OS reports it up again,
   degrading to the unseeded behaviour rather than to a spurious
-  hand-back.
+  hand-back. Refusal is judged by a short `SendInput` count *or* the key
+  still reading down afterwards, since UIPI can block injection while
+  `SendInput` reports success. A refused repair still leaves Win
+  logically down on the controller until the user taps it there; the
+  warning in the log is the only signal. The mark clears when the OS
+  reports the key up at the next install, or when the hook passes a
+  real Win event through to the OS.
 
-The same staleness applies in principle to any key held when capture
-starts and released during it (Shift, Control); that predates this
-addendum and is not addressed here.
+The same OS-state staleness applies to Shift, Control, and Alt held
+when capture starts and released during it: the release is swallowed,
+so the controller keeps them logically down after control returns. That
+predates this addendum and is a follow-up, not addressed here.
 
 One consequence to watch: with the L dropped, the peer sees Win pressed
 and later released (by the hand-back's `ReleaseAllInput`) with nothing
