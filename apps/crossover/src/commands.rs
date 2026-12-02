@@ -1317,7 +1317,9 @@ pub async fn run(
 
     // System resume, for both roles (docs/ARCHITECTURE.md §5.3); the
     // subscription lives as long as the run.
-    let (resume, _resume_subscription) = watch_for_resumes();
+    // Every suspend also releases input; the sessions end themselves on
+    // the same signal.
+    let (resume, _resume_subscription) = watch_for_resumes(&control_events);
 
     // Outbound role: supervised session with automatic reconnect.
     let (handle, events) = start_outbound(
@@ -1428,6 +1430,33 @@ async fn release_on_session_end(
     tokio::time::sleep(SESSION_END_RELEASE_FLUSH).await;
 }
 
+/// Each time the system announces a suspend: end whichever control
+/// relationship exists through the ordinary release path — a controller
+/// sends the peer `ReleaseAllInput`, a controlled machine releases what it
+/// injected and hands the cursor back — so the release is queued while every
+/// session spends `SUSPEND_RELEASE_FLUSH` flushing before it closes
+/// (feature/193). Unlike a Windows session end the run carries on: the
+/// resume reconnects.
+///
+/// Never waits on a full control queue — the OS is not waiting for this —
+/// and never returns (it is spawned for the life of the run). A release
+/// that cannot be queued is covered by the close itself: the peer releases
+/// everything when the session drops.
+async fn release_on_suspend(
+    mut watch: crossover_core::ResumeWatch,
+    control_events: mpsc::Sender<InputControlEvent>,
+) {
+    loop {
+        watch.suspending().await;
+        if control_events
+            .try_send(InputControlEvent::ReleaseControl)
+            .is_err()
+        {
+            tracing::warn!("could not queue the suspend release; the peer releases on disconnect");
+        }
+    }
+}
+
 /// End-of-run teardown: signal the outbound supervisor to stop, land the
 /// two files this run owns, account for sessions still live at shutdown,
 /// and print the execution metrics summary.
@@ -1528,12 +1557,16 @@ fn print_execution_metrics(metrics: &Metrics) {
     report.log(false);
 }
 
-/// A resume notifier subscribed to the platform's resume notifications,
-/// for the life of the returned subscription.
+/// A resume notifier subscribed to the platform's resume and suspend
+/// notifications, for the life of the returned subscription, with the task
+/// that releases input on each suspend ([`release_on_suspend`]) running
+/// beside it.
 ///
 /// A refusal is logged, never fatal: without it a wake is still recovered
 /// from, at keepalive speed rather than at once.
-fn watch_for_resumes() -> (
+fn watch_for_resumes(
+    control_events: &mpsc::Sender<InputControlEvent>,
+) -> (
     ResumeNotifier,
     Option<Box<dyn crossover_platform::ResumeSubscription>>,
 ) {
@@ -1541,6 +1574,7 @@ fn watch_for_resumes() -> (
     // The wake's log line, written here on the runtime rather than on the
     // power manager's thread, where a blocking writer would stall the OS.
     tokio::spawn(crossover_core::log_resumes(resume.watch()));
+    tokio::spawn(release_on_suspend(resume.watch(), control_events.clone()));
     let subscription = match resume.attach(&*crate::storage::open_resume_source()) {
         Ok(subscription) => Some(subscription),
         Err(error) => {
@@ -3600,6 +3634,45 @@ mod tests {
             Ok(crossover_core::InputControlEvent::ReleaseControl)
         ));
         assert!(received.try_recv().is_err(), "exactly one release");
+    }
+
+    /// Every suspend (feature/193) ends control through the ordinary release
+    /// path, once per announcement, and a full control queue neither blocks
+    /// the task nor stops it hearing the next suspend.
+    #[tokio::test(start_paused = true)]
+    async fn each_suspend_releases_control_once_without_waiting_on_the_queue() {
+        let notifier = crossover_core::ResumeNotifier::new();
+        let (events, mut received) = tokio::sync::mpsc::channel(1);
+        let task = super::release_on_suspend(notifier.watch(), events.clone());
+        tokio::pin!(task);
+        let quiet = std::time::Duration::from_secs(1);
+
+        notifier.notify_suspend();
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crossover_core::InputControlEvent::ReleaseControl)
+        ));
+        assert!(received.try_recv().is_err(), "exactly one release");
+
+        // A resume releases nothing.
+        notifier.notify();
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(received.try_recv().is_err());
+
+        // Queue full: the release is dropped, the task carries on.
+        events
+            .try_send(crossover_core::InputControlEvent::RequestControl)
+            .unwrap();
+        notifier.notify_suspend();
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        let _ = received.try_recv();
+        notifier.notify_suspend();
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crossover_core::InputControlEvent::ReleaseControl)
+        ));
     }
 
     /// A full control queue cannot hold the session end up: the release is
