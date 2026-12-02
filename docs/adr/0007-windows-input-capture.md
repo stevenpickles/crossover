@@ -107,7 +107,7 @@ that composes with the hook pipeline. Specifics:
   machine whatever the hook returns, and Ctrl+Alt+Del (the secure
   attention sequence) is likewise out of a hook's reach. The local
   action cannot be prevented; what Crossover controls is what it
-  *forwards*. See the 2026-12-02 addendum.
+  *forwards*. See the 2026-12-01 addendum.
 - **Exclusive-input applications (R-6).** Games using raw input in
   exclusive mode may not honour suppression. Out of scope for Phase 3;
   the limitation is documented.
@@ -149,9 +149,9 @@ that composes with the hook pipeline. Specifics:
   precedented by the clipboard listener; the two threads stay separate
   so a stall in one cannot starve the other.
 
-## Addendum (2026-12-02): Win+L is not forwarded
+## Addendum (2026-12-01): Win+L is not forwarded, and hands control back
 
-Found on hardware (2026-12-01): with the controller driving the peer,
+Found on hardware the same day: with the controller driving the peer,
 pressing Win+L on the controller locked the **controller** — Windows
 acts on that chord beneath every low-level hook, so suppression cannot
 stop it — but the keyboard hook still reported the L press, and it was
@@ -165,15 +165,34 @@ above requires.
 
 Since Win+L always locks the local machine, forwarding the L is never
 what the user meant. **While capturing, the keyboard hook drops an L
-press made with either Windows key held**, along with that press's
-auto-repeats and its release, so the peer never sees half of the pair (a
-press without its release is a stuck key). The Windows keys themselves
-are still forwarded. The release usually never reaches the hook — the
-lock moves to the secure desktop and capture tears down — so the
-"L dropped" state is cleared on every install and teardown. The rule is
-Windows knowledge, so it lives in `crossover-platform-windows`
-(`reserved_chord`), as a pure function the hook calls with a few
-comparisons (R-2); core is unchanged.
+press made from up with either Windows key held**, along with that
+press's auto-repeats and its release, so the peer never sees half of the
+pair (a press without its release is a stuck key). The L key is tracked
+as up, down-and-forwarded, or down-and-dropped, and every repeat and the
+release go the way the press went: an L already held and forwarded when
+Win goes down keeps forwarding through its release. The Windows keys
+themselves are still forwarded, and their state is seeded from the live
+key state when capture starts, so a Win held from before capture still
+makes the next L the lock chord.
+
+**Dropping that press also hands control back**, through the same flag
+the both-Control escape sets and the driver already polls. The machine
+is locking, so the user is leaving it; and without the hand-back,
+capture could outlive the lock — the watchdog notices hook loss only
+from mouse motion, so a keyboard-only unlock leaves capture installed —
+with the Win and L releases, made on the secure desktop where hooks do
+not run, never seen: every later L would be dropped and Win would stay
+held on the peer. The hand-back stops capture, sends `ReleaseAllInput`
+(which releases the forwarded Win on the peer), and tears down, which
+clears the chord state by construction rather than by hoping capture
+loss is detected.
+
+The rule is Windows knowledge, so it lives in
+`crossover-platform-windows` (`reserved_chord`), as a pure function the
+hook calls with a few comparisons (R-2); core is unchanged. If locking
+is disabled by policy (`DisableLockWorkstation`), Win+L does nothing
+locally, but the L is still dropped and control still handed back: the
+chord is not forwarded either way.
 
 Deliberately **only Win+L**. Every other Win+key shortcut is an ordinary
 shell hotkey the hook does suppress, so it is forwarded and acts on the
@@ -184,7 +203,7 @@ raise the secure attention sequence), so it stays a documented
 limitation rather than a guessed rule.
 
 One consequence to watch: with the L dropped, the peer sees Win pressed
-and later released (by `ReleaseAllInput` on capture loss) with nothing
+and later released (by the hand-back's `ReleaseAllInput`) with nothing
 between, which Windows may read as a Win tap and open the peer's Start
 menu. That is visible and harmless where a typed `l` silently edits a
 document, so it is accepted; the hardware check records whether it
