@@ -56,11 +56,12 @@ impl ResumeNotifier {
     /// Report one system resume to every watch.
     ///
     /// Synchronous and non-blocking, so it is safe to call straight from a
-    /// platform callback on an OS-owned thread. Logs the one line a reader
-    /// of a post-wake log needs — once per resume, however many sessions
-    /// then act on it.
+    /// platform callback on an OS-owned thread. Deliberately does **not**
+    /// log: a log writer may block (a file on a slow disk, a full pipe), and
+    /// stalling the power manager's thread is not this process's to do. The
+    /// line a post-wake log needs is written by [`log_resumes`] on the async
+    /// side instead.
     pub fn notify(&self) {
-        tracing::info!("system resumed; ending the suspect session and reconnecting now");
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
     }
 
@@ -125,6 +126,19 @@ impl ResumeWatch {
         if self.generation.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// The log line every wake earns, written from async code: once per resume
+/// this watch sees (resumes that land together coalesce into one line, as
+/// they coalesce into one action), however many sessions then act on it.
+///
+/// Runs until every notifier is gone; spawn it with its own
+/// [`ResumeNotifier::watch`].
+pub async fn log_resumes(mut watch: ResumeWatch) {
+    loop {
+        watch.resumed().await;
+        tracing::info!("system resumed; ending the suspect session and reconnecting now");
     }
 }
 
@@ -205,6 +219,30 @@ mod tests {
         assert!(!source.is_subscribed());
         source.resume();
         assert!(!fires(&mut watch).await);
+    }
+
+    /// The callback thread never logs; the async side writes one line per
+    /// wake, with resumes that land together coalesced into one.
+    #[test]
+    fn the_wake_is_logged_once_and_never_on_the_callback_thread() {
+        let notifier = ResumeNotifier::new();
+        let on_callback = crate::testing::captured(|| notifier.notify());
+        assert!(on_callback.is_empty(), "{on_callback}");
+
+        let output = crate::testing::captured(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let watch = notifier.watch();
+                notifier.notify();
+                notifier.notify();
+                let _ = timeout(QUIET, super::log_resumes(watch)).await;
+            });
+        });
+        assert_eq!(output.matches("system resumed;").count(), 1, "{output}");
     }
 
     #[test]

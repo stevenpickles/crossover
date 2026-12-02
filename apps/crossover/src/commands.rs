@@ -1483,6 +1483,9 @@ fn watch_for_resumes() -> (
     Option<Box<dyn crossover_platform::ResumeSubscription>>,
 ) {
     let resume = ResumeNotifier::new();
+    // The wake's log line, written here on the runtime rather than on the
+    // power manager's thread, where a blocking writer would stall the OS.
+    tokio::spawn(crossover_core::log_resumes(resume.watch()));
     let subscription = match resume.attach(&*crate::storage::open_resume_source()) {
         Ok(subscription) => Some(subscription),
         Err(error) => {
