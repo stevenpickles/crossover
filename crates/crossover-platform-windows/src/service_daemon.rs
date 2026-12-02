@@ -29,23 +29,27 @@ use windows::Win32::Security::{
     TokenLinkedToken, TokenPrimary,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows::Win32::System::RemoteDesktop::{
+    WTSGetActiveConsoleSessionId, WTSQueryUserToken, WTSSESSION_NOTIFICATION,
+};
 use windows::Win32::System::Services::{
-    RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
-    SERVICE_ACCEPT_STOP, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+    RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_SESSIONCHANGE,
+    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_PRESHUTDOWN,
+    SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING,
+    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+    StartServiceCtrlDispatcherW,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetExitCodeProcess,
     INFINITE, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForMultipleObjects,
     WaitForSingleObject,
 };
+use windows::Win32::UI::WindowsAndMessaging::{WTS_SESSION_LOGOFF, WTS_SESSION_LOGON};
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::worker_supervisor::{
-    WorkerAction, WorkerExit, WorkerSupervisor, WorkerSupervisorConfig,
+    SessionEvent, StopReason, WorkerAction, WorkerExit, WorkerSupervisor, WorkerSupervisorConfig,
 };
 
 /// Service key name; must match what [`crate::service::WindowsServiceManager`]
@@ -62,6 +66,20 @@ const STILL_ACTIVE: u32 = 259;
 /// How long to wait for a terminated worker to actually exit before moving on.
 const TERMINATE_WAIT_MS: u32 = 5_000;
 
+/// The wait hint reported with `SERVICE_STOP_PENDING`: the longest a stop can
+/// take — the shutdown grace for the worker to exit by itself, then the
+/// bounded wait after terminating it — with margin. It stays inside the SCM's
+/// preshutdown timeout, so a shutdown is never held up waiting on this
+/// service.
+const STOP_WAIT_HINT_MS: u32 = 10_000;
+
+/// Session notifications held between two passes of the supervision loop.
+/// They arrive one per logon/logoff, so a handful is the realistic most; the
+/// bound only keeps a burst from growing the mailbox without limit. One that
+/// does not fit is dropped, and the re-probe that follows every notification
+/// still sees the session's state.
+const MAX_PENDING_SESSION_EVENTS: usize = 16;
+
 // The SCM invokes the service-main and control-handler as C callbacks with no
 // way to pass a Rust context, so the handler thread and the supervision thread
 // communicate through these process-globals: the status handle (to report
@@ -71,13 +89,17 @@ static STATUS_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static WAKE_EVENT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static PENDING: Mutex<Pending> = Mutex::new(Pending::new());
 
-/// Which SCM control asked the service to stop — carried only so the
-/// supervision log can say which (a normal `SC stop`/uninstall versus the
-/// machine shutting down), never used for branching: both are handled
-/// identically otherwise.
+/// Which SCM control asked the service to stop. A plain stop (`sc stop`,
+/// uninstall) and the machine going down are handled differently: at
+/// shutdown nothing may be relaunched and the worker is given time to exit on
+/// its own (`StopReason::SystemShutdown`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopControl {
     Stop,
+    /// `SERVICE_CONTROL_PRESHUTDOWN`: the earliest word of a shutdown or
+    /// restart the SCM gives a service that asks for it.
+    Preshutdown,
+    /// `SERVICE_CONTROL_SHUTDOWN`: sent only if preshutdown was not handled.
     Shutdown,
 }
 
@@ -85,6 +107,9 @@ enum StopControl {
 struct Pending {
     stop: Option<StopControl>,
     session_changed: bool,
+    /// Logon/logoff notifications in arrival order, bounded by
+    /// [`MAX_PENDING_SESSION_EVENTS`].
+    session_events: Vec<SessionEvent>,
 }
 
 impl Pending {
@@ -92,7 +117,36 @@ impl Pending {
         Self {
             stop: None,
             session_changed: false,
+            session_events: Vec::new(),
         }
+    }
+
+    /// Record a stop request. A shutdown is never downgraded by a later
+    /// plain stop: it decides how the worker is stopped.
+    fn note_stop(&mut self, control: StopControl) {
+        if !matches!(
+            self.stop,
+            Some(StopControl::Preshutdown | StopControl::Shutdown)
+        ) {
+            self.stop = Some(control);
+        }
+    }
+
+    fn note_session_event(&mut self, event: SessionEvent) {
+        if self.session_events.len() < MAX_PENDING_SESSION_EVENTS {
+            self.session_events.push(event);
+        }
+    }
+}
+
+/// The lifecycle meaning of a `SERVICE_CONTROL_SESSIONCHANGE` notification:
+/// a logon or logoff, naming its session. Every other kind (connect,
+/// disconnect, lock, ...) is `None` — the loop answers those by re-probing.
+fn session_event(event_type: u32, session: u32) -> Option<SessionEvent> {
+    match event_type {
+        WTS_SESSION_LOGON => Some(SessionEvent::Logon(session)),
+        WTS_SESSION_LOGOFF => Some(SessionEvent::Logoff(session)),
+        _ => None,
     }
 }
 
@@ -157,9 +211,17 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     WAKE_EVENT.store(wake.0, Ordering::SeqCst);
 
     set_status(SERVICE_START_PENDING, 0, 0);
+    // PRESHUTDOWN, not only SHUTDOWN: preshutdown is the early notice, and
+    // the point of taking it is to stop supervising — so nothing is relaunched
+    // into a session the restart is tearing down (feature/187) — and to give
+    // the worker time to release input before it is stopped. SHUTDOWN stays
+    // accepted as the fallback the SCM uses if preshutdown is not delivered.
     set_status(
         SERVICE_RUNNING,
-        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SESSIONCHANGE | SERVICE_ACCEPT_SHUTDOWN,
+        SERVICE_ACCEPT_STOP
+            | SERVICE_ACCEPT_SESSIONCHANGE
+            | SERVICE_ACCEPT_SHUTDOWN
+            | SERVICE_ACCEPT_PRESHUTDOWN,
         0,
     );
 
@@ -180,22 +242,35 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
 /// intent and wakes the supervision loop rather than doing work itself.
 unsafe extern "system" fn handler_ex(
     control: u32,
-    _event_type: u32,
-    _event_data: *mut c_void,
+    event_type: u32,
+    event_data: *mut c_void,
     _context: *mut c_void,
 ) -> u32 {
-    if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
-        lock_pending().stop = Some(if control == SERVICE_CONTROL_SHUTDOWN {
-            StopControl::Shutdown
-        } else {
-            StopControl::Stop
-        });
+    let stop = match control {
+        SERVICE_CONTROL_STOP => Some(StopControl::Stop),
+        SERVICE_CONTROL_PRESHUTDOWN => Some(StopControl::Preshutdown),
+        SERVICE_CONTROL_SHUTDOWN => Some(StopControl::Shutdown),
+        _ => None,
+    };
+    if let Some(stop) = stop {
+        lock_pending().note_stop(stop);
         set_status(SERVICE_STOP_PENDING, 0, 0);
         signal_wake();
     } else if control == SERVICE_CONTROL_SESSIONCHANGE {
-        // The loop re-queries the active session on wake, so the specific
-        // logon/logoff/connect event type does not need decoding here.
-        lock_pending().session_changed = true;
+        // The loop re-queries the active session on wake. A logon or logoff
+        // is also passed on by name: a session mid-logoff can still answer
+        // the probe, and only the notification says it is going away.
+        let notification = event_data.cast::<WTSSESSION_NOTIFICATION>().cast_const();
+        // SAFETY: for SERVICE_CONTROL_SESSIONCHANGE the SCM passes a pointer
+        // to a WTSSESSION_NOTIFICATION, valid for the duration of this call;
+        // it is checked for null and read once, by value, here.
+        let session = (!notification.is_null()).then(|| unsafe { (*notification).dwSessionId });
+        let mut pending = lock_pending();
+        if let Some(event) = session.and_then(|session| session_event(event_type, session)) {
+            pending.note_session_event(event);
+        }
+        pending.session_changed = true;
+        drop(pending);
         signal_wake();
     }
     0 // NO_ERROR
@@ -232,9 +307,11 @@ fn supervise() {
                     }
                 },
                 WorkerAction::StopWorker(reason) => {
-                    tracing::info!(?reason, "stopping worker");
+                    let grace_ms = supervisor.exit_grace_ms(reason);
+                    tracing::info!(?reason, grace_ms, "stopping worker");
                     if let Some(handle) = child.take() {
-                        stop_child(&handle);
+                        let code = stop_child(&handle, grace_ms);
+                        log_stopped_worker(reason, code);
                     }
                     supervisor.note_worker_exited(WorkerExit::Clean, now_ms());
                 }
@@ -255,16 +332,29 @@ fn supervise() {
         wait_for_event(child.as_ref(), timeout_ms);
 
         // Process controls the handler recorded.
-        let (stop, session_changed) = {
+        let (stop, session_changed, session_events) = {
             let mut pending = lock_pending();
-            let controls = (pending.stop.take(), pending.session_changed);
+            let controls = (
+                pending.stop.take(),
+                pending.session_changed,
+                std::mem::take(&mut pending.session_events),
+            );
             pending.session_changed = false;
             controls
         };
         reset_wake();
         if let Some(control) = stop {
             tracing::info!(?control, "service stop requested");
-            supervisor.request_stop();
+            match control {
+                StopControl::Stop => supervisor.request_stop(),
+                StopControl::Preshutdown | StopControl::Shutdown => {
+                    supervisor.request_system_shutdown();
+                }
+            }
+        }
+        for event in session_events {
+            tracing::info!(?event, "session lifecycle notified");
+            supervisor.note_session_event(event);
         }
         if session_changed {
             let session = probe_active_session();
@@ -461,13 +551,39 @@ fn worker_command_line(worker_exe: &Path) -> Vec<u16> {
     line
 }
 
-/// Terminate the worker and wait (bounded) for it to exit.
-fn stop_child(child: &Handle) {
-    // SAFETY: `child.0` is a live process handle with terminate/synchronize
-    // rights (CreateProcessAsUser grants full access to the returned handle).
-    unsafe {
-        let _ = TerminateProcess(child.0, 1);
-        let _ = WaitForSingleObject(child.0, TERMINATE_WAIT_MS);
+/// Stop the worker: give it up to `grace_ms` to exit by itself (zero: no
+/// wait), then terminate it and wait (bounded) for it to go. Returns its exit
+/// code if it has one by then.
+fn stop_child(child: &Handle, grace_ms: u64) -> Option<u32> {
+    if grace_ms > 0 {
+        let grace = u32::try_from(grace_ms)
+            .unwrap_or(u32::MAX)
+            .min(STOP_WAIT_HINT_MS);
+        // SAFETY: `child.0` is a live process handle with synchronize rights
+        // (CreateProcessAsUser grants full access to the returned handle).
+        unsafe {
+            let _ = WaitForSingleObject(child.0, grace);
+        }
+    }
+    if child_exit_code(child).is_none() {
+        // SAFETY: as above; terminate rights come with the same full access.
+        unsafe {
+            let _ = TerminateProcess(child.0, 1);
+            let _ = WaitForSingleObject(child.0, TERMINATE_WAIT_MS);
+        }
+    }
+    child_exit_code(child)
+}
+
+/// Record how a worker the service stopped actually ended. At shutdown the
+/// worker usually exits by itself inside the grace (exit code 0, input
+/// released); exit code 1 is the service's own `TerminateProcess`.
+fn log_stopped_worker(reason: StopReason, code: Option<u32>) {
+    if let Some(code) = code {
+        let exit_code_hex = format!("{code:#010x}");
+        tracing::info!(?reason, exit_code = code, %exit_code_hex, "stopped worker exited");
+    } else {
+        tracing::warn!(?reason, "stopped worker had not exited after termination");
     }
 }
 
@@ -538,7 +654,13 @@ fn set_status(
         dwWin32ExitCode: exit_code,
         dwServiceSpecificExitCode: 0,
         dwCheckPoint: 0,
-        dwWaitHint: 0,
+        // Only a pending state carries a hint; a stop can wait out the
+        // shutdown grace, so the SCM is told how long that may take.
+        dwWaitHint: if state == SERVICE_STOP_PENDING {
+            STOP_WAIT_HINT_MS
+        } else {
+            0
+        },
     };
     // SAFETY: `handle` is the live status handle from RegisterServiceCtrlHandlerEx;
     // `status` is a valid, fully-initialized SERVICE_STATUS.
@@ -591,10 +713,51 @@ impl Drop for EnvBlock {
 
 #[cfg(test)]
 mod tests {
-    use super::wants_linked_token;
+    use super::{
+        MAX_PENDING_SESSION_EVENTS, Pending, StopControl, session_event, wants_linked_token,
+    };
+    use crate::worker_supervisor::SessionEvent;
     use windows::Win32::Security::{
         TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WTS_CONSOLE_CONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
+    };
+
+    #[test]
+    fn only_logon_and_logoff_carry_lifecycle_meaning() {
+        assert_eq!(
+            session_event(WTS_SESSION_LOGON, 3),
+            Some(SessionEvent::Logon(3))
+        );
+        assert_eq!(
+            session_event(WTS_SESSION_LOGOFF, 3),
+            Some(SessionEvent::Logoff(3))
+        );
+        assert_eq!(session_event(WTS_CONSOLE_CONNECT, 3), None);
+        assert_eq!(session_event(WTS_SESSION_LOCK, 3), None);
+    }
+
+    #[test]
+    fn a_shutdown_is_never_downgraded_to_a_plain_stop() {
+        let mut pending = Pending::new();
+        pending.note_stop(StopControl::Stop);
+        pending.note_stop(StopControl::Preshutdown);
+        pending.note_stop(StopControl::Stop);
+        assert_eq!(pending.stop, Some(StopControl::Preshutdown));
+        pending.note_stop(StopControl::Shutdown);
+        assert_eq!(pending.stop, Some(StopControl::Preshutdown));
+    }
+
+    #[test]
+    fn pending_session_events_are_bounded_and_ordered() {
+        let mut pending = Pending::new();
+        for session in 0..u32::try_from(MAX_PENDING_SESSION_EVENTS * 2).unwrap_or(u32::MAX) {
+            pending.note_session_event(SessionEvent::Logoff(session));
+        }
+        assert_eq!(pending.session_events.len(), MAX_PENDING_SESSION_EVENTS);
+        assert_eq!(pending.session_events[0], SessionEvent::Logoff(0));
+    }
 
     #[test]
     fn only_a_filtered_token_has_a_full_linked_token_to_launch_with() {
