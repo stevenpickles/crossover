@@ -45,6 +45,27 @@
 //! made on the secure desktop where hooks do not run, and keep dropping
 //! every later L while Win stayed held on the peer.
 //!
+//! # A Windows key held before capture starts
+//!
+//! The hook never sees a press made before it was installed, so `capture`
+//! seeds the Windows-key flags from the OS key state at install
+//! ([`seed_win`]). That state is only as good as what the OS was shown,
+//! and a key event a low-level hook swallows never reaches it: a Win held
+//! when capture starts and released *during* capture leaves the OS
+//! believing Win is still down. Left alone, that would be a stuck Win on
+//! this machine after control returns, and every later install would seed
+//! it as held and hand control back on the first plain L.
+//!
+//! So the release of a *seeded* Win — one whose press the OS saw — is
+//! repaired on this machine ([`seeded_win_release`]): it is still
+//! swallowed and forwarded like any key, and `capture` then injects a
+//! matching release, preceded by an unassigned "mask" key so the OS does
+//! not read a lone Win down/up as a tap and open this machine's Start
+//! menu. If that injection is refused (UIPI), the OS state stays wrong, so
+//! the key is marked untrusted and the next install does not seed from it
+//! until the OS reports it up again — degrading to the unseeded behaviour
+//! rather than a spurious hand-back.
+//!
 //! **Deliberately not Windows-gated**, for [`crate::edid`]'s reason: the
 //! decision is pure (virtual-key codes in, a verdict out) and is unit-tested
 //! on every CI OS, though only the Windows hook calls it. It is a handful of
@@ -141,6 +162,43 @@ pub fn reserved_chord_verdict(vk: u32, pressed: bool, win_held: bool, l_key: LKe
     }
 }
 
+/// How `capture` seeds one Windows key's flag at install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WinSeed {
+    /// Whether the key counts as held — and, being held with a press the
+    /// OS saw, whether its release must be repaired ([`seeded_win_release`]).
+    pub held: bool,
+    /// The key's new "OS state untrusted" mark, kept across captures.
+    pub untrusted: bool,
+}
+
+/// Seed one Windows key from the OS's report of it (`os_down`), given
+/// whether an earlier repair of that key failed (`untrusted`; see the
+/// module). The OS reporting the key up is always believed, and clears the
+/// mark; it reporting the key down is believed only when not marked.
+#[must_use]
+pub fn seed_win(os_down: bool, untrusted: bool) -> WinSeed {
+    WinSeed {
+        held: os_down && !untrusted,
+        untrusted: os_down && untrusted,
+    }
+}
+
+/// What the hook does about one swallowed event of a Windows key, given
+/// whether that key is still *seeded* — held since before capture, its
+/// press seen by the OS. Returns `(repair, seeded)`: `repair` is true
+/// exactly for the first release of a seeded key, which the OS must be
+/// shown (see the module); auto-repeat presses of the held key change
+/// nothing, and once released the key is an ordinary captured key.
+#[must_use]
+pub fn seeded_win_release(seeded: bool, pressed: bool) -> (bool, bool) {
+    if seeded && !pressed {
+        (true, false)
+    } else {
+        (false, seeded)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,16 +225,39 @@ mod tests {
         run(events).0
     }
 
-    /// Every forwarded L press is matched by a forwarded L release, in
-    /// order — the property whose violation is a stuck key on the peer.
-    fn l_balanced(sent: &[(u32, bool)]) -> bool {
-        let mut held = false;
-        for &(vk, pressed) in sent {
-            if vk == VK_L {
-                held = pressed;
+    /// Run `steps` — physical `(vk, pressed)` transitions of L and the two
+    /// Windows keys — through the rule as the hook would, checking after
+    /// *every* step that the peer never holds L while it is physically up
+    /// (a stuck key) and that the peer receives an L press only while L is
+    /// physically down. Returns the forwarded stream and the hand-back
+    /// count.
+    fn run_checked(steps: &[(u32, bool)]) -> (Vec<(u32, bool)>, usize) {
+        let (mut lwin, mut rwin, mut phys_l, mut peer_l) = (false, false, false, false);
+        let mut l_key = LKey::Up;
+        let mut out = Vec::new();
+        let mut hand_backs = 0;
+        for &(vk, pressed) in steps {
+            match vk {
+                VK_LWIN => lwin = pressed,
+                VK_RWIN => rwin = pressed,
+                _ => phys_l = pressed,
             }
+            let verdict = reserved_chord_verdict(vk, pressed, lwin || rwin, l_key);
+            l_key = verdict.l_key;
+            hand_backs += usize::from(verdict.hand_back);
+            if verdict.forward {
+                if vk == VK_L {
+                    assert!(!pressed || phys_l, "{steps:?}: L press forwarded while up");
+                    peer_l = pressed;
+                }
+                out.push((vk, pressed));
+            }
+            assert!(
+                !peer_l || phys_l,
+                "{steps:?}: peer holds L while it is physically up (forwarded {out:?})"
+            );
         }
-        !held
+        (out, hand_backs)
     }
 
     #[test]
@@ -259,13 +340,14 @@ mod tests {
         // Win down, L auto-repeats with Win held, L up. Treating the repeat
         // as a fresh Win+L would drop it *and the release*, leaving the
         // forwarded press held on the peer.
-        let (sent, hand_backs) = run(&[
-            (VK_L, true, false),
-            (VK_LWIN, true, true),
-            (VK_L, true, true),
-            (VK_L, true, true),
-            (VK_L, false, true),
-            (VK_LWIN, false, false),
+        // run_checked also asserts the peer never holds L once it is up.
+        let (sent, hand_backs) = run_checked(&[
+            (VK_L, true),
+            (VK_LWIN, true),
+            (VK_L, true),
+            (VK_L, true),
+            (VK_L, false),
+            (VK_LWIN, false),
         ]);
         assert_eq!(
             sent,
@@ -278,7 +360,6 @@ mod tests {
                 (VK_LWIN, false),
             ]
         );
-        assert!(l_balanced(&sent));
         assert_eq!(hand_backs, 0);
     }
 
@@ -294,39 +375,99 @@ mod tests {
     }
 
     #[test]
-    fn every_l_sequence_stays_balanced() {
-        // Exhaustive over every sequence of up to six L/Win transitions:
-        // whatever the interleaving, a forwarded L press is always
-        // followed by a forwarded L release once L is physically up.
-        let steps: [(u32, bool); 4] = [
+    fn every_l_sequence_stays_balanced_and_hands_back_once_per_chord() {
+        // Exhaustive over every sequence of up to six transitions of L and
+        // both Windows keys (presses while held are auto-repeats): at every
+        // step the peer never holds L while it is physically up, and there
+        // is exactly one hand-back per fresh L press made with a Win held.
+        let alphabet: [(u32, bool); 6] = [
             (VK_L, true),
             (VK_L, false),
             (VK_LWIN, true),
             (VK_LWIN, false),
+            (VK_RWIN, true),
+            (VK_RWIN, false),
         ];
         for len in 1..=6u32 {
-            for code in 0..4usize.pow(len) {
-                let mut win = false;
-                let mut l_down = false;
-                let mut events = Vec::new();
+            for code in 0..6usize.pow(len) {
+                let mut steps = Vec::new();
                 let mut c = code;
                 for _ in 0..len {
-                    let (vk, pressed) = steps[c % 4];
-                    c /= 4;
-                    if vk == VK_LWIN {
-                        win = pressed;
-                    } else {
-                        l_down = pressed;
+                    steps.push(alphabet[c % 6]);
+                    c /= 6;
+                }
+                // Physically, a fresh Win+L is an L press from up with
+                // either Win down.
+                let (mut lwin, mut rwin, mut phys_l) = (false, false, false);
+                let mut chords = 0;
+                for &(vk, pressed) in &steps {
+                    match vk {
+                        VK_LWIN => lwin = pressed,
+                        VK_RWIN => rwin = pressed,
+                        _ => {
+                            chords += usize::from(pressed && !phys_l && (lwin || rwin));
+                            phys_l = pressed;
+                        }
                     }
-                    events.push((vk, pressed, win));
                 }
-                if l_down {
-                    events.push((VK_L, false, win)); // let L go at the end
+                if phys_l {
+                    steps.push((VK_L, false)); // let L go at the end
                 }
-                let sent = forwarded(&events);
-                assert!(l_balanced(&sent), "{events:?} forwarded {sent:?}");
+                let (_, hand_backs) = run_checked(&steps);
+                assert_eq!(hand_backs, chords, "{steps:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_os_reporting_win_up_is_always_believed() {
+        for untrusted in [true, false] {
+            assert_eq!(
+                seed_win(false, untrusted),
+                WinSeed {
+                    held: false,
+                    untrusted: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_os_reporting_win_down_is_believed_unless_a_repair_failed() {
+        assert_eq!(
+            seed_win(true, false),
+            WinSeed {
+                held: true,
+                untrusted: false
+            }
+        );
+        // A failed repair leaves the OS reporting a released key as down:
+        // seeding it would drop the next plain L and hand control back.
+        assert_eq!(
+            seed_win(true, true),
+            WinSeed {
+                held: false,
+                untrusted: true
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_first_release_of_a_seeded_win_is_repaired() {
+        // Held since before capture: auto-repeats change nothing, the
+        // release is repaired once, and the key is ordinary afterwards.
+        let mut seeded = true;
+        let mut repairs = Vec::new();
+        for pressed in [true, true, false, true, false] {
+            let (repair, next) = seeded_win_release(seeded, pressed);
+            seeded = next;
+            repairs.push(repair);
+        }
+        assert_eq!(repairs, vec![false, false, true, false, false]);
+        // A Win the hook saw pressed (not seeded) is never repaired: the
+        // OS never saw its press either.
+        assert_eq!(seeded_win_release(false, false), (false, false));
+        assert_eq!(seeded_win_release(false, true), (false, false));
     }
 
     #[test]
