@@ -21,10 +21,12 @@
 //! removes a low-level hook whose callback overruns
 //! `LowLevelHooksTimeout` (~300 ms), so the mouse callback reads one
 //! field, touches two atomics, and returns. The keyboard callback (below)
-//! does a few atomics and comparisons and a bounded enqueue under a mutex
-//! that never contends — the hook runs on the pump thread, which is also
-//! the only thread that drains it — so it never waits; no allocation
-//! beyond the queue, no logging. Everything else (translation, the sink
+//! does a few atomics and comparisons, then one of three things: a bounded
+//! enqueue under a mutex that never contends (the hook runs on the pump
+//! thread, which is also the only thread that drains it, so it never
+//! waits) plus a wake post; a post asking the pump to repair a Windows
+//! key's OS state; or nothing. No allocation beyond the queue, no
+//! logging. Everything else (translation, the sink
 //! call, diagnostics) happens on the pump thread after the hook returns.
 //!
 //! **Hook loss is detected, and the response is to fail closed.** A
@@ -337,13 +339,23 @@ fn repair_win_releases() {
         // SAFETY: `inputs` is a live array of correctly initialised
         // keyboard INPUTs and `size` is INPUT's size, as SendInput requires.
         let accepted = unsafe { SendInput(&inputs, size) };
-        if accepted as usize != inputs.len() {
+        // A short count is one sign of refusal, but UIPI can block the
+        // injection while SendInput still reports it accepted, so also
+        // re-read the key. Injected input is processed asynchronously, so
+        // "still down" may be a race rather than a refusal; marking it
+        // untrusted then costs only one unseeded capture, since the next
+        // seeding clears the mark as soon as the OS reports the key up.
+        // SAFETY: GetAsyncKeyState has no preconditions.
+        let still_down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+        if accepted as usize != inputs.len() || still_down {
             untrusted.store(true, Ordering::Relaxed);
             tracing::warn!(
                 vk,
                 accepted,
-                "could not repair a Windows key released during capture; \
-                 not seeding it until the OS reports it up"
+                still_down,
+                "could not confirm the repair of a Windows key released during \
+                 capture; it may read as held on this machine until tapped, and \
+                 is not seeded until the OS reports it up"
             );
         }
     }
@@ -474,6 +486,13 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             });
             wake_pump(WM_APP_KEY_READY);
             return LRESULT(1); // suppress locally (the point of capture)
+        }
+        // Passed through: the OS sees this Win event itself, so its key
+        // state is true again and an earlier failed repair is moot.
+        if vk == VK_LWIN {
+            LWIN_UNTRUSTED.store(false, Ordering::Relaxed);
+        } else if vk == VK_RWIN {
+            RWIN_UNTRUSTED.store(false, Ordering::Relaxed);
         }
     }
     // SAFETY: forwarding exactly the arguments we received, as the hook
@@ -910,6 +929,10 @@ impl Pump {
         LEFT_CTRL_DOWN.store(false, Ordering::Relaxed);
         RIGHT_CTRL_DOWN.store(false, Ordering::Relaxed);
         reset_win_l_state();
+        // A repair whose wake was lost (the post failed) must not fire on
+        // a later, unrelated one.
+        REPAIR_LWIN.store(false, Ordering::Relaxed);
+        REPAIR_RWIN.store(false, Ordering::Relaxed);
         seed_win_state();
         ESCAPE_REQUESTED.store(false, Ordering::Relaxed);
         KEY_QUEUE
