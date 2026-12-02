@@ -22,6 +22,15 @@
 //! generation counter, so however many resumes arrive while a holder is
 //! busy, it holds one value and the holder sees "at least one resume since
 //! you last looked" — which is all a holder can act on anyway.
+//!
+//! **Suspend rides the same path** (feature/193). A machine put to sleep
+//! gives its peer no notice, so a controller whose peer slept kept its
+//! cursor parked on a dark screen until its own keepalive gave up 15 s later
+//! (hardware check 2026-12-01). [`ResumeNotifier::notify_suspend`] and
+//! [`ResumeWatch::suspending`] carry "the system is about to sleep" with the
+//! same shape and the same bound — a second generation counter — so every
+//! session holder can end its session cleanly while the network is still
+//! up, and the peer sees a close at once rather than a silence.
 
 use std::sync::Arc;
 
@@ -35,6 +44,7 @@ use crossover_platform::{ResumeSubscribeError, ResumeSubscription, SystemResumeS
 #[derive(Debug, Clone)]
 pub struct ResumeNotifier {
     generation: Arc<watch::Sender<u64>>,
+    suspends: Arc<watch::Sender<u64>>,
 }
 
 impl Default for ResumeNotifier {
@@ -44,12 +54,14 @@ impl Default for ResumeNotifier {
 }
 
 impl ResumeNotifier {
-    /// A notifier with no resumes yet.
+    /// A notifier with no resumes or suspends yet.
     #[must_use]
     pub fn new() -> Self {
         let (generation, _) = watch::channel(0);
+        let (suspends, _) = watch::channel(0);
         Self {
             generation: Arc::new(generation),
+            suspends: Arc::new(suspends),
         }
     }
 
@@ -65,7 +77,18 @@ impl ResumeNotifier {
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
     }
 
-    /// A watch that sees every resume notified from now on, and none before.
+    /// Report one imminent system suspend to every watch.
+    ///
+    /// The same rules as [`Self::notify`], and for a stronger reason: this
+    /// runs while the OS is waiting to put the machine to sleep, so it must
+    /// return at once. No allocation, no log, no lock anyone else holds for
+    /// long.
+    pub fn notify_suspend(&self) {
+        self.suspends.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// A watch that sees every resume (and suspend) notified from now on,
+    /// and none before.
     ///
     /// Each holder must take its own: a watch made *after* a resume must not
     /// mistake that resume for one that happened to it, or a session
@@ -74,29 +97,60 @@ impl ResumeNotifier {
     pub fn watch(&self) -> ResumeWatch {
         ResumeWatch {
             generation: self.generation.subscribe(),
+            suspends: self.suspends.subscribe(),
         }
     }
 
-    /// Subscribe this notifier to the platform's resume notifications.
+    /// Subscribe this notifier to the platform's resume and suspend
+    /// notifications.
     ///
-    /// The returned subscription must be kept alive for as long as resumes
-    /// should be heard; dropping it unsubscribes.
+    /// The returned subscription must be kept alive for as long as they
+    /// should be heard; dropping it unsubscribes from both.
+    ///
+    /// A refused *suspend* subscription is logged here and does not fail
+    /// the attach: resumes are still worth hearing on their own, and without
+    /// suspends the peer simply learns of a sleep by keepalive, as before.
     ///
     /// # Errors
     ///
-    /// [`ResumeSubscribeError`] if the platform refused. Never fatal to a
-    /// run — the keepalive still catches a dead session, only later — so the
-    /// caller logs it and carries on.
+    /// [`ResumeSubscribeError`] if the platform refused the resume
+    /// subscription. Never fatal to a run — the keepalive still catches a
+    /// dead session, only later — so the caller logs it and carries on.
     pub fn attach(
         &self,
         source: &dyn SystemResumeSource,
     ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
         let notifier = self.clone();
-        source.subscribe(Box::new(move || notifier.notify()))
+        let resume = source.subscribe(Box::new(move || notifier.notify()))?;
+        let notifier = self.clone();
+        let suspend = match source.subscribe_suspend(Box::new(move || notifier.notify_suspend())) {
+            Ok(suspend) => Some(suspend),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "not watching for system suspend; a peer will notice this machine \
+                     sleeping only when its keepalive times out"
+                );
+                None
+            }
+        };
+        Ok(Box::new(PowerSubscriptions {
+            _resume: resume,
+            _suspend: suspend,
+        }))
     }
 }
 
-/// One session holder's view of system resumes.
+/// Both platform subscriptions [`ResumeNotifier::attach`] makes, dropped
+/// together.
+struct PowerSubscriptions {
+    _resume: Box<dyn ResumeSubscription>,
+    _suspend: Option<Box<dyn ResumeSubscription>>,
+}
+
+impl ResumeSubscription for PowerSubscriptions {}
+
+/// One session holder's view of system resumes and suspends.
 ///
 /// Deliberately not `Clone`: a clone would inherit its original's idea of
 /// which resumes were already seen, which is exactly the trap
@@ -104,6 +158,7 @@ impl ResumeNotifier {
 #[derive(Debug)]
 pub struct ResumeWatch {
     generation: watch::Receiver<u64>,
+    suspends: watch::Receiver<u64>,
 }
 
 impl ResumeWatch {
@@ -127,6 +182,18 @@ impl ResumeWatch {
             std::future::pending::<()>().await;
         }
     }
+
+    /// Complete at the next imminent suspend this watch has not yet seen.
+    /// Pends forever once every notifier is gone.
+    ///
+    /// Cancel-safe, like [`Self::resumed`], and independent of it: seeing a
+    /// suspend does not consume the resume that follows, so a holder that
+    /// acts on the suspend still wakes promptly on the resume.
+    pub async fn suspending(&mut self) {
+        if self.suspends.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// The log line every wake earns, written from async code: once per resume
@@ -136,9 +203,36 @@ impl ResumeWatch {
 /// Returns once every notifier is gone, since no resume can follow — unlike
 /// [`ResumeWatch::resumed`], which pends then so it can sit in a `select!`
 /// without ending it. Spawn it with its own [`ResumeNotifier::watch`].
+///
+/// Suspends get their line here too, for the same reason: the power
+/// manager's thread is no place to write a log.
 pub async fn log_resumes(mut watch: ResumeWatch) {
-    while watch.generation.changed().await.is_ok() {
-        tracing::info!("system resumed; ending the suspect session and reconnecting now");
+    // Each channel is drained to its end on its own, so a resume reported
+    // just before the notifiers went away is still logged even if the
+    // suspend channel's closure is noticed first.
+    let (mut resumes_open, mut suspends_open) = (true, true);
+    while resumes_open || suspends_open {
+        tokio::select! {
+            changed = watch.generation.changed(), if resumes_open => {
+                if changed.is_err() {
+                    resumes_open = false;
+                } else {
+                    tracing::info!(
+                        "system resumed; ending the suspect session and reconnecting now"
+                    );
+                }
+            }
+            changed = watch.suspends.changed(), if suspends_open => {
+                if changed.is_err() {
+                    suspends_open = false;
+                } else {
+                    tracing::info!(
+                        "system suspending; releasing input and ending sessions so the peer \
+                         sees a clean close"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -256,6 +350,93 @@ mod tests {
         timeout(QUIET, super::log_resumes(watch))
             .await
             .expect("log_resumes outlived every notifier");
+    }
+
+    /// A suspend reaches every watch once, coalesces like a resume, and is
+    /// independent of resumes in both directions.
+    #[tokio::test(start_paused = true)]
+    async fn a_suspend_reaches_every_watch_once_and_leaves_resumes_alone() {
+        let notifier = ResumeNotifier::new();
+        let mut first = notifier.watch();
+        let mut second = notifier.watch();
+        for _ in 0..1000 {
+            notifier.notify_suspend();
+        }
+        assert!(timeout(QUIET, first.suspending()).await.is_ok());
+        assert!(timeout(QUIET, second.suspending()).await.is_ok());
+        assert!(timeout(QUIET, first.suspending()).await.is_err());
+        assert!(!fires(&mut first).await, "a suspend is not a resume");
+
+        notifier.notify();
+        assert!(timeout(QUIET, second.suspending()).await.is_err());
+        assert!(fires(&mut second).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_taken_after_a_suspend_does_not_see_it() {
+        let notifier = ResumeNotifier::new();
+        notifier.notify_suspend();
+        let mut late = notifier.watch();
+        assert!(timeout(QUIET, late.suspending()).await.is_err());
+        assert!(
+            timeout(QUIET, ResumeWatch::never().suspending())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attached_platform_source_drives_suspends_until_unsubscribed() {
+        let source = FakeResumeSource::new();
+        let notifier = ResumeNotifier::new();
+        let mut watch = notifier.watch();
+        let subscription = notifier.attach(&source).unwrap();
+        assert!(source.is_suspend_subscribed());
+        source.suspend();
+        assert!(timeout(QUIET, watch.suspending()).await.is_ok());
+
+        drop(subscription);
+        assert!(!source.is_suspend_subscribed());
+        source.suspend();
+        assert!(timeout(QUIET, watch.suspending()).await.is_err());
+    }
+
+    /// A platform that refuses only the suspend subscription still delivers
+    /// resumes: losing the new signal must not cost the old one.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_suspend_subscription_keeps_resumes() {
+        let source = FakeResumeSource::new();
+        source.refuse_next_suspend_subscribe("access denied");
+        let notifier = ResumeNotifier::new();
+        let mut watch = notifier.watch();
+        let _subscription = notifier.attach(&source).unwrap();
+        assert!(source.is_subscribed());
+        assert!(!source.is_suspend_subscribed());
+        source.resume();
+        assert!(fires(&mut watch).await);
+    }
+
+    /// The suspend's log line is written on the async side, never on the
+    /// callback thread.
+    #[test]
+    fn a_suspend_is_logged_once_and_never_on_the_callback_thread() {
+        let notifier = ResumeNotifier::new();
+        let on_callback = crate::testing::captured(|| notifier.notify_suspend());
+        assert!(on_callback.is_empty(), "{on_callback}");
+
+        let output = crate::testing::captured(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let watch = notifier.watch();
+                notifier.notify_suspend();
+                let _ = timeout(QUIET, super::log_resumes(watch)).await;
+            });
+        });
+        assert_eq!(output.matches("system suspending;").count(), 1, "{output}");
     }
 
     #[test]
