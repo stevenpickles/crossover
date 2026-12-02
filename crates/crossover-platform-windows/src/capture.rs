@@ -19,9 +19,10 @@
 //!
 //! The hook callback does near-zero work (R-2): Windows silently
 //! removes a low-level hook whose callback overruns
-//! `LowLevelHooksTimeout` (~300 ms), so the callback reads one field,
-//! touches two atomics, and returns — no locks, no allocation, no
-//! logging. Everything else (translation, the sink call, diagnostics)
+//! `LowLevelHooksTimeout` (~300 ms), so the mouse callback reads one
+//! field, touches two atomics, and returns, and the keyboard callback
+//! (below) adds only a few atomics, comparisons, and a bounded enqueue —
+//! no blocking, no allocation beyond the queue, no logging. Everything else (translation, the sink call, diagnostics)
 //! happens on the pump thread's `WM_INPUT` path, outside the hook.
 //!
 //! **Hook loss is detected, and the response is to fail closed.** A
@@ -67,14 +68,17 @@
 //! locks this machine on Win+L beneath the hook, so the hook cannot stop
 //! it, but it still reports the L — which, forwarded, typed a bare `l` on
 //! the peer. The hook tracks the Windows keys the way it tracks Control and
-//! drops that L, with its release, so the peer's key state stays balanced.
+//! drops that L, with its repeats and release, so the peer's key state
+//! stays balanced — and requests a hand-back through the escape flag,
+//! because the machine is locking and capture must not outlive it with
+//! stale key state.
 //!
 //! Known limitation (R-6): applications taking exclusive raw input
 //! (games, some remote-desktop clients) may not honour suppression.
 //! Out of scope for this phase.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -87,7 +91,7 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetLastInputInfo, LASTINPUTINFO, VK_LCONTROL, VK_RCONTROL,
+    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_LCONTROL, VK_RCONTROL,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT,
@@ -109,7 +113,7 @@ use windows::core::w;
 
 use crate::input::CROSSOVER_INJECTION_TAG;
 use crate::keymap;
-use crate::reserved_chord::{self, VK_LWIN, VK_RWIN};
+use crate::reserved_chord::{self, LKey, VK_LWIN, VK_RWIN};
 
 /// Private message asking the pump thread to shut down.
 const WM_APP_SHUTDOWN: u32 = WM_APP + 1;
@@ -158,7 +162,8 @@ static CAPTURE_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Left/right Control currently held, tracked for the escape chord.
 static LEFT_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static RIGHT_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
-/// Set when the escape chord (both Control keys) is detected. The driver
+/// Set when the escape chord (both Control keys) is detected, or when a
+/// Win+L press is dropped (the machine is locking; [`crate::reserved_chord`]). The driver
 /// polls and clears it to release control — the local user's way out
 /// while every other key is being captured and sent to the peer.
 static ESCAPE_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -166,10 +171,10 @@ static ESCAPE_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// ([`crate::reserved_chord`]).
 static LEFT_WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static RIGHT_WIN_DOWN: AtomicBool = AtomicBool::new(false);
-/// Set while an L press is being dropped as the Win+L lock chord, so its
-/// auto-repeats and its release are dropped with it — the peer never sees
+/// Where the L key stands for forwarding ([`LKey`], as its `u8`), so a
+/// release and its repeats go the way the press went — the peer never sees
 /// half of the pair ([`reserved_chord::reserved_chord_verdict`]).
-static L_DROPPED: AtomicBool = AtomicBool::new(false);
+static L_KEY: AtomicU8 = AtomicU8::new(0);
 /// The pump window, as a raw handle the keyboard callback posts to so the
 /// pump wakes and drains [`KEY_QUEUE`]. Zero when no capture is installed.
 static PUMP_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -206,12 +211,32 @@ fn enqueue_key(raw: RawKey) {
     }
 }
 
-/// Forget the Windows keys and any dropped L — on install and teardown, so
-/// state from one capture never decides a key in the next.
+/// Forget the Windows keys and the L key — on teardown, and on install
+/// before [`seed_win_state`], so state from one capture never decides a key
+/// in the next.
 fn reset_win_l_state() {
     LEFT_WIN_DOWN.store(false, Ordering::Relaxed);
     RIGHT_WIN_DOWN.store(false, Ordering::Relaxed);
-    L_DROPPED.store(false, Ordering::Relaxed);
+    L_KEY.store(LKey::Up.to_u8(), Ordering::Relaxed);
+}
+
+/// Seed the Windows-key flags from the live key state at install, so a Win
+/// already held when capture starts still makes the next L the lock chord —
+/// the hook never saw that press. Best effort: off the input desktop the
+/// query reads every key as up, which is the unseeded behaviour.
+fn seed_win_state() {
+    let held = |vk: u32| {
+        let Ok(vk) = i32::try_from(vk) else {
+            return false;
+        };
+        // SAFETY: GetAsyncKeyState has no preconditions; it reads the
+        // calling desktop's key state and returns 0 when it cannot. The
+        // high (sign) bit set means the key is down now.
+        let state = unsafe { GetAsyncKeyState(vk) };
+        state < 0
+    };
+    LEFT_WIN_DOWN.store(held(VK_LWIN), Ordering::Relaxed);
+    RIGHT_WIN_DOWN.store(held(VK_RWIN), Ordering::Relaxed);
 }
 
 /// Right Shift's Set-1 make code. Its extended flag is normalized away in
@@ -250,8 +275,8 @@ fn translate_key(raw: RawKey) -> Option<KeyEvent> {
 
 /// The `WH_KEYBOARD_LL` callback. Near-zero work (R-2): read fields, track
 /// the Control modifiers for the escape chord and the Windows keys for the
-/// Win+L rule, enqueue, wake the pump, return. No scan-code lookup or sink call here — those happen on the
-/// pump after this returns.
+/// Win+L rule, enqueue, wake the pump, return. No scan-code lookup or sink
+/// call here — those happen on the pump after this returns.
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         // SAFETY: for code >= 0 the WH_KEYBOARD_LL contract says lparam
@@ -294,16 +319,21 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             }
             // Win+L: Windows locks this machine whatever we return, so the
             // L is dropped rather than typed on the peer — still swallowed
-            // here, just never enqueued. A few comparisons (R-2).
+            // here, just never enqueued — and control is handed back, as
+            // the escape does, since the user is leaving this machine. A
+            // few comparisons (R-2).
             let win_held =
                 LEFT_WIN_DOWN.load(Ordering::Relaxed) || RIGHT_WIN_DOWN.load(Ordering::Relaxed);
             let verdict = reserved_chord::reserved_chord_verdict(
                 vk,
                 pressed,
                 win_held,
-                L_DROPPED.load(Ordering::Relaxed),
+                LKey::from_u8(L_KEY.load(Ordering::Relaxed)),
             );
-            L_DROPPED.store(verdict.l_dropped, Ordering::Relaxed);
+            L_KEY.store(verdict.l_key.to_u8(), Ordering::Relaxed);
+            if verdict.hand_back {
+                ESCAPE_REQUESTED.store(true, Ordering::Relaxed);
+            }
             if !verdict.forward {
                 return LRESULT(1);
             }
@@ -529,8 +559,9 @@ impl InputCapture for WindowsInputCapture {
     }
 
     fn escape_requested(&self) -> bool {
-        // Read-and-clear: the keyboard hook set it (both Control keys),
-        // and the caller acting on it releases control (ADR 0008).
+        // Read-and-clear: the keyboard hook set it (both Control keys, or
+        // a dropped Win+L), and the caller acting on it releases control
+        // (ADR 0008, ADR 0007's 2026-12-01 addendum).
         ESCAPE_REQUESTED.swap(false, Ordering::Relaxed)
     }
 
@@ -763,6 +794,7 @@ impl Pump {
         LEFT_CTRL_DOWN.store(false, Ordering::Relaxed);
         RIGHT_CTRL_DOWN.store(false, Ordering::Relaxed);
         reset_win_l_state();
+        seed_win_state();
         ESCAPE_REQUESTED.store(false, Ordering::Relaxed);
         KEY_QUEUE
             .lock()
@@ -860,9 +892,10 @@ impl Pump {
         PUMP_HWND.store(0, Ordering::Relaxed);
         LEFT_CTRL_DOWN.store(false, Ordering::Relaxed);
         RIGHT_CTRL_DOWN.store(false, Ordering::Relaxed);
-        // The dropped L's release usually never comes: the lock moves to
-        // the secure desktop, where hooks do not run, and capture is torn
-        // down here. Forget it, so the next capture's first L is not eaten.
+        // The Win and L releases usually never come: the lock moves to the
+        // secure desktop, where hooks do not run, and the Win+L hand-back
+        // tears capture down here. Forget them, so the next capture's first
+        // L is judged afresh.
         reset_win_l_state();
         ESCAPE_REQUESTED.store(false, Ordering::Relaxed);
         KEY_QUEUE
