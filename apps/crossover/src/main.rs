@@ -308,15 +308,20 @@ async fn main() -> anyhow::Result<()> {
     }
     if crossover_platform_windows::session_end::is_ending() {
         // The Windows session is ending and the capture window is holding
-        // `WM_ENDSESSION` until this process exits (feature/187). Exit now,
-        // and with success whatever ended the run: the service reads a clean
-        // exit as an intentional quit and does not relaunch the worker into
-        // the session being torn down, and returning normally would first
-        // wait on threads that are parked for exactly that exit. The log
-        // guard is dropped first so the last lines reach the file.
+        // `WM_ENDSESSION` until this process exits (feature/187). Exit now —
+        // returning normally would first wait on threads parked for exactly
+        // this exit — and with the dedicated session-ended code, whatever
+        // ended the run. Not success: the end can still be cancelled after we
+        // have gone (another application holds the shutdown and the user
+        // clicks Cancel), and the service reads a clean exit as a deliberate
+        // quit that is not relaunched until the next logon. With this code it
+        // waits out its settle window and relaunches only if the session
+        // survived. The log guard is dropped first so the last lines reach
+        // the file.
         tracing::info!("exiting for the end of the Windows session");
         drop(log_guard);
-        std::process::exit(0);
+        let code = crossover_platform_windows::WorkerExit::SESSION_ENDED;
+        std::process::exit(i32::try_from(code).unwrap_or(1));
     }
     outcome
 }

@@ -106,7 +106,7 @@ pub use stdio::ensure_standard_streams;
 #[cfg(windows)]
 pub use virtual_file::WindowsVirtualFiles;
 pub use worker_supervisor::{
-    SessionEvent, SessionId, WorkerAction, WorkerSupervisor, WorkerSupervisorConfig,
+    SessionEvent, SessionId, WorkerAction, WorkerExit, WorkerSupervisor, WorkerSupervisorConfig,
 };
 
 /// Repoint invalid standard streams so output never panics in a console-less
