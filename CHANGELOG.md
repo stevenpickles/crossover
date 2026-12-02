@@ -24,6 +24,16 @@ Builds that are not tagged releases identify themselves as such —
   dialer reconnects at once; while it waits, its local network link coming
   up also triggers an immediate retry. The log says `system resumed; ending
   the suspect session and reconnecting now`. Windows only for now.
+- **The listening machine no longer keeps a reconnecting peer waiting
+  behind that peer's own dead session.** When only the dialing machine
+  slept, or its cable or dock dropped, the listener held the half-open
+  session until its keepalive gave up (15 s), and the redial sat queued
+  behind it. Now, once a new connection fully authenticates as that same
+  paired device, the listener ends the old session (releasing any held
+  input, as for any disconnect) and takes the new one at once. A connection
+  from any other device, or one that fails to authenticate, never touches
+  the held session. The log says `the peer reconnected; replacing its
+  previous session`.
 - **A drawn layout no longer mis-maps onto the wrong monitor when Windows
   reorders its displays.** Monitors were identified by Windows' `\\.\DISPLAYn`
   names, which are assigned in enumeration order. After a lid or
