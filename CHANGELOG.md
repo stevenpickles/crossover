@@ -33,6 +33,17 @@ Builds that are not tagged releases identify themselves as such —
   dialer reconnects at once; while it waits, its local network link coming
   up also triggers an immediate retry. The log says `system resumed; ending
   the suspect session and reconnecting now`. Windows only for now.
+- **Putting the controlled machine to sleep now gives the cursor back at
+  once.** A machine going to sleep gave its peer no notice, so the
+  controlling machine's cursor stayed on the sleeping screen for about
+  15 s, until its keepalive gave up (or the user pressed the escape keys).
+  Now, as the system suspends, Crossover releases input through the
+  ordinary path and closes its sessions cleanly, so the other machine
+  ends control immediately; the machine going to sleep does not redial
+  until it wakes. The log says `system suspending; releasing input and
+  ending sessions so the peer sees a clean close`. Best effort: if the
+  machine sleeps before the close goes out, the keepalive still ends the
+  session as before. Windows only for now.
 - **The listening machine no longer keeps a reconnecting peer waiting
   behind that peer's own dead session.** When only the dialing machine
   slept, or its cable or dock dropped, the listener held the half-open
