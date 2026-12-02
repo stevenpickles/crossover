@@ -57,14 +57,19 @@
 //! it as held and hand control back on the first plain L.
 //!
 //! So the release of a *seeded* Win — one whose press the OS saw — is
-//! repaired on this machine ([`seeded_win_release`]): it is still
-//! swallowed and forwarded like any key, and `capture` then injects a
+//! repaired on this machine: like every seeded key it is withheld from the
+//! peer ([`crate::seeded_keys`]), and `capture` then injects a
 //! matching release, preceded by an unassigned "mask" key so the OS does
 //! not read a lone Win down/up as a tap and open this machine's Start
 //! menu. If that injection is refused (UIPI), the OS state stays wrong, so
 //! the key is marked untrusted and the next install does not seed from it
 //! until the OS reports it up again — degrading to the unseeded behaviour
 //! rather than a spurious hand-back.
+//!
+//! A Win still *lingering* as the next capture starts (see below) was never
+//! shown to the OS and was released on the peer when control ended. It is
+//! *carried* ([`WinSeed::carried`]): withheld through its release like a
+//! seeded key, with no repair, as the OS has nothing to correct.
 //!
 //! # A Windows key ending control without opening the Start menu
 //!
@@ -206,36 +211,28 @@ pub fn reserved_chord_verdict(vk: u32, pressed: bool, win_held: bool, l_key: LKe
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinSeed {
     /// Whether the key counts as held — and, being held with a press the
-    /// OS saw, whether its release must be repaired ([`seeded_win_release`]).
+    /// OS saw, whether its release must be repaired (see the module).
     pub held: bool,
+    /// Whether the key was lingering, its press unseen by the OS: counts as
+    /// held too, but is withheld from the peer through its release with
+    /// nothing repaired.
+    pub carried: bool,
     /// The key's new "OS state untrusted" mark, kept across captures.
     pub untrusted: bool,
 }
 
 /// Seed one Windows key from the OS's report of it (`os_down`), given
 /// whether an earlier repair of that key failed (`untrusted`; see the
-/// module). The OS reporting the key up is always believed, and clears the
+/// module) and whether it was `lingering` after the capture before. The OS
+/// reporting the key up is always believed, and clears the
 /// mark; it reporting the key down is believed only when not marked.
 #[must_use]
-pub fn seed_win(os_down: bool, untrusted: bool) -> WinSeed {
+pub fn seed_win(os_down: bool, untrusted: bool, lingering: bool) -> WinSeed {
+    let held = os_down && !untrusted;
     WinSeed {
-        held: os_down && !untrusted,
+        held,
+        carried: lingering && !held,
         untrusted: os_down && untrusted,
-    }
-}
-
-/// What the hook does about one swallowed event of a Windows key, given
-/// whether that key is still *seeded* — held since before capture, its
-/// press seen by the OS. Returns `(repair, seeded)`: `repair` is true
-/// exactly for the first release of a seeded key, which the OS must be
-/// shown (see the module); auto-repeat presses of the held key change
-/// nothing, and once released the key is an ordinary captured key.
-#[must_use]
-pub fn seeded_win_release(seeded: bool, pressed: bool) -> (bool, bool) {
-    if seeded && !pressed {
-        (true, false)
-    } else {
-        (false, seeded)
     }
 }
 
@@ -553,8 +550,10 @@ mod tests {
     #[test]
     fn win_l_drops_the_l_forwards_win_and_hands_back_once() {
         // The hardware sequence: Win down, L down (repeating), then (if the
-        // hook still runs) L up and Win up. Win itself is still forwarded,
-        // so the peer's key state stays balanced through it.
+        // hook still runs) L up and Win up. This rule still forwards Win,
+        // so the peer's key state stays balanced through it; a Win seeded
+        // or carried into the capture is withheld whole before that
+        // (`seeded_keys`).
         for win in [VK_LWIN, VK_RWIN] {
             let (sent, hand_backs) = run(&[
                 (win, true, true),
@@ -705,9 +704,10 @@ mod tests {
     fn the_os_reporting_win_up_is_always_believed() {
         for untrusted in [true, false] {
             assert_eq!(
-                seed_win(false, untrusted),
+                seed_win(false, untrusted, false),
                 WinSeed {
                     held: false,
+                    carried: false,
                     untrusted: false
                 }
             );
@@ -717,39 +717,34 @@ mod tests {
     #[test]
     fn the_os_reporting_win_down_is_believed_unless_a_repair_failed() {
         assert_eq!(
-            seed_win(true, false),
+            seed_win(true, false, false),
             WinSeed {
                 held: true,
+                carried: false,
                 untrusted: false
             }
         );
         // A failed repair leaves the OS reporting a released key as down:
         // seeding it would drop the next plain L and hand control back.
         assert_eq!(
-            seed_win(true, true),
+            seed_win(true, true, false),
             WinSeed {
                 held: false,
+                carried: false,
                 untrusted: true
             }
         );
     }
 
     #[test]
-    fn only_the_first_release_of_a_seeded_win_is_repaired() {
-        // Held since before capture: auto-repeats change nothing, the
-        // release is repaired once, and the key is ordinary afterwards.
-        let mut seeded = true;
-        let mut repairs = Vec::new();
-        for pressed in [true, true, false, true, false] {
-            let (repair, next) = seeded_win_release(seeded, pressed);
-            seeded = next;
-            repairs.push(repair);
-        }
-        assert_eq!(repairs, vec![false, false, true, false, false]);
-        // A Win the hook saw pressed (not seeded) is never repaired: the
-        // OS never saw its press either.
-        assert_eq!(seeded_win_release(false, false), (false, false));
-        assert_eq!(seeded_win_release(false, true), (false, false));
+    fn a_lingering_win_is_carried_unless_the_os_saw_it_pressed() {
+        // Its press was swallowed: withheld, with nothing to repair.
+        let seed = seed_win(false, false, true);
+        assert!(seed.carried && !seed.held);
+        // The OS does report it down: seeded, and repaired, as usual.
+        let seed = seed_win(true, false, true);
+        assert!(seed.held && !seed.carried);
+        assert!(!seed_win(false, false, false).carried);
     }
 
     #[test]

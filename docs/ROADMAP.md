@@ -873,6 +873,12 @@ Carried out of the phase, none of them blocking:
     the desktop switch, or to document it.
     Fixed in feature/188 (2026-12-01); awaiting hardware confirmation.
     feature/194 (2026-12-01) masks Win releases so neither machine's Start menu opens on hand-back or crossing.
+    Its hardware check (2026-12-02) found a Win held on A across the crossing
+    and released on B opening B's Start menu. feature/197 (2026-12-02) keeps
+    a key held before capture on the machine where it was pressed, awaiting
+    hardware confirmation. It also closes the Shift/Control/Alt key-state
+    staleness across a capture start that feature/188 left as a follow-up in
+    ADR 0007; the navigation and keypad keys are excluded (same ADR).
   - **A misleading edge warning.** "none of this machine's live screens
     matches the drawn arrangement" (`crossover-core/src/edge_driver.rs`)
     fires whenever the derived map has no crossings, including when a

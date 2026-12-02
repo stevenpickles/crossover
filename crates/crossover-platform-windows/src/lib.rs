@@ -59,6 +59,10 @@ pub mod secure_storage;
 pub mod service;
 #[cfg(windows)]
 pub mod service_daemon;
+// Keys held when capture starts (ADR 0007, feature/197). Pure, deliberately
+// not Windows-gated for `edid`'s reason: unit-tested on every CI OS, though
+// only the Windows hook calls it.
+pub mod seeded_keys;
 // End-of-session coordination between the capture window and the
 // application (feature/187). Plain `std`, deliberately not Windows-gated, so
 // it is unit-tested on every CI OS and the application can register its
