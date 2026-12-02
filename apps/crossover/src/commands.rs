@@ -3175,6 +3175,28 @@ fn replacement_wait(holdoff: Duration, held_for: Duration) -> Duration {
 /// polite close before the socket is simply dropped.
 const TURN_AWAY_CLOSE_BUDGET: Duration = Duration::from_secs(1);
 
+/// Read the trust store on the blocking pool rather than on the calling
+/// task.
+///
+/// The accept path calls this for every inbound connection, and beside a
+/// held session that path is polled on the same task as the session loop.
+/// A load is a file read plus, on Windows, a DPAPI unprotect: blocking
+/// syscalls whose timing anyone on the LAN who can complete a TCP connect
+/// would otherwise inject into the held session's input path. Not cached
+/// by modification time: this read is what revocation rests on, and a
+/// cache adds a staleness rule to get wrong for a cost the blocking pool
+/// already removes. The TLS server config built from the result stays on
+/// the task: pure CPU over a handful of pinned keys, one connection at a
+/// time.
+async fn load_trust_off_task(storage: &Arc<dyn SecureStorage>) -> Result<TrustStore, String> {
+    let storage = Arc::clone(storage);
+    match tokio::task::spawn_blocking(move || TrustStore::load(&*storage)).await {
+        Ok(Ok(trust)) => Ok(trust),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(format!("trust store read did not complete: {error}")),
+    }
+}
+
 /// The inbound role's way to get one authenticated session, shared by the
 /// idle accept and the accept that runs beside a held session, so both
 /// read trust the same way and are bounded the same way.
@@ -3204,7 +3226,7 @@ impl InboundAccept<'_> {
                 return None;
             }
         };
-        let trust = match TrustStore::load(&**self.storage) {
+        let trust = match load_trust_off_task(self.storage).await {
             Ok(trust) => trust,
             Err(error) => {
                 // Fail closed: the connection is dropped unjudged.
