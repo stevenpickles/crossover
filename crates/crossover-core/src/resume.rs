@@ -31,12 +31,19 @@
 //! same shape and the same bound — a second generation counter — so every
 //! session holder can end its session cleanly while the network is still
 //! up, and the peer sees a close at once rather than a silence.
+//!
+//! **The console display has its own pair** ([`DisplayNotifier`],
+//! [`DisplayWatch`]; feature/195), separate because it means something
+//! else: a display turning off ends no session. It only ends a peer's
+//! control of this machine, so that forwarded input stops.
 
 use std::sync::Arc;
 
 use tokio::sync::watch;
 
-use crossover_platform::{ResumeSubscribeError, ResumeSubscription, SystemResumeSource};
+use crossover_platform::{
+    DisplayPower, ResumeSubscribeError, ResumeSubscription, SystemResumeSource,
+};
 
 /// The sending half: tells every [`ResumeWatch`] the system resumed.
 ///
@@ -262,6 +269,119 @@ impl ResumeWatch {
     }
 }
 
+/// Tells a display *turning* off from a display that is off, given the
+/// states a platform reports. Pure; no I/O.
+///
+/// The first report only seeds it: a platform may announce the current
+/// state on subscription, and a run started with the display already off
+/// has not seen it turn off.
+#[derive(Debug, Default)]
+struct DisplayEdges {
+    last: Option<DisplayPower>,
+}
+
+impl DisplayEdges {
+    /// Take one reported state; `true` if the display just turned off.
+    fn observe(&mut self, power: DisplayPower) -> bool {
+        let before = self.last.replace(power);
+        power == DisplayPower::Off && before.is_some_and(|before| before != DisplayPower::Off)
+    }
+
+    fn is_off(&self) -> bool {
+        self.last == Some(DisplayPower::Off)
+    }
+}
+
+/// The sending half of the console display's state: tells every
+/// [`DisplayWatch`] when the display turns off.
+///
+/// Cheap to clone; every clone notifies the same watches.
+#[derive(Debug, Clone)]
+pub struct DisplayNotifier {
+    edges: Arc<watch::Sender<DisplayEdges>>,
+}
+
+impl Default for DisplayNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DisplayNotifier {
+    /// A notifier that has been told of no display state yet.
+    #[must_use]
+    pub fn new() -> Self {
+        let (edges, _) = watch::channel(DisplayEdges::default());
+        Self {
+            edges: Arc::new(edges),
+        }
+    }
+
+    /// Report the display's power state. Under the same rules as
+    /// [`ResumeNotifier::notify`]: called on an OS-owned thread, so it
+    /// neither blocks nor allocates nor logs.
+    pub fn notify(&self, power: DisplayPower) {
+        self.edges.send_if_modified(|edges| edges.observe(power));
+    }
+
+    /// A watch that sees the display turn off from now on, and never
+    /// before.
+    #[must_use]
+    pub fn watch(&self) -> DisplayWatch {
+        DisplayWatch {
+            edges: self.edges.subscribe(),
+        }
+    }
+
+    /// Subscribe this notifier to the platform's display notifications, for
+    /// as long as the returned subscription is kept.
+    ///
+    /// # Errors
+    ///
+    /// [`ResumeSubscribeError`] if the platform refused. Never fatal to a
+    /// run: the other ways control ends still apply.
+    pub fn attach(
+        &self,
+        source: &dyn SystemResumeSource,
+    ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
+        let notifier = self.clone();
+        source.subscribe_display(Box::new(move |power| notifier.notify(power)))
+    }
+}
+
+/// One holder's view of the console display. Not `Clone`, for
+/// [`ResumeWatch`]'s reason.
+#[derive(Debug)]
+pub struct DisplayWatch {
+    edges: watch::Receiver<DisplayEdges>,
+}
+
+impl DisplayWatch {
+    /// Complete the next time the display has turned off and is **still**
+    /// off; turning off and back on before this is polled is discarded, so a
+    /// holder never acts on a dark screen the user has already woken. Times
+    /// it turned off while the holder was busy coalesce into one. Pends
+    /// forever once every notifier is gone.
+    ///
+    /// Cancel-safe, like [`ResumeWatch::resumed`].
+    pub async fn turned_off(&mut self) {
+        loop {
+            if self.edges.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            if self.is_off() {
+                return;
+            }
+        }
+    }
+
+    /// Whether the display was last reported off.
+    #[must_use]
+    pub fn is_off(&self) -> bool {
+        self.edges.borrow().is_off()
+    }
+}
+
 /// Which way the system went, as [`ResumeWatch::transition`] reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerTransition {
@@ -315,10 +435,11 @@ pub async fn log_resumes(mut watch: ResumeWatch) {
 mod tests {
     use std::time::Duration;
 
+    use crossover_platform::DisplayPower::{self, Dimmed, Off, On};
     use crossover_platform::fakes::FakeResumeSource;
     use tokio::time::timeout;
 
-    use super::{ResumeNotifier, ResumeWatch};
+    use super::{DisplayEdges, DisplayNotifier, DisplayWatch, ResumeNotifier, ResumeWatch};
 
     /// Long enough that a pending future is clearly pending, under paused
     /// time where it costs nothing.
@@ -575,6 +696,105 @@ mod tests {
             });
         });
         assert_eq!(output.matches("system suspending;").count(), 1, "{output}");
+    }
+
+    /// How many times the display turned off, over these reports.
+    fn times_turned_off(reports: &[DisplayPower]) -> usize {
+        let mut edges = DisplayEdges::default();
+        reports
+            .iter()
+            .filter(|power| edges.observe(**power))
+            .count()
+    }
+
+    #[test]
+    fn the_first_display_report_only_seeds() {
+        assert_eq!(times_turned_off(&[Off]), 0);
+        assert_eq!(times_turned_off(&[On]), 0);
+        // Started dark, and reported again: still never seen turning off.
+        assert_eq!(times_turned_off(&[Off, Off]), 0);
+        // Once it has been on, it counts.
+        assert_eq!(times_turned_off(&[Off, On, Off]), 1);
+    }
+
+    #[test]
+    fn only_a_display_going_off_is_an_edge() {
+        assert_eq!(times_turned_off(&[On, Off]), 1);
+        assert_eq!(times_turned_off(&[On, Off, Off]), 1);
+        assert_eq!(times_turned_off(&[On, Off, On, Off]), 2);
+        assert_eq!(times_turned_off(&[On, Dimmed, On, Dimmed]), 0);
+        assert_eq!(times_turned_off(&[On, Dimmed, Off]), 1);
+    }
+
+    async fn turns_off(watch: &mut DisplayWatch) -> bool {
+        timeout(QUIET, watch.turned_off()).await.is_ok()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attached_display_source_drives_the_watches_until_unsubscribed() {
+        let source = FakeResumeSource::new();
+        let notifier = DisplayNotifier::new();
+        let mut watch = notifier.watch();
+        let subscription = notifier.attach(&source).unwrap();
+        source.display(On); // what the platform announces on registration
+        source.display(Off);
+        assert!(turns_off(&mut watch).await);
+        assert!(!turns_off(&mut watch).await, "seen once, reported once");
+
+        drop(subscription);
+        assert!(!source.is_display_subscribed());
+        source.display(On);
+        source.display(Off);
+        assert!(!turns_off(&mut watch).await);
+    }
+
+    /// A worker launched while the display is off hears `Off` first, and
+    /// must not read it as the display turning off.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_started_with_the_display_off_sees_no_turning_off() {
+        let source = FakeResumeSource::new();
+        let notifier = DisplayNotifier::new();
+        let mut watch = notifier.watch();
+        let _subscription = notifier.attach(&source).unwrap();
+        source.display(Off);
+        assert!(!turns_off(&mut watch).await);
+        source.display(On);
+        source.display(Off);
+        assert!(turns_off(&mut watch).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_display_back_on_before_the_holder_looks_is_discarded() {
+        let notifier = DisplayNotifier::new();
+        let mut watch = notifier.watch();
+        notifier.notify(On);
+        notifier.notify(Off);
+        notifier.notify(On);
+        assert!(!turns_off(&mut watch).await);
+        assert!(!watch.is_off());
+        notifier.notify(Off);
+        assert!(turns_off(&mut watch).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_display_watch_sees_neither_the_past_nor_the_end() {
+        let notifier = DisplayNotifier::new();
+        notifier.notify(On);
+        notifier.notify(Off);
+        let mut late = notifier.watch();
+        assert!(!turns_off(&mut late).await);
+        drop(notifier);
+        assert!(!turns_off(&mut late).await);
+    }
+
+    #[test]
+    fn a_refused_display_subscription_is_an_error_and_costs_resumes_nothing() {
+        let source = FakeResumeSource::new();
+        source.refuse_next_display_subscribe("access denied");
+        let error = DisplayNotifier::new().attach(&source).err().unwrap();
+        assert!(error.to_string().contains("access denied"), "{error}");
+        let _subscription = ResumeNotifier::new().attach(&source).unwrap();
+        assert!(source.is_subscribed() && source.is_suspend_subscribed());
     }
 
     #[test]
