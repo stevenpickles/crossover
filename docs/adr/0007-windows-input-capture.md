@@ -245,9 +245,63 @@ predates this addendum and is a follow-up, not addressed here.
 One consequence to watch: with the L dropped, the peer sees Win pressed
 and later released (by the hand-back's `ReleaseAllInput`) with nothing
 between, which Windows may read as a Win tap and open the peer's Start
-menu. That is visible and harmless where a typed `l` silently edits a
-document, so it is accepted; the hardware check records whether it
-happens.
+menu. The hardware check found that it does — and found its mirror
+image on the controller. Both are fixed below.
+
+**The mask-key rule on both sides (feature/194).** On hardware the same
+day, with A controlling B: Win+L on A opened **B's** Start menu at the
+hand-back; and holding Win on A, crossing back to A, then letting go
+opened B's Start menu at the crossing and **A's** at the release. Each is
+the same shape — a Windows key down and up with no other key between,
+which Windows reads as a tap — and each gets the mask key the seeded-Win
+repair already uses (`0xE8`, pressed and released while Win is down, so
+the release completes a chord):
+
+- *The controlled side masks the releases it synthesizes.* The engine
+  now emits a release-all (`ReleaseAllInput`, a disconnect, a withdrawn
+  grant, any drain of held input) as its own action, `ReleaseHeld`,
+  which the driver hands to a new `InputInjector::release_held` (the
+  default is `inject`). The Windows injector puts one tagged mask press
+  and release just before the batch's first Windows-key release, in the
+  same `SendInput` call. Forwarded input still goes through `inject`
+  untouched, so a Win the user really taps on the controller still opens
+  the peer's Start menu, as it would locally. Telling the two apart had
+  to come from core: the event streams are identical (a Win press, then
+  its release), only the reason differs.
+- *The controller shows the OS a Win still held as capture ends.* The
+  hook swallowed the press, so the OS believes the key up, and the user's
+  release reaches it alone. On an ordinary stop, teardown injects
+  (tagged) the Win down and then the mask for a key pressed during
+  capture, or only the mask for a *seeded* key whose press the OS already
+  saw. This is the repair's opposite direction: the repair shows the OS a
+  release it missed, this shows it a press. Teardown first runs any
+  repair still pending, so a repair's Win release can never land after —
+  and undo — a restoring press.
+
+The controller-side restore must never leave Win held when the physical
+key is up, and the user may let go between the hook's last event and the
+injection. Reading the key state cannot settle it: `GetAsyncKeyState`
+reports what the OS was shown, not the physical key. Ordering can: the
+injection is made **before** the keyboard hook is removed, with
+suppression already off, and the hook sees physical and injected events
+in the order the OS acts on them. A restoring press the hook sees after
+the physical release is dropped; one it sees while the key is still held
+passes. Teardown waits for that verdict by dispatching the hook's calls
+(`PeekMessageW` filtered to a message never posted, so nothing queued is
+taken), bounded at 50 ms. If the hook does not see the press in that
+time — refused by UIPI after a partial accept, or the hook is gone — the
+press is followed by a masked release: at worst a Start menu, never a
+stuck Win. An injection refused outright changes nothing and is logged.
+
+The restore is skipped where it cannot be judged or does not help: after
+hook loss (the hook's key state is stale), on a failed install, at the
+end of a session (the pump must not wait), and when capture ends because
+of Win+L — the machine is locking, the Win release is made on the secure
+desktop, and the key state of the desktop being left is not touched. As
+with the repair, the decisions are pure functions in `reserved_chord`
+(`win_release_mask_at`, `win_restore_at_teardown`,
+`restored_win_verdict`), unit-tested on every OS; the Win32 glue is the
+`SendInput` calls and the bounded wait.
 ## Addendum: the capture window and the end of the session (2026-12-01)
 
 The pump's hidden window is top-level, because Raw Input is not delivered to

@@ -24,6 +24,17 @@ Builds that are not tagged releases identify themselves as such —
   and control is handed back to the locking machine, which releases Win
   on the other one. Other Windows-key shortcuts are forwarded unchanged.
   See ADR 0007's 2026-12-01 addendum.
+- **Ending control with a Windows key held no longer opens a Start menu.**
+  After Win+L, or when crossing back to the controlling machine while
+  holding Win, the controlled machine's Start menu opened as control was
+  handed back, and releasing Win afterwards opened the controlling
+  machine's too: each saw Win go down and up with nothing between, which
+  Windows reads as a tap. Releases made because control ended now press
+  and release an inert "mask" key first, and the controlling machine is
+  shown the Win key still held when capture ends, so the eventual release
+  is not a tap. A Win tapped deliberately on the controller still opens
+  the Start menu on the controlled machine. See ADR 0007's 2026-12-01
+  addendum.
 
 - **Reconnecting after a laptop wakes from sleep no longer takes 15–30 s.**
   The machine that dials out held its dead session until its keepalive gave
