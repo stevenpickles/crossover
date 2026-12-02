@@ -25,10 +25,10 @@
 //! but when it wins, the user gets their cursor back immediately.
 //!
 //! **The console display's power state is reported as well**
-//! ([`SystemResumeSource::subscribe_display`], feature/195): on a machine
-//! with only Modern Standby the screen turning off is the first step of
-//! going to sleep, so a controlled machine can act on it to stop being
-//! controlled (`crossover_core::resume`).
+//! ([`SystemResumeSource::subscribe_display`], feature/195): a controlled
+//! machine whose display turns off stops being controlled
+//! (`crossover_core::resume`). The reason is a laptop with only Modern
+//! Standby, where Windows logged the screen turning off as standby began.
 
 /// Callback invoked once per reported power transition (a resume, or for a
 /// suspend subscription, a suspend).
@@ -136,9 +136,9 @@ pub trait SystemResumeSource: std::fmt::Debug + Send + Sync {
     /// under the same no-blocking, no-panic rules as [`Self::subscribe`].
     ///
     /// This reports *states*, not transitions: a platform may deliver the
-    /// current state when the subscription is made (Windows does) and may
-    /// repeat one. Telling a transition from a first report is the
-    /// listener's business, so that it is decided once, in portable code.
+    /// current state when the subscription is made, may not, and may repeat
+    /// one. What counts as the display turning off is the listener's
+    /// business, so that it is decided once, in portable code.
     ///
     /// The default reports nothing. Implementations must not guess a state:
     /// a display reported off ends a peer's control of this machine.

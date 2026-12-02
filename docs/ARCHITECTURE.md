@@ -625,7 +625,8 @@ IDLE → CONNECTING → AUTHENTICATING → NEGOTIATING → ESTABLISHED
     one laptop checked (S0 Low Power Idle only, 2026-12-02) the suspend was
     logged only at wake, within 20 ms of the resume and about 1.5 min after
     standby began; the process may have been frozen in between. The display
-    rule below is the earlier signal for such machines. The callback only bumps a second generation
+    rule below is meant as the earlier signal; that it arrives before the
+    freeze awaits a hardware check. The callback only bumps a second generation
     counter in core's `resume` module — no allocation, no log, no blocking
     — because the power manager is waiting on it. A refused suspend
     subscription is logged and leaves resume handling intact.
@@ -673,6 +674,8 @@ IDLE → CONNECTING → AUTHENTICATING → NEGOTIATING → ESTABLISHED
     `SUSPEND_REDIAL_FALLBACK`). Connections that arrive meanwhile wait in
     the kernel's accept queue.
 - **End a peer's control when the console display turns off** (feature/195;
+  any controlled Windows machine, whatever turned the display off, an idle
+  timeout included; not limited to Modern Standby;
   hardware check 2026-12-02: B entered Modern Standby while A controlled it
   with Shift held. Control was not released, and B woke at once, the
   Kernel-Power 507 event giving "Input Keyboard" as the reason).
@@ -680,11 +683,17 @@ IDLE → CONNECTING → AUTHENTICATING → NEGOTIATING → ESTABLISHED
     (Windows: `PowerSettingRegisterNotification` for
     `GUID_CONSOLE_DISPLAY_STATE`, in callback form; other platforms: the
     no-op default). The platform forwards states only. Core's `resume`
-    module decides what is a display *turning* off: the first report only
-    seeds it, so the state Windows announces on registration never
-    releases anything, even for a worker started with the display already
-    off; dimming is not off; a repeat is not a second time; and a display
-    back on before anyone looked is discarded.
+    module decides what is a display *turning* off: the display is taken to
+    be on until reported otherwise, so a first `Off` always counts, whether
+    or not the platform announces the current state on registration;
+    dimming is not off; a repeat is not a second time; and a display back
+    on before anyone looked is discarded. A worker started with the display
+    already off releases once, to no effect: the run subscribes before it
+    dials or listens, so no peer holds control. On one desktop measured the
+    first report arrived within a millisecond of registering, from another
+    thread; that it precedes any control a peer could take afterwards rests
+    on that timing, not on an ordering in the code. The first state reported
+    is logged (`console display: first state reported`), from the runtime.
   - The run then logs `console display turned off; ending any control a peer
     has of this machine` and sends the control driver `DisplayOff`, which
     gives up the **controlled** axis only, as a secure-desktop switch does:
@@ -701,8 +710,8 @@ IDLE → CONNECTING → AUTHENTICATING → NEGOTIATING → ESTABLISHED
     it loses, this machine has still stopped injecting (input from a peer
     that no longer holds control is dropped); the peer returns to local at
     its keepalive timeout, as before.
-  - **Coming back is allowed.** The peer may cross onto the dark machine,
-    and its input wakes it as a local mouse would.
+  - **Coming back is allowed.** The peer may cross onto the dark machine.
+    Whether its input then wakes the display is unverified.
 - **The listener replaces a held session when its own peer reconnects**
   (feature/190). The resume rule above frees the listener only when the
   *listener* slept. In the common case only the dialer slept, or its cable

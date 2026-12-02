@@ -26,8 +26,8 @@
 //!   acted on when Modern Standby begins: on the one laptop checked (S0 Low
 //!   Power Idle only, 2026-12-02) it was logged only at wake, within 20 ms
 //!   of the resume and about 1.5 min after standby began; the process may
-//!   have been frozen in between. The display state below is the earlier
-//!   signal for such machines. The power manager gives callbacks very
+//!   have been frozen in between. The display state below is meant as the
+//!   earlier signal; that it arrives before the freeze is unverified. The power manager gives callbacks very
 //!   little time (about two seconds in total, shared with every other
 //!   subscriber) and does not wait for work they start, so the callback only
 //!   signals; see `crossover_core::resume` for what is done with it and how
@@ -40,9 +40,11 @@
 //! **Display power** (feature/195) is a third registration, of a different
 //! kind: `PowerSettingRegisterNotification` for `GUID_CONSOLE_DISPLAY_STATE`
 //! (the console's display as a whole: on, dimmed or off), in the same
-//! callback form, so again no window. Windows reports the *current* state on
-//! registration; this module forwards every state as it comes and leaves
-//! telling a change from a first report to `crossover_core::resume`.
+//! callback form, so again no window. On the one desktop measured
+//! (2026-12-02) Windows reported the current state within a millisecond of
+//! registering, from another thread; nothing here relies on that. This
+//! module forwards every state as it comes and leaves what counts as the
+//! display turning off to `crossover_core::resume`.
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
