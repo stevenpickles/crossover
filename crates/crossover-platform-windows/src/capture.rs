@@ -49,7 +49,8 @@
 //! tears capture down on the spot — unhooking first, so the hooks never wait
 //! on a pump that is busy — then tells the application through
 //! [`crate::session_end`] and holds the message a bounded time while the
-//! application releases input on both machines and exits cleanly. A
+//! application releases input on both machines and exits with the
+//! session-ended code (`WorkerExit::SESSION_ENDED`). A
 //! cancelled end (`WM_ENDSESSION` with `FALSE`) changes nothing. Before this
 //! the window came from the prebuilt `STATIC` class, handled no
 //! end-of-session message, and Windows briefly listed it as preventing
@@ -1125,7 +1126,8 @@ unsafe extern "system" fn capture_window_proc(
 
 /// The session is ending: release capture now, tell the application, and
 /// give it a bounded time to release input on both machines and exit with
-/// success before returning — after which Windows may end the process.
+/// the session-ended code (`WorkerExit::SESSION_ENDED`) before returning —
+/// after which Windows may end the process.
 fn end_session() {
     // Stop swallowing input first, unconditionally, so local input acts
     // locally whatever follows.

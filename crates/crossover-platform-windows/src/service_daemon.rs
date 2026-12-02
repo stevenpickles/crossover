@@ -67,7 +67,8 @@ const STILL_ACTIVE: u32 = 259;
 const TERMINATE_WAIT_MS: u32 = 5_000;
 
 /// The wait hint reported with `SERVICE_STOP_PENDING`: the longest a stop can
-/// take — the shutdown grace for the worker to exit by itself, then the
+/// take — the session-end grace (logoff or shutdown) for the worker to exit
+/// by itself, then the
 /// bounded wait after terminating it — with margin. It stays inside the SCM's
 /// preshutdown timeout, so a shutdown is never held up waiting on this
 /// service.
@@ -575,9 +576,10 @@ fn stop_child(child: &Handle, grace_ms: u64) -> Option<u32> {
     child_exit_code(child)
 }
 
-/// Record how a worker the service stopped actually ended. At shutdown the
-/// worker usually exits by itself inside the grace (exit code 0, input
-/// released); exit code 1 is the service's own `TerminateProcess`.
+/// Record how a worker the service stopped actually ended. At logoff or
+/// shutdown the worker usually exits by itself inside the grace, with the
+/// session-ended code (75, `WorkerExit::SESSION_ENDED`) once it has released
+/// input; exit code 1 is the service's own `TerminateProcess`.
 fn log_stopped_worker(reason: StopReason, code: Option<u32>) {
     if let Some(code) = code {
         let exit_code_hex = format!("{code:#010x}");
