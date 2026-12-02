@@ -629,18 +629,26 @@ IDLE → CONNECTING → AUTHENTICATING → NEGOTIATING → ESTABLISHED
   - On the signal the run issues `ReleaseControl`, the ordinary release
     path: a controller sends `ReleaseAllInput` and `ControlRelease`, a
     controlled machine releases what it injected and hands the cursor back.
-    Every session meanwhile keeps flushing its outbound queue for
-    `SUSPEND_RELEASE_FLUSH` (200 ms) so that release reaches the wire ahead
-    of the close, then closes TLS within the rest of `SUSPEND_BUDGET`
+    One release ends one control axis (outbound first, as for the
+    console's release); should both be live, the session close ends the
+    other. Every session meanwhile keeps flushing its outbound queue for
+    `SUSPEND_RELEASE_FLUSH` (200 ms), so the release **normally** reaches
+    the peer before the close — it travels the suspend task → control
+    driver → mux → outbound queue, which nothing orders against the
+    flush timer — then closes TLS within the rest of `SUSPEND_BUDGET`
     (500 ms) and reports `SystemSuspending` (counted as
     `system_suspending`). The peer sees `PeerClosed` and ends control as
-    for any disconnect.
+    for any disconnect (`SessionLost`), which also covers a release that
+    missed the window.
   - **The budget is a race, not a guarantee.** Windows gives power
     callbacks about two seconds in total, shared with every subscriber,
     and does not wait for work they merely start. If the machine sleeps
-    before the close is sent — or a write was already stalled when the
-    suspend landed, which the budget does not cut short — nothing is lost
-    but speed: the peer's keepalive ends the session as it did before.
+    before the close is sent — or work was already in flight when the
+    suspend landed (a stalled write, or a `dispatch_frame` waiting to hand
+    an inbound frame to the application, each bounded only by its own
+    keepalive-derived timeout), which the budget does not cut short —
+    nothing is lost but speed: the peer's keepalive ends the session as it
+    did before.
   - **The dialer does not redial while suspending.** A session ended at
     suspend, or a connect attempt the suspend abandons, waits for the
     resume (which reconnects at once, as above) and ignores the link
@@ -649,7 +657,18 @@ IDLE → CONNECTING → AUTHENTICATING → NEGOTIATING → ESTABLISHED
     suspend that was announced and then vetoed without a resume. When a
     resume and a suspend are both unseen, the resume wins and the suspend
     is discarded: a machine found already awake never ends a session for
-    the sleep before it.
+    the sleep before it. The same rule keeps the suspend's release from
+    firing after the wake, and the reconnect wait is biased toward the
+    resume so its deadline, ready at the same moment, cannot win.
+  - **The listener holds its accepts while suspending.** The awake peer
+    redials within a second of the close; accepted before the process
+    froze, that session would have taken its resume watch after the
+    suspend, never hear of it, and the machine would sleep holding it.
+    So once a session ends with a suspend pending — whatever ended it —
+    the listener accepts nothing, and closes a same-peer replacement it
+    adopted during the flush, until the resume (bounded by
+    `SUSPEND_REDIAL_FALLBACK`). Connections that arrive meanwhile wait in
+    the kernel's accept queue.
 - **The listener replaces a held session when its own peer reconnects**
   (feature/190). The resume rule above frees the listener only when the
   *listener* slept. In the common case only the dialer slept, or its cable

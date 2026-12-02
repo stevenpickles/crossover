@@ -99,10 +99,10 @@ impl Drop for Registration {
         // The context itself is intentionally leaked. The API does not
         // promise that a callback already running when unregistration
         // returns has finished, and freeing memory a power-manager thread
-        // may still be reading is a use-after-free. A run makes one
-        // subscription, so this is a few dozen bytes once per process — a
-        // bounded price for ruling the race out rather than reasoning about
-        // undocumented timing.
+        // may still be reading is a use-after-free. A run attaches once,
+        // which makes two registrations (resume and suspend), so this is a
+        // few dozen bytes twice per process — a bounded price for ruling the
+        // race out rather than reasoning about undocumented timing.
     }
 }
 

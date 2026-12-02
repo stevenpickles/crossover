@@ -1430,13 +1430,19 @@ async fn release_on_session_end(
     tokio::time::sleep(SESSION_END_RELEASE_FLUSH).await;
 }
 
-/// Each time the system announces a suspend: end whichever control
-/// relationship exists through the ordinary release path — a controller
-/// sends the peer `ReleaseAllInput`, a controlled machine releases what it
-/// injected and hands the cursor back — so the release is queued while every
-/// session spends `SUSPEND_RELEASE_FLUSH` flushing before it closes
-/// (feature/193). Unlike a Windows session end the run carries on: the
-/// resume reconnects.
+/// Each time the system announces a suspend: end control through the
+/// ordinary release path — a controller sends the peer `ReleaseAllInput`, a
+/// controlled machine releases what it injected and hands the cursor back —
+/// while every session spends `SUSPEND_RELEASE_FLUSH` flushing before it
+/// closes, so the release normally reaches the peer before the close
+/// (feature/193). Not strictly: it still has to pass the control driver and
+/// the mux, and a release that misses the window is covered by the close.
+///
+/// One `ReleaseControl` ends **one** control axis — the outbound one if this
+/// machine is controlling, otherwise a peer's grant over it — exactly as one
+/// press of the console's release does. Should both be live at once, the
+/// session close ends the other: the peer sees the disconnect and releases.
+/// Unlike a Windows session end the run carries on: the resume reconnects.
 ///
 /// Never waits on a full control queue — the OS is not waiting for this —
 /// and never returns (it is spawned for the life of the run). A release

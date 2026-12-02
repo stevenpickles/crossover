@@ -131,8 +131,12 @@ pub const SUSPEND_BUDGET: Duration = Duration::from_millis(500);
 /// How long a session keeps flushing its outbound queue after a suspend is
 /// announced before it closes, so the input release the application issues
 /// at the same moment (`ReleaseAllInput` from a controller, `ControlRelease`
-/// from a controlled machine) goes out ahead of the close rather than being
-/// cut off by it. Part of [`SUSPEND_BUDGET`].
+/// from a controlled machine) normally reaches the peer before the close.
+/// Normally, not certainly: the release travels from the application's
+/// suspend task through the control driver and the command mux to this
+/// queue, and nothing orders that path against this timer. A release that
+/// misses the window costs nothing — the peer ends control on the close
+/// itself, as for any disconnect. Part of [`SUSPEND_BUDGET`].
 pub const SUSPEND_RELEASE_FLUSH: Duration = Duration::from_millis(200);
 
 /// How long a dialer whose session ended at suspend waits for the resume
@@ -921,10 +925,12 @@ async fn wait_to_retry(
 /// [`DisconnectReason::SystemSuspending`], cleanly, so the peer sees a close
 /// at once instead of waiting out its keepalive for a machine that has gone
 /// to sleep. The session keeps flushing for [`SUSPEND_RELEASE_FLUSH`] first,
-/// so the release the application issues on the same signal reaches the
-/// wire ahead of the close, then closes within the rest of
-/// [`SUSPEND_BUDGET`]. A write already stalled when the suspend lands is
-/// not cut short to meet that budget; if the machine sleeps first, the
+/// so the release the application issues on the same signal normally
+/// reaches the peer before the close, then closes within the rest of
+/// [`SUSPEND_BUDGET`]. Work already in flight when the suspend lands is not
+/// cut short to meet that budget: a stalled write, or a `dispatch_frame`
+/// waiting to hand an inbound frame to the application, each bounded only by
+/// its own keepalive-derived timeout. If the machine sleeps first, the
 /// peer's keepalive is the backstop, exactly as before.
 ///
 /// Exposed so the listener side runs identical session semantics without
@@ -947,8 +953,8 @@ pub async fn run_session(
     let mut tick = tokio::time::interval(keepalive.interval());
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // Armed when a suspend is announced: the session keeps flushing until
-    // then, so the release the application queues at the same moment goes
-    // out ahead of the close.
+    // then, so the release the application queues at the same moment
+    // normally goes out before the close.
     let mut suspending = false;
     let release_flushed = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(release_flushed);

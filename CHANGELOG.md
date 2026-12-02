@@ -39,11 +39,11 @@ Builds that are not tagged releases identify themselves as such —
   15 s, until its keepalive gave up (or the user pressed the escape keys).
   Now, as the system suspends, Crossover releases input through the
   ordinary path and closes its sessions cleanly, so the other machine
-  ends control immediately; the machine going to sleep does not redial
-  until it wakes. The log says `system suspending; releasing input and
-  ending sessions so the peer sees a clean close`. Best effort: if the
-  machine sleeps before the close goes out, the keepalive still ends the
-  session as before. Windows only for now.
+  ends control immediately; the machine going to sleep neither redials nor
+  accepts a connection until it wakes. The log says `system suspending;
+  releasing input and ending sessions so the peer sees a clean close`. Best
+  effort: if the machine sleeps before the close goes out, the keepalive
+  still ends the session as before. Windows only for now.
 - **The listening machine no longer keeps a reconnecting peer waiting
   behind that peer's own dead session.** When only the dialing machine
   slept, or its cable or dock dropped, the listener held the half-open
