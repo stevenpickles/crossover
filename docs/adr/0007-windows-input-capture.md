@@ -103,6 +103,11 @@ that composes with the hook pipeline. Specifics:
   therefore *fail closed*: if input stops being observed while the peer
   holds control, Crossover releases control and issues `ReleaseAllInput`
   rather than leaving the user with a dead mouse.
+- **Chords Windows reserves beneath the hook.** Win+L locks this
+  machine whatever the hook returns, and Ctrl+Alt+Del (the secure
+  attention sequence) is likewise out of a hook's reach. The local
+  action cannot be prevented; what Crossover controls is what it
+  *forwards*. See the 2026-12-01 addendum.
 - **Exclusive-input applications (R-6).** Games using raw input in
   exclusive mode may not honour suppression. Out of scope for Phase 3;
   the limitation is documented.
@@ -143,3 +148,143 @@ that composes with the hook pipeline. Specifics:
 - Hook installation requires a message pump thread per process, already
   precedented by the clipboard listener; the two threads stay separate
   so a stall in one cannot starve the other.
+
+## Addendum (2026-12-01): Win+L is not forwarded, and hands control back
+
+Found on hardware the same day: with the controller driving the peer,
+pressing Win+L on the controller locked the **controller** — Windows
+acts on that chord beneath every low-level hook, so suppression cannot
+stop it — but the keyboard hook still reported the L press, and it was
+forwarded. A bare `l` was typed on the peer. The peer did not lock: the
+Win press *had* been forwarded first, but Windows does not honour an
+injected Win+L (only physical input or `LockWorkStation` locks), and Win
+is not a character modifier, so the focused application received an
+ordinary L. Win was not left held on the peer — capture loss on the
+secure-desktop switch released it, as the secure-desktop failure mode
+above requires.
+
+Since Win+L always locks the local machine, forwarding the L is never
+what the user meant. **While capturing, the keyboard hook drops an L
+press made from up with either Windows key held**, along with that
+press's auto-repeats and its release, so the peer never sees half of the
+pair (a press without its release is a stuck key). The L key is tracked
+as up, down-and-forwarded, or down-and-dropped, and every repeat and the
+release go the way the press went: an L already held and forwarded when
+Win goes down keeps forwarding through its release. The Windows keys
+themselves are still forwarded, and their state is seeded from the live
+key state when capture starts, so a Win held from before capture still
+makes the next L the lock chord.
+
+**Dropping that press also hands control back**, through the same flag
+the both-Control escape sets and the driver already polls. The machine
+is locking, so the user is leaving it; and without the hand-back,
+capture could outlive the lock — the watchdog notices hook loss only
+from mouse motion, so a keyboard-only unlock leaves capture installed —
+with the Win and L releases, made on the secure desktop where hooks do
+not run, never seen: every later L would be dropped and Win would stay
+held on the peer. The hand-back stops capture, sends `ReleaseAllInput`
+(which releases the forwarded Win on the peer), and tears down, which
+clears the chord state by construction rather than by hoping capture
+loss is detected.
+
+The rule is Windows knowledge, so it lives in
+`crossover-platform-windows` (`reserved_chord`), as a pure function the
+hook calls with a few comparisons (R-2); core is unchanged. If locking
+is disabled by policy (`DisableLockWorkstation`), Win+L does nothing
+locally, but the L is still dropped and control still handed back: the
+chord is not forwarded either way.
+
+Deliberately **only Win+L**. Every other Win+key shortcut is an ordinary
+shell hotkey the hook does suppress, so it is forwarded and acts on the
+peer like any other chord. Ctrl+Alt+Del is the other chord Windows takes
+beneath the hook, but there is no hardware evidence of which of its keys
+the hook reports, and an injected one is inert on the peer (it cannot
+raise the secure attention sequence), so it stays a documented
+limitation rather than a guessed rule.
+
+**Seeding a Win held before capture, and keeping that seed honest.**
+The seed comes from `GetAsyncKeyState`, and a key event a low-level hook
+swallows never reaches that state. A Win held when capture starts (its
+press seen by the OS) and released during capture (its release
+swallowed) would leave the OS believing Win is down: a stuck Win on the
+controller after control returns, and a stale seed at every later
+install that drops the first plain L and hands control straight back.
+Three ways out were weighed:
+
+- *Pass that release through locally.* The OS state heals, but the OS
+  has then seen Win down and Win up with every key between swallowed —
+  a Win tap — and the controller's Start menu opens. Surprising.
+- *Do not seed; or seed from the hook's own last-seen state.* The hook
+  is not installed between captures, so its memory says nothing about a
+  Win pressed since; this is the unseeded behaviour either way, and it
+  leaves the stuck Win on the controller in place.
+- *Repair it* — chosen. The hook remembers which Win keys were seeded
+  down; on the first swallowed release of one it has the pump (off the
+  hook, R-2) inject that release, tagged so capture ignores it, preceded
+  by a press and release of the unassigned virtual key `0xE8`, so the OS
+  sees a key between Win down and Win up and does not treat it as a tap.
+  That is the established "menu mask key" technique (AutoHotkey's
+  default mask key is the same code). The OS state then matches the
+  physical key, on the controller and for the next seed. If the
+  injection is refused (UIPI, with an elevated window in front), the key
+  is marked untrusted and not seeded until the OS reports it up again,
+  degrading to the unseeded behaviour rather than to a spurious
+  hand-back. Refusal is judged by a short `SendInput` count *or* the key
+  still reading down afterwards, since UIPI can block injection while
+  `SendInput` reports success. A refused repair still leaves Win
+  logically down on the controller until the user taps it there; the
+  warning in the log is the only signal. The mark clears when the OS
+  reports the key up at the next install, or when the hook passes a
+  real Win event through to the OS.
+
+The same OS-state staleness applies to Shift, Control, and Alt held
+when capture starts and released during it: the release is swallowed,
+so the controller keeps them logically down after control returns. That
+predates this addendum and is a follow-up, not addressed here.
+
+One consequence to watch: with the L dropped, the peer sees Win pressed
+and later released (by the hand-back's `ReleaseAllInput`) with nothing
+between, which Windows may read as a Win tap and open the peer's Start
+menu. That is visible and harmless where a typed `l` silently edits a
+document, so it is accepted; the hardware check records whether it
+happens.
+## Addendum: the capture window and the end of the session (2026-12-01)
+
+The pump's hidden window is top-level, because Raw Input is not delivered to
+message-only windows. That makes it the worker's only window Windows asks
+at shutdown, restart, and logoff. Built from the prebuilt `STATIC` class, it
+handled no end-of-session message, and on 2026-12-01 Windows briefly listed
+`crossover-input-capture` as preventing shutdown.
+
+The window now has its own class and window procedure (feature/187):
+
+- `WM_QUERYENDSESSION` is always allowed. Crossover never blocks the end of a
+  session.
+- `WM_ENDSESSION` with `TRUE` is handled inside the procedure, because
+  Windows may end the process as soon as the procedure returns. Suppression
+  stops, capture is torn down, and the hooks are removed before anything
+  waits, so no hook callback stalls on the busy pump (R-2). The application
+  is then told through `crossover-platform-windows::session_end`, and the
+  message is held for at most 1.5 s. In that time the application ends
+  control through the ordinary release path (`ReleaseAllInput` to the peer,
+  or releasing what it injected) and exits with the session-ended code (75;
+  ADR 0011's 2026-12-01 addendum). The peer still releases everything on
+  disconnect if the message does not get out. If the hooks could not be
+  removed, the message is not held at all.
+- `WM_ENDSESSION` with `FALSE` (the end was cancelled) changes nothing.
+
+While the session is ending, `stop_capture` returns at once and refuses a
+new `start_capture`. The pump is parked in `WM_ENDSESSION` and could not
+answer either request, so a request would only stall the release.
+
+Known limits, each covered by the peer releasing on disconnect:
+
+- A start or stop request already in flight when the session starts ending
+  keeps waiting for its 5 s reply timeout, longer than the hold.
+- The run's teardown after the release is not bounded step by step. If it
+  overruns the hold, Windows ends the process.
+
+`WM_ENDSESSION` with `ENDSESSION_CLOSEAPP` (the Restart Manager closing the
+process so an installer can replace files) is handled as a session end on
+purpose. The worker releases input and exits, and the service relaunches it
+after its settle window, as for a cancelled shutdown.

@@ -750,19 +750,54 @@ pub fn live_crossing_source(
         // lands mid-derivation.
         let held = layouts.borrow().clone();
         let map = crate::crossing::derive(&held.layout, local, live);
-        if map.is_inert() {
-            tracing::warn!(
+        match inert_diagnosis(&map) {
+            Some(InertDiagnosis::NothingPlaced) => tracing::warn!(
                 revision = held.layout.revision(),
                 publication = held.publication,
                 monitors = live.len(),
-                "edge: none of this machine's live screens matches the drawn arrangement; \
-                 crossing by cursor is off until one does (local input, the console, and the \
-                 escape gesture still end a grant)"
-            );
+                "edge: none of this machine's live screens is placed in the drawn arrangement \
+                 (their ids do not match it); crossing by cursor is off until one is (local \
+                 input, the console, and the escape gesture still end a grant)"
+            ),
+            Some(InertDiagnosis::NothingAbuts) => tracing::warn!(
+                revision = held.layout.revision(),
+                publication = held.publication,
+                monitors = live.len(),
+                placed = map.placed_monitors(),
+                "edge: the drawn arrangement places this machine's live screens, but none of \
+                 them touches the peer's, so there is no crossing from this machine right now \
+                 (local input, the console, and the escape gesture still end a grant)"
+            ),
+            None => {}
         }
         map
     })
     .republished_by(move || publications.borrow().publication)
+}
+
+/// Why a derived map has nowhere to cross, when it has nowhere to cross.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InertDiagnosis {
+    /// No live screen is placed in the drawing: identity failed, so the
+    /// remedy is redrawing (or the legacy-id warning), not geometry.
+    NothingPlaced,
+    /// Live screens are placed, but none abuts a peer monitor — a legal
+    /// arrangement that simply gives no crossing from this machine now,
+    /// for example a laptop with its lid open and its externals unplugged.
+    NothingAbuts,
+}
+
+/// Classify an inert map, or `None` when it has crossings.
+///
+/// Pure, so the wording's two cases are testable without a log capture.
+fn inert_diagnosis(map: &crate::crossing::CrossingMap) -> Option<InertDiagnosis> {
+    if !map.is_inert() {
+        None
+    } else if map.placed_monitors() == 0 {
+        Some(InertDiagnosis::NothingPlaced)
+    } else {
+        Some(InertDiagnosis::NothingAbuts)
+    }
 }
 
 /// Build an edge-detection driver over `initial`, polling `display` every
@@ -1078,8 +1113,8 @@ mod tests {
 
     use super::{
         CrossingKind, DetectedCrossing, EdgeCrossing, EdgeDetector, EdgeMode, EdgeModeUpdate,
-        LiveLayout, REARM_MARGIN, edge_detect, explicit_crossing_source, implicit_crossing_source,
-        live_crossing_source,
+        InertDiagnosis, LiveLayout, REARM_MARGIN, edge_detect, explicit_crossing_source,
+        implicit_crossing_source, inert_diagnosis, live_crossing_source,
     };
     use crate::crossing::{CrossingMap, derive};
     use crate::topology::{
@@ -1193,6 +1228,37 @@ mod tests {
                 height,
             },
         }
+    }
+
+    // ---- the inert-map diagnosis ----
+
+    /// A map with no crossings is blamed on identity only when no live
+    /// screen is placed; a placed screen that abuts nothing is a different
+    /// message, because the ids did match.
+    #[test]
+    fn an_inert_map_is_diagnosed_by_whether_any_live_screen_is_placed() {
+        let arrangement = [
+            (LOCAL, "A", 0, 0, 1000, 1000),
+            (PEER, "B", 1000, 0, 1000, 1000),
+        ];
+
+        // Placed and abutting: nothing to diagnose.
+        let map = drawn_map(&arrangement, &[live("A", 0, 0, 1000, 1000)]);
+        assert_eq!(inert_diagnosis(&map), None);
+
+        // The live id is not in the drawing: identity failed.
+        let map = drawn_map(&arrangement, &[live("Z", 0, 0, 1000, 1000)]);
+        assert_eq!(inert_diagnosis(&map), Some(InertDiagnosis::NothingPlaced));
+
+        // Placed, but the peer is drawn against a screen that is not live
+        // (the lid-open laptop with its externals unplugged).
+        let drawn = [
+            (LOCAL, "A", 0, 0, 1000, 1000),
+            (LOCAL, "C", 1000, 0, 1000, 1000),
+            (PEER, "B", 2000, 0, 1000, 1000),
+        ];
+        let map = drawn_map(&drawn, &[live("A", 0, 0, 1000, 1000)]);
+        assert_eq!(inert_diagnosis(&map), Some(InertDiagnosis::NothingAbuts));
     }
 
     // ---- the pure detector ----

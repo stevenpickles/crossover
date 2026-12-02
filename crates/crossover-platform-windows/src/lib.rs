@@ -41,7 +41,13 @@ pub mod link;
 // id-out half and the refresh rules are tested on every CI OS, though only
 // the Windows backend can fetch the device paths they consume.
 pub mod monitor_identity;
+// Pure reserved-chord rule (ADR 0007's 2026-12-01 addendum), deliberately
+// not Windows-gated for `edid`'s reason: the keyboard hook's Win+L decision
+// is unit-tested on every CI OS, though only the Windows hook calls it.
+pub mod reserved_chord;
 
+#[cfg(windows)]
+pub mod power;
 /// Bounded shutdown for the Win32 message-pump threads (see the module).
 /// Windows-gated with its callers: it logs through `tracing`, which is a
 /// dependency only on Windows.
@@ -53,6 +59,11 @@ pub mod secure_storage;
 pub mod service;
 #[cfg(windows)]
 pub mod service_daemon;
+// End-of-session coordination between the capture window and the
+// application (feature/187). Plain `std`, deliberately not Windows-gated, so
+// it is unit-tested on every CI OS and the application can register its
+// listener unconditionally; only the Windows capture window ever fires it.
+pub mod session_end;
 #[cfg(windows)]
 pub mod spool;
 #[cfg(windows)]
@@ -89,6 +100,8 @@ pub use input::WindowsInputInjector;
 #[cfg(windows)]
 pub use link::WindowsLinkStateProbe;
 #[cfg(windows)]
+pub use power::WindowsResumeSource;
+#[cfg(windows)]
 pub use secure_storage::DpapiSecureStorage;
 #[cfg(windows)]
 pub use service::WindowsServiceManager;
@@ -100,7 +113,9 @@ pub use spool::WindowsSpoolStorage;
 pub use stdio::ensure_standard_streams;
 #[cfg(windows)]
 pub use virtual_file::WindowsVirtualFiles;
-pub use worker_supervisor::{SessionId, WorkerAction, WorkerSupervisor, WorkerSupervisorConfig};
+pub use worker_supervisor::{
+    SessionEvent, SessionId, WorkerAction, WorkerExit, WorkerSupervisor, WorkerSupervisorConfig,
+};
 
 /// Repoint invalid standard streams so output never panics in a console-less
 /// session — a no-op off Windows, where a service-launched process still has

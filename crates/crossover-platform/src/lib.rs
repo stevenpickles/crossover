@@ -1,6 +1,6 @@
 //! Platform abstraction traits for Crossover: clipboard, input capture and
-//! injection, display enumeration, cursor control, secure storage, and
-//! local network-link state.
+//! injection, display enumeration, cursor control, secure storage, local
+//! network-link state, and system resume notification.
 //!
 //! Trait definitions only — no OS dependencies. Platform crates such as
 //! `crossover-platform-windows` implement these traits; nothing above the
@@ -14,6 +14,7 @@ pub mod fakes;
 pub mod file_blob;
 pub mod input;
 pub mod link;
+pub mod power;
 pub mod secure_storage;
 pub mod service;
 pub mod spool;
@@ -38,6 +39,10 @@ pub use input::{
     PointerEvent, SCROLL_UNITS_PER_DETENT, hid,
 };
 pub use link::{LinkState, LinkStateProbe, UnknownLinkStateProbe};
+pub use power::{
+    NoResumeSource, NoResumeSubscription, ResumeListener, ResumeSubscribeError, ResumeSubscription,
+    SystemResumeSource,
+};
 pub use secure_storage::{
     MAX_STORAGE_KEY_BYTES, SecureStorage, SecureStorageError, validate_storage_key,
 };
