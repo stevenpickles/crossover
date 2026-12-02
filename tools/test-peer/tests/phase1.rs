@@ -247,6 +247,7 @@ async fn supervisor_reestablishes_through_the_test_peer() {
         app.certified,
         std::sync::Arc::new(std::sync::RwLock::new(app.trust)),
         config,
+        crossover_core::ResumeWatch::never(),
     );
 
     // First scripted acceptance: establish, then vanish abruptly.

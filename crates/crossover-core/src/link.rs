@@ -15,8 +15,14 @@
 //! run with no platform probe (or a peer named by a hostname that never
 //! resolved) must degrade to silence rather than to a guess.
 //!
-//! Nothing here influences reconnection. It is read on the way to a log
-//! line and nowhere else.
+//! It is read in two places. On the way to a log line, where it is only
+//! ever a field. And while the outbound supervisor waits to reconnect, where
+//! exactly one thing counts: the link *coming up* (down or unknown, then
+//! up) cuts the wait short, because attempts that failed while the wire was
+//! down said nothing about the peer and should not have pushed the backoff
+//! toward its ceiling (docs/ARCHITECTURE.md §5.3). No state it reports ever
+//! *delays* or *prevents* an attempt — a probe that is wrong costs, at
+//! worst, one early retry.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -42,6 +48,14 @@ impl LinkDiagnostics {
     #[must_use]
     pub fn peer(&self) -> Option<SocketAddr> {
         self.peer
+    }
+
+    /// Whether [`Self::state`] can ever answer anything but
+    /// [`LinkState::Unknown`] — both a peer address and a probe are present.
+    /// A caller that would poll can skip polling a question with no answer.
+    #[must_use]
+    pub fn is_askable(&self) -> bool {
+        self.peer.is_some() && self.probe.is_some()
     }
 
     /// Ask the platform, right now.
@@ -110,6 +124,12 @@ mod tests {
         );
         // Neither.
         assert_eq!(LinkDiagnostics::default().state(), LinkState::Unknown);
+
+        // And only the complete pair is worth polling.
+        assert!(!LinkDiagnostics::new(Some(peer()), None).is_askable());
+        assert!(!no_peer.is_askable());
+        assert!(!LinkDiagnostics::default().is_askable());
+        assert!(LinkDiagnostics::new(Some(peer()), Some(probe)).is_askable());
     }
 
     #[test]

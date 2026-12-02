@@ -139,7 +139,7 @@ mod tests {
 
     /// Long enough that a pending future is clearly pending, under paused
     /// time where it costs nothing.
-    const QUIET: Duration = Duration::from_secs(60);
+    const QUIET: Duration = Duration::from_mins(1);
 
     async fn fires(watch: &mut ResumeWatch) -> bool {
         timeout(QUIET, watch.resumed()).await.is_ok()

@@ -12,6 +12,22 @@
 //! [`run_session`] is the per-session loop, exposed separately so the
 //! listener side runs the same keepalive and dispatch logic without the
 //! reconnect wrapper.
+//!
+//! Two events cut a reconnect wait short and reset the backoff, because
+//! both say the failures that grew it are no longer evidence about the
+//! peer (hardware check 2026-12-01: 15–30 s from wake to working):
+//!
+//! - **The system resumed** ([`crate::resume`]). A session held across sleep
+//!   is presumed dead and ended at once with
+//!   [`DisconnectReason::SystemResumed`] — through the ordinary disconnect
+//!   path, so control ends and held input is released exactly as for any
+//!   other loss — and the next attempt is made immediately, not after
+//!   whatever the backoff had reached before the machine slept.
+//! - **The local link to the peer came up.** Attempts made while the wire
+//!   was down (a dock's Ethernet takes seconds to return after a wake) fail
+//!   with "network unreachable" and say nothing about the peer; once the
+//!   probe sees the link rise, waiting out a backoff those failures grew
+//!   would only delay a reconnect that can now succeed.
 
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -20,6 +36,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
 
+use crossover_platform::LinkState;
 use crossover_protocol::RawFrame;
 use crossover_protocol::hello::MessageType;
 use crossover_security::{CertifiedIdentity, DeviceIdentity, TrustStore};
@@ -29,6 +46,16 @@ use crate::net::{
     EstablishedSession, LocalNode, SessionError, SessionInfo, SessionOptions, connect,
 };
 use crate::outbound::{OutboundReceiver, OutboundSender, outbound_channel};
+use crate::resume::ResumeWatch;
+
+/// How often a reconnect wait asks whether the local link to the peer has
+/// come up.
+///
+/// Matches the backoff's floor: a link that rises is retried no later than
+/// a fresh backoff would have retried it. Two kernel-table reads per tick
+/// on Windows (`LinkStateProbe`'s cheap, non-blocking contract), and only
+/// while disconnected — a connected session never polls.
+const LINK_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Bounded exponential backoff between reconnection attempts.
 #[derive(Debug, Clone)]
@@ -190,6 +217,13 @@ pub enum DisconnectReason {
     /// (docs/ARCHITECTURE.md §9).
     #[error("session event consumer stalled: {reason}")]
     EventConsumerStalled { reason: String },
+    /// The system resumed from sleep or hibernation while this session was
+    /// held. Ended deliberately, not detected: a connection that carried no
+    /// traffic while the machine slept is almost certainly dead (the peer's
+    /// keepalive gave up on it), and waiting for this side's keepalive to
+    /// agree only delays the reconnect (see [`crate::resume`]).
+    #[error("system resumed from sleep; the session was presumed dead")]
+    SystemResumed,
     /// The local side asked the supervisor to stop.
     #[error("shutdown requested locally")]
     ShutdownRequested,
@@ -212,7 +246,8 @@ impl DisconnectReason {
     ///   as effectively.
     ///
     /// The rest do not: a protocol violation and a stalled event consumer
-    /// are decided from data already in hand, and [`Self::PeerClosed`] is a
+    /// are decided from data already in hand, a resume is a local decision
+    /// taken before the link was even looked at, and [`Self::PeerClosed`] is a
     /// clean shutdown handshake, which a link that has gone down cannot
     /// deliver. Asking anyway would add a field whose value carries no
     /// information — noise that dilutes the one line where it matters.
@@ -291,6 +326,10 @@ impl SupervisorHandle {
 ///
 /// Trust is read (snapshotted) at every establishment attempt, so pairing
 /// changes and revocations apply to the next connection automatically.
+///
+/// `resumed` reports system resumes ([`crate::resume`]): each one ends the
+/// live session (or abandons an in-flight attempt, or cuts a backoff wait
+/// short) and reconnects immediately. [`ResumeWatch::never`] opts out.
 #[must_use]
 pub fn supervise_outbound(
     peer_addr: String,
@@ -298,6 +337,7 @@ pub fn supervise_outbound(
     certified: CertifiedIdentity,
     trust: Arc<RwLock<TrustStore>>,
     config: SupervisorConfig,
+    resumed: ResumeWatch,
 ) -> (SupervisorHandle, mpsc::Receiver<SessionEvent>) {
     let (events_tx, events_rx) = mpsc::channel(64);
     let (outbound_tx, outbound_rx) = outbound_channel();
@@ -312,6 +352,7 @@ pub fn supervise_outbound(
         events_tx,
         outbound_rx,
         shutdown_rx,
+        resumed,
     ));
 
     (
@@ -333,6 +374,7 @@ async fn run_supervisor(
     events: mpsc::Sender<SessionEvent>,
     mut outbound: OutboundReceiver,
     mut shutdown: watch::Receiver<bool>,
+    mut resumed: ResumeWatch,
 ) {
     let mut attempt: u32 = 0;
     // Where to point the link probe when an attempt never reaches a socket.
@@ -355,7 +397,22 @@ async fn run_supervisor(
             trust: &trust_snapshot,
         };
 
-        match connect(peer_addr.as_str(), &local, &config.session).await {
+        // An attempt in flight when the machine slept is talking to a
+        // network that may no longer exist (its SYN went out before the
+        // suspend), and would sit out the establishment timeout before
+        // failing. Abandon it and start a fresh one.
+        let attempted = tokio::select! {
+            result = connect(peer_addr.as_str(), &local, &config.session) => result,
+            () = resumed.resumed() => {
+                tracing::info!(
+                    peer_addr = %peer_addr,
+                    "abandoning a connect attempt begun before the system resumed; retrying now"
+                );
+                attempt = 0;
+                continue;
+            }
+        };
+        match attempted {
             Ok(session) => {
                 let info = session.info().clone();
                 peer_socket = session.link().peer().or(peer_socket);
@@ -373,26 +430,27 @@ async fn run_supervisor(
                     &events,
                     &mut outbound,
                     &mut shutdown,
+                    &mut resumed,
                     &config.keepalive,
                 )
                 .await;
-                // Reset the backoff only if the session was stable — a real
-                // recovery. A session that dies fast is a flap, and letting
-                // the backoff keep climbing stops a broken link from churning.
-                if config.reconnect.resets_backoff(established_at.elapsed()) {
-                    attempt = 0;
-                }
-                let is_shutdown = matches!(reason, DisconnectReason::ShutdownRequested);
-                let retry_in = (!is_shutdown).then(|| config.reconnect.delay_for_attempt(attempt));
+                let next = AfterSession::decide(
+                    &config.reconnect,
+                    &reason,
+                    established_at.elapsed(),
+                    &mut attempt,
+                );
                 let _ = events
                     .send(SessionEvent::Disconnected {
                         session_id: info.session_id,
                         reason,
-                        retry_in,
+                        retry_in: next.retry_in(),
                     })
                     .await;
-                if is_shutdown {
-                    break;
+                match next {
+                    AfterSession::Stop => break,
+                    AfterSession::RetryNow => continue,
+                    AfterSession::Backoff(_) => {}
                 }
             }
             Err(error) => {
@@ -419,19 +477,174 @@ async fn run_supervisor(
             }
         }
 
-        // Wait out the backoff, but wake immediately on shutdown.
+        // Wait out the backoff — but stop on shutdown, and retry at once
+        // with a fresh backoff on a resume or on the local link coming up.
         let delay = config.reconnect.delay_for_attempt(attempt);
         attempt = attempt.saturating_add(1);
+        let link = LinkDiagnostics::new(peer_socket, config.session.link_probe.clone());
+        let woke = wait_to_retry(delay, &mut shutdown, &mut resumed, &link).await;
+        if woke == RetryWake::Shutdown {
+            break;
+        }
+        attempt = woke.next_attempt(attempt);
+    }
+    tracing::info!(peer_addr = %peer_addr, "supervisor stopped");
+}
+
+/// The supervisor's next move once a session has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterSession {
+    /// Shutdown was requested: no retry.
+    Stop,
+    /// The session ended on a resume: retry with no wait at all.
+    RetryNow,
+    /// The ordinary case: retry after this backoff delay.
+    Backoff(Duration),
+}
+
+impl AfterSession {
+    /// Decide the next move for a session that ended for `reason` after
+    /// `lifetime`, updating the attempt counter.
+    ///
+    /// Pure, so the policy is pinned without a socket or a clock
+    /// (docs/TESTING.md §1.1):
+    ///
+    /// - The backoff resets only after a session that was stable — a real
+    ///   recovery. One that dies fast is a flap, and letting the backoff
+    ///   keep climbing stops a broken link from churning.
+    /// - A resume resets it whatever the session's age, and skips the wait:
+    ///   the ending was this side's decision, not evidence of a broken link,
+    ///   and leaving the counter at zero means a failure while the network
+    ///   is still coming back waits the floor delay, not more.
+    fn decide(
+        policy: &ReconnectPolicy,
+        reason: &DisconnectReason,
+        lifetime: Duration,
+        attempt: &mut u32,
+    ) -> Self {
+        let after_resume = matches!(reason, DisconnectReason::SystemResumed);
+        if after_resume || policy.resets_backoff(lifetime) {
+            *attempt = 0;
+        }
+        match reason {
+            DisconnectReason::ShutdownRequested => Self::Stop,
+            DisconnectReason::SystemResumed => Self::RetryNow,
+            _ => Self::Backoff(policy.delay_for_attempt(*attempt)),
+        }
+    }
+
+    /// What the `Disconnected` event reports as the next retry.
+    fn retry_in(self) -> Option<Duration> {
+        match self {
+            Self::Stop => None,
+            Self::RetryNow => Some(Duration::ZERO),
+            Self::Backoff(delay) => Some(delay),
+        }
+    }
+}
+
+/// What ended a reconnect wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryWake {
+    /// The backoff delay ran out: the ordinary case.
+    Elapsed,
+    /// The supervisor was asked to stop.
+    Shutdown,
+    /// The system resumed from sleep.
+    Resumed,
+    /// The local link to the peer went from not-up to up.
+    LinkUp,
+}
+
+impl RetryWake {
+    /// The attempt counter to carry into the next attempt.
+    ///
+    /// A resume or a rising link resets it: the failures that grew it
+    /// happened while the machine slept or its wire was down, so they are
+    /// evidence about this machine, not the peer, and must not leave the
+    /// next failure waiting toward the ceiling. Everything else keeps the
+    /// escalation, so a peer that is genuinely gone is still retried ever
+    /// more slowly.
+    fn next_attempt(self, attempt: u32) -> u32 {
+        match self {
+            Self::Resumed | Self::LinkUp => 0,
+            Self::Elapsed | Self::Shutdown => attempt,
+        }
+    }
+}
+
+/// Watches a sequence of link-state readings for the moment the link comes
+/// up.
+///
+/// An *edge*, not a level, on purpose: a link that is up throughout says
+/// the failures are the peer's, and must not shortcut the backoff at every
+/// poll — that would retry a dead peer every [`LINK_POLL_INTERVAL`] forever.
+/// `Unknown` counts as "not up", because the commonest unknown during an
+/// outage is "no route to the peer at all", and the route reappearing *is*
+/// the link coming back.
+#[derive(Debug, Clone, Copy)]
+struct LinkRise {
+    last: LinkState,
+}
+
+impl LinkRise {
+    /// Start watching from `state`, the reading at the start of the wait.
+    fn from(state: LinkState) -> Self {
+        Self { last: state }
+    }
+
+    /// Fold in a new reading; `true` exactly when it is the rise.
+    fn observe(&mut self, now: LinkState) -> bool {
+        let rose = self.last != LinkState::Up && now == LinkState::Up;
+        self.last = now;
+        rose
+    }
+}
+
+/// Wait up to `delay` before the next connect attempt, saying why the wait
+/// ended (see [`RetryWake`]).
+///
+/// The link is polled only when it can answer
+/// ([`LinkDiagnostics::is_askable`]); a run with no probe or no peer
+/// address waits exactly as it did before the link could cut a wait short.
+async fn wait_to_retry(
+    delay: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+    resumed: &mut ResumeWatch,
+    link: &LinkDiagnostics,
+) -> RetryWake {
+    let askable = link.is_askable();
+    let mut rise = LinkRise::from(if askable {
+        link.state()
+    } else {
+        LinkState::Unknown
+    });
+    let mut poll =
+        tokio::time::interval_at(Instant::now() + LINK_POLL_INTERVAL, LINK_POLL_INTERVAL);
+    poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let deadline = tokio::time::sleep(delay);
+    tokio::pin!(deadline);
+    loop {
         tokio::select! {
-            () = tokio::time::sleep(delay) => {}
+            () = &mut deadline => return RetryWake::Elapsed,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    break;
+                    return RetryWake::Shutdown;
+                }
+            }
+            () = resumed.resumed() => return RetryWake::Resumed,
+            _ = poll.tick(), if askable => {
+                if rise.observe(link.state()) {
+                    tracing::info!(
+                        peer = ?link.peer(),
+                        local_link = LinkState::Up.as_field(),
+                        "local link to the peer came up; retrying now"
+                    );
+                    return RetryWake::LinkUp;
                 }
             }
         }
     }
-    tracing::info!(peer_addr = %peer_addr, "supervisor stopped");
 }
 
 /// Drive one established session until it ends: answer `Ping`s, send
@@ -451,6 +664,12 @@ async fn run_supervisor(
 /// below and the `Pong` in [`dispatch_frame`] go straight to the writer,
 /// which is the strongest form of High there is.
 ///
+/// A system resume reported on `resumed` ends the session with
+/// [`DisconnectReason::SystemResumed`]: on either role, a session held
+/// across sleep is presumed dead, and ending it here means the caller's
+/// ordinary disconnect handling — control ended, held input released —
+/// runs now rather than after the keepalive timeout.
+///
 /// Exposed so the listener side runs identical session semantics without
 /// the reconnect wrapper.
 pub async fn run_session(
@@ -458,6 +677,7 @@ pub async fn run_session(
     events: &mpsc::Sender<SessionEvent>,
     outbound: &mut OutboundReceiver,
     shutdown: &mut watch::Receiver<bool>,
+    resumed: &mut ResumeWatch,
     keepalive: &KeepaliveConfig,
 ) -> DisconnectReason {
     let session_id = session.info().session_id;
@@ -477,6 +697,7 @@ pub async fn run_session(
                     break DisconnectReason::ShutdownRequested;
                 }
             }
+            () = resumed.resumed() => break DisconnectReason::SystemResumed,
             maybe = outbound.recv() => {
                 match maybe {
                     Some(frame) => {
@@ -609,6 +830,17 @@ fn log_connect_failed(
 fn log_session_end(session_id: Uuid, reason: &DisconnectReason, link: &LinkDiagnostics) {
     if matches!(reason, DisconnectReason::ShutdownRequested) {
         tracing::info!(session_id = %session_id, state = "closed", "session shut down");
+        return;
+    }
+    if matches!(reason, DisconnectReason::SystemResumed) {
+        // Expected and deliberate, so not a warning; the resume itself was
+        // logged once already, this names which session it cost.
+        tracing::info!(
+            session_id = %session_id,
+            error = %reason,
+            state = "disconnected",
+            "session ended on system resume"
+        );
         return;
     }
     if !reason.may_be_a_local_link_failure() {
@@ -938,12 +1170,14 @@ mod tests {
     use crossover_security::{CertifiedIdentity, DeviceIdentity, TrustStore, TrustedPeer};
 
     use super::{
-        DisconnectReason, KeepaliveConfig, ReconnectPolicy, SessionEvent, SupervisorConfig,
-        log_connect_failed, log_session_end, run_session, supervise_outbound,
+        AfterSession, DisconnectReason, KeepaliveConfig, LINK_POLL_INTERVAL, LinkRise,
+        ReconnectPolicy, RetryWake, SessionEvent, SupervisorConfig, log_connect_failed,
+        log_session_end, run_session, supervise_outbound, wait_to_retry,
     };
     use crate::link::LinkDiagnostics;
     use crate::net::{LocalNode, SessionError, SessionListener, SessionOptions};
     use crate::outbound::outbound_channel;
+    use crate::resume::{ResumeNotifier, ResumeWatch};
 
     // --- keepalive configuration ---
 
@@ -1440,6 +1674,7 @@ mod tests {
             a.certified,
             Arc::new(RwLock::new(a.trust)),
             fast_config(),
+            ResumeWatch::never(),
         );
 
         let (b_local, opts) = (b.local(), SessionOptions::default());
@@ -1500,6 +1735,7 @@ mod tests {
             a.certified,
             Arc::new(RwLock::new(a.trust)),
             config,
+            ResumeWatch::never(),
         );
 
         // Accept, then never read: pings go unanswered.
@@ -1540,6 +1776,7 @@ mod tests {
             a.certified,
             Arc::new(RwLock::new(a.trust)),
             config,
+            ResumeWatch::never(),
         );
 
         // Listener side runs the same session loop (answers pings) with a
@@ -1557,6 +1794,7 @@ mod tests {
                 &server_events_tx,
                 &mut server_out_rx,
                 &mut server_shutdown_rx,
+                &mut ResumeWatch::never(),
                 &server_keepalive,
             )
             .await
@@ -1596,5 +1834,385 @@ mod tests {
             reason,
             DisconnectReason::PeerClosed | DisconnectReason::Transport { .. }
         ));
+    }
+
+    // --- reconnecting after a wake (hardware check 2026-12-01) ---
+
+    /// Only the *rise* counts. A link that is up throughout says the
+    /// failures are the peer's, and must never shortcut the backoff — that
+    /// would retry a dead peer every poll forever.
+    #[test]
+    fn only_a_link_coming_up_is_a_rise() {
+        use crossover_platform::LinkState::{Down, Unknown, Up};
+
+        let mut from_down = LinkRise::from(Down);
+        assert!(!from_down.observe(Down));
+        assert!(from_down.observe(Up));
+        assert!(!from_down.observe(Up), "a level is not an edge");
+        assert!(!from_down.observe(Down));
+        assert!(from_down.observe(Up), "a second outage rises again");
+
+        // No route to the peer reads Unknown; the route returning is the
+        // link coming back.
+        assert!(LinkRise::from(Unknown).observe(Up));
+
+        let mut steady = LinkRise::from(Up);
+        for _ in 0..10 {
+            assert!(!steady.observe(Up));
+        }
+        assert!(!LinkRise::from(Down).observe(Unknown));
+    }
+
+    /// After a session ends: a resume retries now with a reset counter even
+    /// for a session too short to count as a recovery; a flap keeps
+    /// escalating; shutdown stops.
+    #[test]
+    fn a_session_ended_by_a_resume_retries_now_with_a_fresh_backoff() {
+        let policy = ReconnectPolicy::default();
+        let short = Duration::from_secs(1);
+
+        let mut attempt = 5;
+        let next = AfterSession::decide(
+            &policy,
+            &DisconnectReason::SystemResumed,
+            short,
+            &mut attempt,
+        );
+        assert_eq!(next, AfterSession::RetryNow);
+        assert_eq!(next.retry_in(), Some(Duration::ZERO));
+        assert_eq!(attempt, 0);
+
+        let mut attempt = 5;
+        let next = AfterSession::decide(
+            &policy,
+            &DisconnectReason::KeepaliveTimeout,
+            short,
+            &mut attempt,
+        );
+        assert_eq!(attempt, 5, "a flap must not reset the backoff");
+        assert_eq!(next, AfterSession::Backoff(policy.delay_for_attempt(5)));
+
+        let mut attempt = 5;
+        let next = AfterSession::decide(
+            &policy,
+            &DisconnectReason::KeepaliveTimeout,
+            policy.reset_after,
+            &mut attempt,
+        );
+        assert_eq!(attempt, 0);
+        assert_eq!(next.retry_in(), Some(policy.initial_delay));
+
+        let mut attempt = 5;
+        let next = AfterSession::decide(
+            &policy,
+            &DisconnectReason::ShutdownRequested,
+            short,
+            &mut attempt,
+        );
+        assert_eq!(next, AfterSession::Stop);
+        assert_eq!(next.retry_in(), None);
+    }
+
+    #[test]
+    fn a_resume_or_a_rising_link_resets_the_backoff_and_nothing_else_does() {
+        assert_eq!(RetryWake::Resumed.next_attempt(7), 0);
+        assert_eq!(RetryWake::LinkUp.next_attempt(7), 0);
+        assert_eq!(RetryWake::Elapsed.next_attempt(7), 7);
+        assert_eq!(RetryWake::Shutdown.next_attempt(7), 7);
+    }
+
+    /// A literal peer address the wait can ask the probe about.
+    fn probed(state: LinkState) -> (LinkDiagnostics, Arc<FakeLinkStateProbe>) {
+        let probe = Arc::new(FakeLinkStateProbe::answering(state));
+        let link = LinkDiagnostics::new(
+            Some("192.0.2.31:27677".parse().unwrap()),
+            Some(probe.clone()),
+        );
+        (link, probe)
+    }
+
+    /// The motivating case: attempts failed while the dock's Ethernet was
+    /// still down after a wake, pushing the backoff to 30 s. The link
+    /// coming up must end that wait within one poll, not 30 s later.
+    #[tokio::test(start_paused = true)]
+    async fn the_link_coming_up_ends_a_long_wait_within_a_poll() {
+        let (link, probe) = probed(LinkState::Down);
+        let (_shutdown_tx, mut shutdown) = watch::channel(false);
+        let mut resumed = ResumeWatch::never();
+        let started = tokio::time::Instant::now();
+        let wait = wait_to_retry(Duration::from_secs(30), &mut shutdown, &mut resumed, &link);
+        let raise = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            probe.set_answer(LinkState::Up);
+        };
+        let (woke, ()) = tokio::join!(wait, raise);
+        assert_eq!(woke, RetryWake::LinkUp);
+        assert!(
+            started.elapsed() <= Duration::from_secs(3) + LINK_POLL_INTERVAL,
+            "woke after {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_stays_up_waits_out_the_full_backoff() {
+        let (link, probe) = probed(LinkState::Up);
+        let (_shutdown_tx, mut shutdown) = watch::channel(false);
+        let mut resumed = ResumeWatch::never();
+        let started = tokio::time::Instant::now();
+        let woke = wait_to_retry(Duration::from_secs(30), &mut shutdown, &mut resumed, &link).await;
+        assert_eq!(woke, RetryWake::Elapsed);
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+        // It really was watching, not ignoring the probe.
+        assert!(probe.asked_about().len() > 10);
+    }
+
+    /// No probe (a non-Windows build) or no peer address: the wait is
+    /// exactly the backoff it was before links could cut it short, and
+    /// nothing is polled.
+    #[tokio::test(start_paused = true)]
+    async fn an_unaskable_link_is_not_polled_and_changes_nothing() {
+        let probe = Arc::new(FakeLinkStateProbe::answering(LinkState::Up));
+        let no_peer = LinkDiagnostics::new(None, Some(probe.clone()));
+        let (_shutdown_tx, mut shutdown) = watch::channel(false);
+        let mut resumed = ResumeWatch::never();
+        let started = tokio::time::Instant::now();
+        let woke = wait_to_retry(
+            Duration::from_secs(8),
+            &mut shutdown,
+            &mut resumed,
+            &no_peer,
+        )
+        .await;
+        assert_eq!(woke, RetryWake::Elapsed);
+        assert_eq!(started.elapsed(), Duration::from_secs(8));
+        assert!(probe.asked_about().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_or_a_shutdown_ends_the_wait_at_once() {
+        let (link, _probe) = probed(LinkState::Up);
+        let (shutdown_tx, mut shutdown) = watch::channel(false);
+        let notifier = ResumeNotifier::new();
+        let mut resumed = notifier.watch();
+
+        let started = tokio::time::Instant::now();
+        notifier.notify();
+        let woke = wait_to_retry(Duration::from_secs(30), &mut shutdown, &mut resumed, &link).await;
+        assert_eq!(woke, RetryWake::Resumed);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        shutdown_tx.send(true).unwrap();
+        let woke = wait_to_retry(Duration::from_secs(30), &mut shutdown, &mut resumed, &link).await;
+        assert_eq!(woke, RetryWake::Shutdown);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// A backoff long enough that a test which saw a second event in
+    /// seconds can only have seen it because something cut the wait short.
+    fn slow_backoff_config() -> SupervisorConfig {
+        let mut config = fast_config();
+        config.reconnect = ReconnectPolicy {
+            initial_delay: Duration::from_secs(20),
+            max_delay: Duration::from_mins(10),
+            reset_after: Duration::from_mins(10),
+        };
+        config
+    }
+
+    /// Generous: a refused loopback connect takes about two seconds on
+    /// Windows, which retries the SYN before believing the RST.
+    async fn next_event_slowly(rx: &mut mpsc::Receiver<SessionEvent>) -> SessionEvent {
+        timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("timed out waiting for a session event")
+            .expect("event channel closed unexpectedly")
+    }
+
+    /// An address nothing listens on, as a literal so the link probe can be
+    /// asked about it.
+    fn refused_addr() -> String {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        drop(socket);
+        addr.to_string()
+    }
+
+    /// The dialing side's half of the fix, end to end: a resume ends the
+    /// live session as `SystemResumed` — through the ordinary `Disconnected`
+    /// event, which is what ends control and releases held input in the
+    /// application — and the reconnect follows at once, not after the
+    /// 20 s this configuration would otherwise wait.
+    #[tokio::test]
+    async fn a_resume_ends_the_live_session_and_reconnects_at_once() {
+        let mut a = Node::new("connector");
+        let mut b = Node::new("listener");
+        a.trust_peer(&b);
+        b.trust_peer(&a);
+
+        let listener = SessionListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let notifier = ResumeNotifier::new();
+        let (handle, mut events) = supervise_outbound(
+            addr,
+            a.identity,
+            a.certified,
+            Arc::new(RwLock::new(a.trust)),
+            slow_backoff_config(),
+            notifier.watch(),
+        );
+
+        let (b_local, opts) = (b.local(), SessionOptions::default());
+        let _first = listener.accept(&b_local, &opts).await.unwrap();
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Established(_)
+        ));
+
+        notifier.notify();
+        match next_event(&mut events).await {
+            SessionEvent::Disconnected {
+                reason, retry_in, ..
+            } => {
+                assert_eq!(reason, DisconnectReason::SystemResumed);
+                assert_eq!(retry_in, Some(Duration::ZERO));
+            }
+            other => panic!("expected Disconnected, got {other:?}"),
+        }
+
+        let _second = timeout(Duration::from_secs(5), listener.accept(&b_local, &opts))
+            .await
+            .expect("the reconnect waited out the backoff instead of retrying at once")
+            .unwrap();
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Established(_)
+        ));
+        handle.shutdown();
+    }
+
+    /// The listening side's half: its own resume ends the session it is
+    /// holding, so its accept loop is free for the dialer's new connection
+    /// instead of sitting out a keepalive timeout on a dead one. The close
+    /// is the ordinary graceful one — the dialer sees the peer close.
+    #[tokio::test]
+    async fn a_resume_ends_a_listener_held_session_cleanly() {
+        let mut a = Node::new("connector");
+        let mut b = Node::new("listener");
+        a.trust_peer(&b);
+        b.trust_peer(&a);
+
+        let listener = SessionListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (handle, mut events) = supervise_outbound(
+            addr,
+            a.identity,
+            a.certified,
+            Arc::new(RwLock::new(a.trust)),
+            slow_backoff_config(),
+            ResumeWatch::never(),
+        );
+
+        let (b_local, opts) = (b.local(), SessionOptions::default());
+        let server_session = listener.accept(&b_local, &opts).await.unwrap();
+        let notifier = ResumeNotifier::new();
+        let mut server_resumed = notifier.watch();
+        let (server_events_tx, _server_events_rx) = mpsc::channel(16);
+        let (_server_out_tx, mut server_out_rx) = outbound_channel();
+        let (_server_shutdown_tx, mut server_shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            run_session(
+                server_session,
+                &server_events_tx,
+                &mut server_out_rx,
+                &mut server_shutdown_rx,
+                &mut server_resumed,
+                &KeepaliveConfig::default(),
+            )
+            .await
+        });
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Established(_)
+        ));
+
+        notifier.notify();
+        let reason = timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("the held session outlived the resume")
+            .unwrap();
+        assert_eq!(reason, DisconnectReason::SystemResumed);
+        match next_event(&mut events).await {
+            SessionEvent::Disconnected { reason, .. } => {
+                assert_eq!(reason, DisconnectReason::PeerClosed);
+            }
+            other => panic!("expected Disconnected, got {other:?}"),
+        }
+        handle.shutdown();
+    }
+
+    /// A resume during a backoff wait retries at once *and* with a reset
+    /// backoff: the next failure waits the floor delay again, not double.
+    #[tokio::test]
+    async fn a_resume_cuts_a_backoff_wait_short_and_resets_it() {
+        let a = Node::new("connector");
+        let notifier = ResumeNotifier::new();
+        let (handle, mut events) = supervise_outbound(
+            refused_addr(),
+            a.identity,
+            a.certified,
+            Arc::new(RwLock::new(a.trust)),
+            slow_backoff_config(),
+            notifier.watch(),
+        );
+
+        let SessionEvent::ConnectFailed { retry_in, .. } = next_event_slowly(&mut events).await
+        else {
+            panic!("expected ConnectFailed");
+        };
+        assert_eq!(retry_in, Duration::from_secs(20));
+
+        notifier.notify();
+        let SessionEvent::ConnectFailed { retry_in, .. } = next_event_slowly(&mut events).await
+        else {
+            panic!("expected ConnectFailed");
+        };
+        // Not 40 s: the failure before the resume no longer counts.
+        assert_eq!(retry_in, Duration::from_secs(20));
+        handle.shutdown();
+    }
+
+    /// The other half of the wake delay: attempts that failed while the
+    /// local wire was down. The probe seeing the link rise retries at once
+    /// with a reset backoff.
+    #[tokio::test]
+    async fn the_local_link_coming_up_cuts_a_backoff_wait_short() {
+        let a = Node::new("connector");
+        let (probe_link, probe) = probed(LinkState::Down);
+        drop(probe_link);
+        let mut config = slow_backoff_config();
+        config.session.link_probe = Some(probe.clone());
+        let (handle, mut events) = supervise_outbound(
+            refused_addr(),
+            a.identity,
+            a.certified,
+            Arc::new(RwLock::new(a.trust)),
+            config,
+            ResumeWatch::never(),
+        );
+
+        let SessionEvent::ConnectFailed { retry_in, .. } = next_event_slowly(&mut events).await
+        else {
+            panic!("expected ConnectFailed");
+        };
+        assert_eq!(retry_in, Duration::from_secs(20));
+
+        probe.set_answer(LinkState::Up);
+        let SessionEvent::ConnectFailed { retry_in, .. } = next_event_slowly(&mut events).await
+        else {
+            panic!("expected ConnectFailed");
+        };
+        assert_eq!(retry_in, Duration::from_secs(20));
+        handle.shutdown();
     }
 }

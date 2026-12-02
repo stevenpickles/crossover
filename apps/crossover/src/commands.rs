@@ -22,8 +22,8 @@ use crossover_core::supervision::{
 use crossover_core::{
     ClipboardConfig, ClipboardGrant, ControlConfig, ControlNotice, CrossingKind, CrossingMap,
     EdgeCrossing, EdgeDetectDriver, FileReceive, FileSend, FrameTarget, InputControlEvent,
-    InputGrant, LiveLayout, LocalNode, Metrics, OutboundSender, SeamlessInputs, SessionCommand,
-    SessionListener, SessionOptions, SyncEvent, clipboard_sync, edge_detect,
+    InputGrant, LiveLayout, LocalNode, Metrics, OutboundSender, ResumeNotifier, SeamlessInputs,
+    SessionCommand, SessionListener, SessionOptions, SyncEvent, clipboard_sync, edge_detect,
     implicit_crossing_source, input_control, live_crossing_source, outbound_channel,
 };
 use crossover_platform::DisplayInfo;
@@ -1298,6 +1298,10 @@ pub async fn run(
     // One set of establishment options for both roles.
     let session_options = session_options(&metrics, advertised);
 
+    // System resume, for both roles (docs/ARCHITECTURE.md §5.3); the
+    // subscription lives as long as the run.
+    let (resume, _resume_subscription) = watch_for_resumes();
+
     // Outbound role: supervised session with automatic reconnect.
     let (handle, events) = start_outbound(
         connect.as_ref(),
@@ -1305,6 +1309,7 @@ pub async fn run(
         &certified,
         &store,
         &session_options,
+        &resume,
     );
 
     spawn_command_mux(Arc::clone(&registry), commands, Some(Arc::clone(&metrics)));
@@ -1334,6 +1339,7 @@ pub async fn run(
             &registry,
             &metrics,
             &session_options,
+            &resume,
         ) => {}
         () = outbound_event_loop(
             events,
@@ -1467,16 +1473,42 @@ fn print_execution_metrics(metrics: &Metrics) {
     report.log(false);
 }
 
+/// A resume notifier subscribed to the platform's resume notifications,
+/// for the life of the returned subscription.
+///
+/// A refusal is logged, never fatal: without it a wake is still recovered
+/// from, at keepalive speed rather than at once.
+fn watch_for_resumes() -> (
+    ResumeNotifier,
+    Option<Box<dyn crossover_platform::ResumeSubscription>>,
+) {
+    let resume = ResumeNotifier::new();
+    let subscription = match resume.attach(&*crate::storage::open_resume_source()) {
+        Ok(subscription) => Some(subscription),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "not watching for system resume; a session held across sleep will end \
+                 only when its keepalive times out"
+            );
+            None
+        }
+    };
+    (resume, subscription)
+}
+
 /// Start the outbound role if an address was given: a supervised session
 /// with automatic reconnect, its `SessionOptions` carrying the metrics
-/// registry so its traffic is counted like the inbound side's. Returns
-/// `(None, None)` for a listen-only run.
+/// registry so its traffic is counted like the inbound side's, and woken by
+/// `resume` when the machine wakes. Returns `(None, None)` for a
+/// listen-only run.
 fn start_outbound(
     connect: Option<&String>,
     identity: &DeviceIdentity,
     certified: &CertifiedIdentity,
     store: &TrustStore,
     session_options: &SessionOptions,
+    resume: &ResumeNotifier,
 ) -> (
     Option<Arc<crossover_core::supervision::SupervisorHandle>>,
     Option<mpsc::Receiver<SessionEvent>>,
@@ -1495,6 +1527,7 @@ fn start_outbound(
         certified.clone(),
         Arc::new(RwLock::new(store.clone())),
         supervisor_config,
+        resume.watch(),
     );
     (Some(Arc::new(handle)), Some(events))
 }
@@ -2948,6 +2981,10 @@ async fn listener_loop(
     // directions at once, and the listener's log was just as misleading
     // during the incident — and advertises the same capabilities.
     options: &SessionOptions,
+    // System resumes: a session this side holds across its own sleep is
+    // ended at once, freeing the one-at-a-time accept loop for the
+    // dialer's reconnect instead of holding it for a keepalive timeout.
+    resume: &ResumeNotifier,
 ) {
     let Some(listener) = listener else {
         return std::future::pending().await;
@@ -3004,11 +3041,15 @@ async fn listener_loop(
                         }
                     }
                 });
+                // Taken per session, after the accept: a resume that came
+                // before this session existed is not this session's.
+                let mut resumed = resume.watch();
                 let reason = run_session(
                     session,
                     &events_tx,
                     &mut outbound_rx,
                     &mut shutdown_rx,
+                    &mut resumed,
                     &keepalive,
                 )
                 .await;

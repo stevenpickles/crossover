@@ -59,6 +59,25 @@ pub fn open_link_state_probe() -> std::sync::Arc<dyn crossover_platform::LinkSta
     }
 }
 
+/// Open the platform's system-resume source (docs/ARCHITECTURE.md §5.3).
+///
+/// Infallible here for the same reason as the link probe: a run that
+/// cannot hear the machine wake still works, it just reconnects after a
+/// wake at keepalive speed. Platforms with no implementation get the
+/// fallback that never reports a resume — exactly the behaviour before
+/// resume notification existed.
+#[must_use]
+pub fn open_resume_source() -> Box<dyn crossover_platform::SystemResumeSource> {
+    #[cfg(windows)]
+    {
+        Box::new(crossover_platform_windows::WindowsResumeSource)
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(crossover_platform::NoResumeSource)
+    }
+}
+
 /// Open the platform clipboard provider.
 ///
 /// # Errors
