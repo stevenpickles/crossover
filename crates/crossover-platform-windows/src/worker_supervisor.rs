@@ -66,6 +66,11 @@ pub struct WorkerSupervisorConfig {
     /// as the worker is gone. Bounded well inside the SCM's preshutdown
     /// timeout, so the service always reports its stop in time.
     pub session_end_exit_grace_ms: u64,
+    /// How long after a session-end exit an ambiguous exit code is read as
+    /// the session's teardown rather than a crash
+    /// ([`WorkerSupervisor::classify_exit`]). Covers the settle window plus
+    /// the 60 s a relaunched worker waits while its session logs off.
+    pub session_end_exit_window_ms: u64,
 }
 
 impl Default for WorkerSupervisorConfig {
@@ -78,6 +83,7 @@ impl Default for WorkerSupervisorConfig {
             healthy_run_ms: 10_000,
             system_termination_settle_ms: 5_000,
             session_end_exit_grace_ms: 3_000,
+            session_end_exit_window_ms: 70_000,
         }
     }
 }
@@ -152,7 +158,16 @@ impl WorkerExit {
     /// worker exits with it (an error exits 1).
     pub const SESSION_ENDED: u32 = 75;
 
-    /// Classify a process exit code.
+    /// `STATUS_CONTROL_C_EXIT`: how a console process ended by a console
+    /// control event (Ctrl-C, or its console closing) exits by default.
+    pub const CONTROL_C_EXIT: u32 = 0xC000_013A;
+
+    /// `STATUS_DLL_INIT_FAILED`: the process could not start, as when its
+    /// session is already being torn down (or is out of desktop heap).
+    pub const DLL_INIT_FAILED: u32 = 0xC000_0142;
+
+    /// Classify a process exit code on its own, without the context
+    /// [`WorkerSupervisor::classify_exit`] adds.
     #[must_use]
     pub fn from_code(code: u32) -> Self {
         match code {
@@ -225,6 +240,9 @@ pub struct WorkerSupervisor {
     /// is then neither a crash nor an intentional quit — it is a stop *we*
     /// asked for — so it returns the worker to `Idle`, ready to relaunch.
     stop_worker_pending: bool,
+    /// When the first of the current run of session-end exits happened; see
+    /// [`Self::classify_exit`].
+    session_end_since_ms: Option<u64>,
 }
 
 impl WorkerSupervisor {
@@ -239,6 +257,7 @@ impl WorkerSupervisor {
             stopping: None,
             departing_session: None,
             stop_worker_pending: false,
+            session_end_since_ms: None,
         }
     }
 
@@ -271,6 +290,7 @@ impl WorkerSupervisor {
         // A new session is a fresh context: forget the previous run's penalty
         // and any "user quit it" quiescence so a worker is launched for it.
         self.consecutive_crashes = 0;
+        self.session_end_since_ms = None;
         if matches!(self.worker, Worker::Backoff { .. } | Worker::Quiescent) {
             self.worker = Worker::Idle;
         }
@@ -298,6 +318,34 @@ impl WorkerSupervisor {
         }
     }
 
+    /// Classify a worker's exit code in context. Two codes Windows gives a
+    /// process it ends, or will not let start, as a session is torn down
+    /// ([`WorkerExit::CONTROL_C_EXIT`], [`WorkerExit::DLL_INIT_FAILED`]) also
+    /// have ordinary causes, so on their own they are crashes. Only within
+    /// [`WorkerSupervisorConfig::session_end_exit_window_ms`] of a session-end
+    /// exit are they read as the system ending the relaunched worker too. The
+    /// window runs from the first such exit, and these codes do not extend
+    /// it, so a persistent failure falls back to crash backoff.
+    #[must_use]
+    pub fn classify_exit(&self, code: u32, now_ms: u64) -> WorkerExit {
+        match code {
+            WorkerExit::CONTROL_C_EXIT | WorkerExit::DLL_INIT_FAILED
+                if self.in_session_end_window(now_ms) =>
+            {
+                WorkerExit::TerminatedBySystem
+            }
+            _ => WorkerExit::from_code(code),
+        }
+    }
+
+    /// Whether a session-end exit happened recently enough that the session
+    /// may still be going away.
+    fn in_session_end_window(&self, now_ms: u64) -> bool {
+        self.session_end_since_ms.is_some_and(|since_ms| {
+            now_ms.saturating_sub(since_ms) <= self.config.session_end_exit_window_ms
+        })
+    }
+
     /// Record that the worker process exited, and how. Ignored unless a
     /// worker was considered running.
     pub fn note_worker_exited(&mut self, exit: WorkerExit, now_ms: u64) {
@@ -320,6 +368,7 @@ impl WorkerSupervisor {
         match exit {
             WorkerExit::Clean => {
                 self.consecutive_crashes = 0;
+                self.session_end_since_ms = None;
                 self.worker = Worker::Quiescent;
                 return;
             }
@@ -328,26 +377,28 @@ impl WorkerSupervisor {
             // and leaves no session to launch into (or stops the service).
             // If none comes — a cancelled shutdown — relaunch.
             //
-            // Accepted limitation (feature/187 review, ADR 0011's 2026-12-01
-            // addendum): another application holding the shutdown for longer
-            // than the settle window looks exactly like a cancelled one (the
-            // session is active, not departing, and the service is not
-            // stopping), so the worker is relaunched and then the user forces
-            // the shutdown. A slow ordinary logoff, with other applications
-            // taking more than the settle window to close, can do the same.
-            // This is accepted because the relaunched worker answers
-            // end-of-session itself and cannot block the shutdown. The peer
-            // releases on disconnect, and the logoff or preshutdown stops the
-            // worker with its grace when it arrives. Never relaunching after a
-            // session-end exit would bring back the worse bug: no worker at
-            // all after a cancelled shutdown.
+            // The relaunch can still land in a session that is going away
+            // (ADR 0011's 2026-12-02 addendum): an ordinary restart has
+            // taken 9 s to send its logoff notice, and another application
+            // can hold a shutdown for any length of time; neither can be
+            // told from a cancelled one here. What keeps it harmless is the
+            // worker: `crossover run` waits, with no window and no network,
+            // while its own session reports logging off, for at most 60 s.
+            // Past that cap it starts, and the limitation accepted in
+            // feature/187 applies again: it answers end-of-session itself,
+            // the peer releases on disconnect, and the logoff or preshutdown
+            // stops it. Never relaunching would be the worse bug: no worker
+            // at all after a cancelled shutdown.
             WorkerExit::TerminatedBySystem | WorkerExit::SessionEnded => {
+                if !self.in_session_end_window(now_ms) {
+                    self.session_end_since_ms = Some(now_ms);
+                }
                 self.worker = Worker::Backoff {
                     resume_at_ms: now_ms.saturating_add(self.config.system_termination_settle_ms),
                 };
                 return;
             }
-            WorkerExit::Crashed => {}
+            WorkerExit::Crashed => self.session_end_since_ms = None,
         }
         let ran_ms = now_ms.saturating_sub(since_ms);
         self.consecutive_crashes = if ran_ms >= self.config.healthy_run_ms {
@@ -443,8 +494,8 @@ impl WorkerSupervisor {
                 WorkerAction::Launch(session)
             }
             // Also the end of a session-end exit's settle window, which can
-            // relaunch into a shutdown still held by another application —
-            // the accepted limitation noted in `note_worker_exited`.
+            // relaunch into a session still going away; the worker waits that
+            // out itself, as noted in `note_worker_exited`.
             Worker::Backoff { resume_at_ms } => {
                 if now_ms >= resume_at_ms {
                     self.worker = Worker::Running {
@@ -501,6 +552,7 @@ mod tests {
             healthy_run_ms: 10_000,
             system_termination_settle_ms: 3_000,
             session_end_exit_grace_ms: 2_000,
+            session_end_exit_window_ms: 20_000,
         }
     }
 
@@ -905,6 +957,86 @@ mod tests {
 
         sup.note_worker_exited(WorkerExit::Crashed, 63_100);
         assert_eq!(sup.wake_deadline(), Some(64_100));
+    }
+
+    /// The 2026-12-02 restart on machine B: the logoff notice came 9 s after
+    /// the exit, past the settle window. One relaunch (which the worker
+    /// itself sits out), and nothing after the notice.
+    #[test]
+    fn a_restart_outlasting_the_settle_window_relaunches_once_then_stops() {
+        let mut sup = WorkerSupervisor::new(WorkerSupervisorConfig::default());
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+
+        sup.note_worker_exited(WorkerExit::TerminatedBySystem, 60_000);
+        assert_eq!(sup.poll(65_000), WorkerAction::Launch(SESSION));
+        sup.note_worker_exited(WorkerExit::TerminatedBySystem, 67_500);
+        sup.note_session_event(SessionEvent::Logoff(SESSION));
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(80_000), WorkerAction::Idle);
+        sup.request_system_shutdown();
+        assert_eq!(sup.poll(80_100), WorkerAction::Stopped);
+    }
+
+    /// The codes a relaunched worker may die with as its session is torn down
+    /// are not crashes there: no crash penalty, and the settle window again.
+    #[test]
+    fn teardown_codes_soon_after_a_session_end_are_not_crashes() {
+        for code in [0xC000_013A, 0xC000_0142] {
+            let mut sup = WorkerSupervisor::new(config());
+            sup.note_active_session(Some(SESSION));
+            assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+            sup.note_worker_exited(WorkerExit::SessionEnded, 60_000);
+            assert_eq!(sup.poll(63_000), WorkerAction::Launch(SESSION));
+
+            // Any other code is still a crash, even here.
+            assert_eq!(sup.classify_exit(0xC000_0005, 64_000), WorkerExit::Crashed);
+            assert_eq!(sup.classify_exit(1, 64_000), WorkerExit::Crashed);
+            let exit = sup.classify_exit(code, 64_000);
+            assert_eq!(exit, WorkerExit::TerminatedBySystem);
+            sup.note_worker_exited(exit, 64_000);
+            assert_eq!(sup.wake_deadline(), Some(67_000));
+        }
+    }
+
+    /// Outside that context they are crashes, and a worker that keeps dying
+    /// with one cannot hold the window open and dodge the crash backoff.
+    #[test]
+    fn teardown_codes_are_crashes_outside_the_session_end_window() {
+        let mut sup = WorkerSupervisor::new(config());
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+        assert_eq!(sup.classify_exit(0xC000_0142, 10), WorkerExit::Crashed);
+
+        sup.note_worker_exited(WorkerExit::SessionEnded, 60_000);
+        let mut now = 63_000;
+        while now <= 80_000 {
+            assert_eq!(sup.poll(now), WorkerAction::Launch(SESSION));
+            let exit = sup.classify_exit(0xC000_0142, now);
+            assert_eq!(exit, WorkerExit::TerminatedBySystem);
+            sup.note_worker_exited(exit, now);
+            now += 3_000;
+        }
+        assert_eq!(sup.poll(now), WorkerAction::Launch(SESSION));
+        let exit = sup.classify_exit(0xC000_0142, now);
+        assert_eq!(exit, WorkerExit::Crashed);
+        sup.note_worker_exited(exit, now);
+        assert_eq!(sup.wake_deadline(), Some(now + 1_000));
+        // The crash ended the episode.
+        assert_eq!(sup.classify_exit(0xC000_013A, now), WorkerExit::Crashed);
+    }
+
+    /// A new session is a fresh context: an earlier session's end says
+    /// nothing about a worker in this one.
+    #[test]
+    fn a_session_change_ends_the_session_end_window() {
+        let mut sup = WorkerSupervisor::new(config());
+        sup.note_active_session(Some(SESSION));
+        assert_eq!(sup.poll(0), WorkerAction::Launch(SESSION));
+        sup.note_worker_exited(WorkerExit::SessionEnded, 60_000);
+        sup.note_active_session(Some(OTHER_SESSION));
+        assert_eq!(sup.poll(60_100), WorkerAction::Launch(OTHER_SESSION));
+        assert_eq!(sup.classify_exit(0xC000_0142, 60_200), WorkerExit::Crashed);
     }
 
     /// A probe that finds no session ends the departing mark, so a dropped
