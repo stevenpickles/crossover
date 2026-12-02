@@ -215,6 +215,11 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    # RegisterSuspendResumeNotification (callback form): the worker learns
+    # the machine resumed from sleep, so it ends a session that died while
+    # it was not running instead of waiting out the keepalive
+    # (docs/ARCHITECTURE.md §5.3).
+    "Win32_System_Power",
     # RegQueryValueExW: reading the cached `EDID` value out of the monitor
     # hardware key SetupDi* above opens. Read-only, bounded before it
     # allocates, and never on the edge path.

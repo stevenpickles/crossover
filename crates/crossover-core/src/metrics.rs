@@ -125,16 +125,18 @@ enum DisconnectKind {
     Transport,
     EventConsumerStalled,
     ShutdownRequested,
+    SystemResumed,
 }
 
 impl DisconnectKind {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::PeerClosed,
         Self::KeepaliveTimeout,
         Self::ProtocolViolation,
         Self::Transport,
         Self::EventConsumerStalled,
         Self::ShutdownRequested,
+        Self::SystemResumed,
     ];
 
     fn index(self) -> usize {
@@ -145,6 +147,7 @@ impl DisconnectKind {
             Self::Transport => 3,
             Self::EventConsumerStalled => 4,
             Self::ShutdownRequested => 5,
+            Self::SystemResumed => 6,
         }
     }
 
@@ -156,6 +159,7 @@ impl DisconnectKind {
             Self::Transport => "transport",
             Self::EventConsumerStalled => "event_consumer_stalled",
             Self::ShutdownRequested => "shutdown_requested",
+            Self::SystemResumed => "system_resumed",
         }
     }
 
@@ -170,6 +174,7 @@ impl DisconnectKind {
             DisconnectReason::Transport { .. } => Self::Transport,
             DisconnectReason::EventConsumerStalled { .. } => Self::EventConsumerStalled,
             DisconnectReason::ShutdownRequested => Self::ShutdownRequested,
+            DisconnectReason::SystemResumed => Self::SystemResumed,
         }
     }
 }
@@ -195,7 +200,7 @@ pub struct Metrics {
     reconnect_recoveries: AtomicU64,
     reconnect_recovery_total_ms: AtomicU64,
     reconnect_recovery_max_ms: AtomicU64,
-    disconnects: [AtomicU64; 6],
+    disconnects: [AtomicU64; 7],
     total_connected_ms: AtomicU64,
     longest_session_ms: AtomicU64,
 
@@ -786,7 +791,7 @@ pub struct Report {
     /// Worst downtime before a recovery, milliseconds (`None` if none yet).
     pub reconnect_recovery_max_ms: Option<u64>,
     /// Disconnects, per reason in `DisconnectKind::ALL` order.
-    pub disconnects: [u64; 6],
+    pub disconnects: [u64; 7],
     /// Total connected time across all sessions, milliseconds.
     pub total_connected_ms: u64,
     /// Longest single session, milliseconds.
@@ -1496,6 +1501,22 @@ mod tests {
         assert_eq!(r.total_connected_ms, 13_000);
         assert_eq!(r.longest_session_ms, 10_000);
         assert_eq!(r.total_disconnects(), 2);
+    }
+
+    /// Sessions ended on wake are counted apart, so a soak report can tell
+    /// "the laptop slept" from "the link failed".
+    #[test]
+    fn sessions_ended_on_resume_are_counted_by_name() {
+        let m = Metrics::new();
+        m.record_session_ended(&DisconnectReason::SystemResumed, Duration::from_mins(1));
+        let r = m.snapshot();
+        assert_eq!(r.total_disconnects(), 1);
+        let text = r.to_string();
+        assert!(
+            text.lines()
+                .any(|line| line.trim_start().starts_with("system_resumed") && line.ends_with(" 1")),
+            "{text}"
+        );
     }
 
     #[test]

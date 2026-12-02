@@ -42,6 +42,8 @@ pub mod link;
 // the Windows backend can fetch the device paths they consume.
 pub mod monitor_identity;
 
+#[cfg(windows)]
+pub mod power;
 /// Bounded shutdown for the Win32 message-pump threads (see the module).
 /// Windows-gated with its callers: it logs through `tracing`, which is a
 /// dependency only on Windows.
@@ -93,6 +95,8 @@ pub fn restore_system_cursors() {}
 pub use input::WindowsInputInjector;
 #[cfg(windows)]
 pub use link::WindowsLinkStateProbe;
+#[cfg(windows)]
+pub use power::WindowsResumeSource;
 #[cfg(windows)]
 pub use secure_storage::DpapiSecureStorage;
 #[cfg(windows)]
