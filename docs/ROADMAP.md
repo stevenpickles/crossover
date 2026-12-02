@@ -38,8 +38,10 @@
 > phases that found them.
 >
 > **Open, being fixed:** monitor ids on Windows reshuffled under a lid
-> change and mis-mapped a drawn layout (found 2026-12-01, feature/185;
-> under Phase 8's follow-ups).
+> change and mis-mapped a drawn layout (found 2026-12-01, feature/185,
+> verified on hardware the same day). Its hardware check also found five
+> small follow-ups in other code, none blocking — all under Phase 8's
+> follow-ups.
 >
 > Keep this marker short: what the current phase is, what is next, what is
 > open. The history of how a phase was built and closed belongs in that
@@ -837,6 +839,32 @@ Carried out of the phase, none of them blocking:
   protocol bump). Open follow-up: whether derivation should suppress spans
   onto peer monitors the peer does not report; today only a warning marks a
   crossing with no way back.
+  **Verified on hardware 2026-12-01** on the 0.4.0-dev.732 build (SOAK.md,
+  "Check 2.6 on hardware"): B's three ids held across lid, sleep and wake,
+  reboot, undock and re-dock, lock and UAC, and an unplanned dock failure.
+- **Found during that hardware check, outside feature/185's scope** (each
+  in code the branch does not touch; none left input stuck):
+  - **Slow reconnect after wake.** B (the dialer) took ~15–30 s to come
+    back: it learns its old session is dead only from the 15 s keepalive,
+    and attempts made while its network is still down grow the backoff
+    toward 30 s. Likely fix: on resume, drop the session and reset the
+    backoff. B's log around a wake would confirm which half dominates.
+  - **The input-capture window briefly blocks Windows shutdown.** The
+    hidden `crossover-input-capture` window
+    (`crossover-platform-windows/src/capture.rs`) handles no
+    end-of-session message, so Windows waits on the worker. Handle it:
+    release all input, then exit promptly.
+  - **The service relaunched the worker six seconds into a restart**, the
+    restart counterpart of the logoff relaunch closed in feature/177.
+  - **Win+L on the controller leaks a bare `l` to the peer.** Windows
+    consumes Win+L to lock the controller, but the hook still forwards the
+    L press; Win itself is released, so nothing is held. Win+L cannot be
+    suppressed by a hook, so the fix is to drop the key that coincides with
+    the desktop switch, or to document it.
+  - **A misleading edge warning.** "none of this machine's live screens
+    matches the drawn arrangement" (`crossover-core/src/edge_driver.rs`)
+    fires whenever the derived map has no crossings, including when a
+    screen *is* matched but abuts nothing — say "no crossing" instead.
 
 ### How the phase was built
 
