@@ -1234,6 +1234,15 @@ fn open_run_identity(device_name: &str) -> anyhow::Result<RunIdentity> {
     })
 }
 
+/// The console banner `run` prints once its roles are up: the command
+/// help and how to stop. Its own function so `run` stays a readable
+/// list of the run's parts.
+fn print_run_banner() {
+    println!();
+    println!("{}", console::HELP);
+    println!("Press Ctrl-C to stop.");
+}
+
 pub async fn run(
     device_name: &str,
     listen_bind: Option<String>,
@@ -1326,9 +1335,7 @@ pub async fn run(
     let listener = bind_listener(listen_bind.as_deref()).await?;
     let session_ending = session_end_signal();
 
-    println!();
-    println!("{}", console::HELP);
-    println!("Press Ctrl-C to stop.");
+    print_run_banner();
     tokio::select! {
         result = tokio::signal::ctrl_c() => {
             result.context("waiting for Ctrl-C")?;
