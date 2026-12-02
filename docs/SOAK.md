@@ -1412,6 +1412,27 @@ graphics adapter (the panel carries it too), not to the dock.
 
 The follow-ups this found are in ROADMAP.md, Phase 8's follow-ups.
 
+### Check: keys held across a crossing (feature/194, feature/197)
+
+A controls B. 5b to 5e ran on 2026-12-02 on the feature/194 build: 5b, 5d
+and 5e passed, 5c failed. All of them, and the rest, need a feature/197
+build. After every step, type a few characters on both machines: **no key
+may be left held on either** (release-blocking).
+
+| # | Step | Expected |
+|---|---|---|
+| 5b | Hold Win while on B, cross back to A, release on A | No Start menu on either machine |
+| 5c | Hold Win on A, cross onto B, release on B | No Start menu on either machine |
+| 5d | Tap Win while controlling B | B's Start menu opens |
+| 5e | Press Win+E while controlling B | Explorer opens on B |
+| 5f | Hold Win on A, cross onto B, press E, release both | A plain `e` on B; no Explorer, no Start menu on either |
+| 5g | Hold Shift on A, cross onto B, click in text on B, release Shift on B | A plain click, no selection; Shift is up on A after crossing back |
+| 5h | Hold Control on A, cross onto B, press C, release both | A plain `c` on B; Control is up on A after crossing back |
+| 5i | Hold Alt on A, cross onto B, release on B | No menu activates on A or B; Alt is up on A after crossing back |
+| 5j | As 5h without the C, with "show location of pointer when I press CTRL" on in A's mouse settings | Unverified: record whether A's pointer locator shows |
+| 5k | As 5g, then press Shift again while on B and type a letter | A capital on B: a fresh press is B's |
+| 5l | Hold left Control on A, cross onto B, press right Control | Control returns to A (the escape); no Control left on B |
+
 ### Setup
 
 The standing pair from Phase 6/7, now on a different subnet and with a

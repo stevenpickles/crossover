@@ -171,7 +171,8 @@ pair (a press without its release is a stuck key). The L key is tracked
 as up, down-and-forwarded, or down-and-dropped, and every repeat and the
 release go the way the press went: an L already held and forwarded when
 Win goes down keeps forwarding through its release. The Windows keys
-themselves are still forwarded, and their state is seeded from the live
+themselves are still forwarded (unless held since before capture; see the
+feature/197 addendum), and their state is seeded from the live
 key state when capture starts, so a Win held from before capture still
 makes the next L the lock chord.
 
@@ -240,7 +241,8 @@ Three ways out were weighed:
 The same OS-state staleness applies to Shift, Control, and Alt held
 when capture starts and released during it: the release is swallowed,
 so the controller keeps them logically down after control returns. That
-predates this addendum and is a follow-up, not addressed here.
+predates this addendum and was left as a follow-up; the feature/197
+addendum below closes it.
 
 One consequence to watch: with the L dropped, the peer sees Win pressed
 and later released (by the hand-back's `ReleaseAllInput`) with nothing
@@ -312,6 +314,67 @@ pure functions in `reserved_chord` (`win_release_mask_at`,
 `mask_left_down`, `win_end_at_teardown`, `linger_verdict`), unit-tested on
 every OS, including a model in which the hook missed the release; the
 Win32 glue is the `SendInput` calls, the kept hook, and its timer.
+
+## Addendum: a key belongs to the machine where it was pressed (2026-12-02)
+
+On hardware, holding Win on A, crossing onto B, and letting go there opened
+**B's** Start menu. The hook forwarded the held key's auto-repeats, which
+look like fresh presses (a `WH_KEYBOARD_LL` event has no repeat flag), then
+its release: a Win tap on B. The same path decided by timing whether a Shift
+or Control held across the crossing applied on B, and left A's OS believing
+it down afterwards.
+
+**A key the OS reports down when capture installs is *seeded*: the peer gets
+none of it** (feature/197). Its presses are withheld. Its first release is
+withheld too and shown to this machine, which saw the press. After that the
+key is ordinary, and a new press is the peer's, with its release. The rule
+covers every key, not only Win: a Shift held across the crossing gives a
+plain click on B, a Control then C a plain `c`, a Win then E a plain `e`. A
+chord meant for B is pressed on B.
+
+- *Win* keeps the repair above (masked, injected, its own flags). Only the
+  forwarding of its press and release changed. An *untrusted* Win is not
+  seeded, so it keeps the unseeded behaviour.
+- *Every other key* has its release passed to the OS by the hook. A real
+  event cannot be refused by UIPI, so no untrusted mark is needed.
+- *Control and Alt* get the mask key once, at install, so that the release,
+  which the OS would otherwise see right after the press, does not activate
+  a menu. A refused mask costs only that; nothing can stick.
+- *A Win still lingering* as the next capture installs is *carried*:
+  withheld through its release with nothing repaired, because the OS never
+  saw its press and the peer was already sent its release. If it is still
+  held when that capture ends it lingers again.
+- *Reserved chords and the escape are judged first.* Control and Win
+  tracking stays ahead of the rule, so the both-Control escape works with a
+  seeded Control, and Win+L drops the L and hands back even if a stale seed
+  covers the L: the machine is locking either way.
+
+**A wrong belief is bounded.** The hook can miss a seeded key's release, and
+the OS can report down a key that is up. The next press is then taken for a
+repeat and the next release for the seeded one. One press and release is
+lost, and this machine is shown only the release. No press is ever injected,
+the peer sees neither half, and the end of capture forgets every seed. A key
+held by Crossover's own tagged injection at install (this machine being
+controlled too) is seeded like any other, but the hook passes tagged events
+untouched, so it stays seeded until a physical release or the end of
+capture.
+
+**Not seeded.** A key is tracked by its virtual-key code, so keys whose code
+can change while held are excluded: the navigation cluster and numeric
+keypad (`NumLock` or Shift trades `VK_NUMPAD1` and `VK_END`), Pause, the
+lock keys, and the IME and Japanese keys. A release under the other code
+would otherwise reach the peer with no press. They behave as before:
+forwarded, with this machine's view of one held across the crossing left
+stale. The phantom left Shift the driver synthesizes around navigation keys
+does not end a seed. Two keys sharing a code (the two Enter keys) share a
+seed; holding both across a crossing can cost the peer a stray release,
+which is harmless. A key the OS reads as up though held (off the input
+desktop) is not seeded and keeps the old behaviour.
+
+The rule needs what only Windows knows, so it lives in
+`crossover-platform-windows` (`seeded_keys`), pure and unit-tested on every
+OS, including histories in which the hook missed any event; core and the
+protocol are unchanged.
 
 ## Addendum: the capture window and the end of the session (2026-12-01)
 
