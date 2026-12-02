@@ -315,8 +315,11 @@ fn reset_key_state() {
 /// not believed while the OS still reports it down
 /// (`reserved_chord::seed_win`). Best effort: off the input desktop the
 /// query reads every key as up, which is the unseeded behaviour.
-/// `lingering` says which Windows keys (left, right) lingered until now.
-fn seed_win_state(lingering: (bool, bool)) {
+/// `lingering` says which Windows keys (left, right) lingered until now;
+/// such a key counts as held too, so it makes the next L the lock chord and
+/// lingers again at teardown even if it never repeats. If that belief is
+/// stale, it costs an early hand-back or another bounded linger.
+fn seed_win_state(lingering: (bool, bool), is_down: impl Fn(u32) -> bool) {
     for (vk, down, seeded, carried, untrusted, lingering) in [
         (
             VK_LWIN,
@@ -335,13 +338,10 @@ fn seed_win_state(lingering: (bool, bool)) {
             lingering.1,
         ),
     ] {
-        let seed = reserved_chord::seed_win(
-            os_reports_down(vk),
-            untrusted.load(Ordering::Relaxed),
-            lingering,
-        );
+        let seed =
+            reserved_chord::seed_win(is_down(vk), untrusted.load(Ordering::Relaxed), lingering);
         untrusted.store(seed.untrusted, Ordering::Relaxed);
-        down.store(seed.held, Ordering::Relaxed);
+        down.store(seed.held || seed.carried, Ordering::Relaxed);
         seeded.store(seed.held, Ordering::Relaxed);
         carried.store(seed.carried, Ordering::Relaxed);
     }
@@ -358,19 +358,35 @@ fn os_reports_down(vk: u32) -> bool {
     })
 }
 
-/// Seed every other key the OS reports held at install
-/// ([`crate::seeded_keys`]), best effort as for [`seed_win_state`]. A held
-/// Control or Alt gets the mask key now, so that its release, which is
-/// passed through, is not a tap. A refused mask costs only that.
-fn seed_held_keys() {
+/// Seed every other key `is_down` reports held at install
+/// ([`crate::seeded_keys`]), best effort as for [`seed_win_state`], and
+/// return whether any needs the mask key.
+///
+/// The Control flags are seeded too: a Control held from before the
+/// crossing stops repeating once another key is pressed, and must still
+/// count for the escape. If the reading is stale, pressing the other
+/// Control escapes early, which is the safe direction: the user gets
+/// control back.
+fn seed_held_keys(is_down: impl Fn(u32) -> bool) -> bool {
     let mut mask = false;
     for vk in (0..=0xFF).filter(|&vk| seeded_keys::seedable(vk)) {
-        if os_reports_down(vk) {
+        if is_down(vk) {
             SEEDED_KEYS.seed(vk);
             mask |= seeded_keys::needs_mask_at_seed(vk);
+            match vk {
+                seeded_keys::VK_LCONTROL => LEFT_CTRL_DOWN.store(true, Ordering::Relaxed),
+                seeded_keys::VK_RCONTROL => RIGHT_CTRL_DOWN.store(true, Ordering::Relaxed),
+                _ => {}
+            }
         }
     }
-    if mask && !send_mask() {
+    mask
+}
+
+/// Mask a Control or Alt held as capture started, so that its release,
+/// which is passed through, is not a tap. A refused mask costs only that.
+fn mask_held_keys() {
+    if !send_mask() {
         tracing::warn!(
             "could not mask a Control or Alt held as capture started; \
              releasing it may activate a menu on this machine"
@@ -557,9 +573,11 @@ fn translate_key(raw: RawKey) -> Option<KeyEvent> {
     // Shift press is dropped, so every shifted character on the right hand
     // (?, :, ", >, etc.) loses its modifier and arrives unshifted on the
     // peer. Normalize it: 0x36 is unambiguously Right Shift (no extended
-    // key shares it), and the phantom shift Windows synthesizes around the
-    // navigation cluster is always the *left* shift (E0 0x2A), never this
-    // one — so clearing the flag here is safe and does not swallow a phantom.
+    // key shares it). The phantom shift known to surround the navigation
+    // cluster is the *left* one (E0 0x2A), which the table does not carry.
+    // Whether Windows ever synthesizes a right one is unverified; under a
+    // flagged scan code past a byte it would not be 0x36 and the lookup
+    // would miss it too.
     let extended = if raw.scancode == RIGHT_SHIFT_SCANCODE {
         false
     } else {
@@ -1192,8 +1210,10 @@ impl Pump {
         // Another instance's linger, if any, gives way to this capture.
         LINGER_LWIN.store(false, Ordering::Relaxed);
         LINGER_RWIN.store(false, Ordering::Relaxed);
-        seed_win_state(lingering);
-        seed_held_keys();
+        seed_win_state(lingering, os_reports_down);
+        if seed_held_keys(os_reports_down) {
+            mask_held_keys();
+        }
         ESCAPE_REQUESTED.store(false, Ordering::Relaxed);
         KEY_QUEUE
             .lock()
@@ -2215,6 +2235,8 @@ mod tests {
             ] {
                 flag.store(false, Ordering::Relaxed);
             }
+            // No pump to wake, so a flagged repair is never injected.
+            PUMP_HWND.store(0, Ordering::Relaxed);
             super::KEY_QUEUE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2307,6 +2329,196 @@ mod tests {
         assert!(queued.is_empty(), "{queued:?}");
     }
 
+    /// Nor may it need a repeat: a Control held from before the crossing has
+    /// stopped repeating if another key was pressed since.
+    #[test]
+    fn the_escape_works_with_a_seeded_control_that_never_repeats() {
+        let _serial = capture_lock();
+        for (held, other) in [(LCTRL, RCTRL), (RCTRL, LCTRL)] {
+            let _clean = CleanHookState::new();
+            assert!(super::seed_held_keys(|vk| vk == held), "Control is masked");
+            let (_, queued) = drive_hook(&[(other, 0x1D, true)]);
+            assert!(super::ESCAPE_REQUESTED.load(Ordering::Relaxed));
+            assert!(queued.is_empty(), "{queued:?}");
+        }
+        // With nothing held, one Control is not the escape.
+        let _clean = CleanHookState::new();
+        assert!(!super::seed_held_keys(|_| false));
+        drive_hook(&[(RCTRL, 0x1D, true)]);
+        assert!(!super::ESCAPE_REQUESTED.load(Ordering::Relaxed));
+    }
+
+    /// A carried Win counts as held with no repeat fed: the next L is the
+    /// lock chord, and teardown, if it comes first, lingers again.
+    #[test]
+    fn a_carried_win_that_never_repeats_still_makes_the_lock_chord() {
+        let _serial = capture_lock();
+        let _clean = CleanHookState::new();
+        LWIN_UNTRUSTED.store(false, Ordering::Relaxed);
+        super::seed_win_state((true, false), |_| false);
+        assert!(super::LEFT_WIN_CARRIED.load(Ordering::Relaxed));
+        assert!(super::end_held_wins(), "a carried Win lingers again");
+        assert!(LINGER_LWIN.swap(false, Ordering::Relaxed));
+
+        let (_, queued) = drive_hook(&[(0x4C, 0x26, true)]);
+        assert!(queued.is_empty(), "{queued:?}");
+        assert!(super::ESCAPE_REQUESTED.load(Ordering::Relaxed));
+    }
+
+    /// One key of [`check_hook_history`], as the user and the peer see it.
+    struct ModelKey {
+        vk: u32,
+        scan: u32,
+        physical: bool,
+        peer: bool,
+        /// Whether the hook saw a press of this hold that the escape did
+        /// not take. Without one, a forwarded release is exempt.
+        press_seen: bool,
+    }
+
+    impl ModelKey {
+        fn new(vk: u32, scan: u32, physical: bool) -> Self {
+            Self {
+                vk,
+                scan,
+                physical,
+                peer: false,
+                press_seen: false,
+            }
+        }
+
+        fn toggle(&mut self) {
+            self.physical = !self.physical;
+            self.press_seen &= !self.physical;
+        }
+
+        /// Show the hook this key's current event and check the outcome.
+        fn seen(&mut self, context: &str) {
+            let pressed = self.physical;
+            let (swallowed, queued) = drive_hook(&[(self.vk, self.scan, pressed)]);
+            let escaped = super::ESCAPE_REQUESTED.swap(false, Ordering::Relaxed);
+            let scan = u16::try_from(self.scan).unwrap();
+            assert!(
+                swallowed[0] || (!pressed && self.vk != VK_LWIN),
+                "{context}: this machine was shown more than a release"
+            );
+            if queued == [(scan, true)] {
+                self.peer = true;
+            } else if queued == [(scan, false)] {
+                assert!(
+                    self.peer || !self.press_seen,
+                    "{context}: the peer got a release without a press"
+                );
+                self.peer = false;
+            } else {
+                assert!(queued.is_empty(), "{context}: {queued:?}");
+                assert!(
+                    !self.peer || escaped,
+                    "{context}: the peer holds a key whose event was withheld"
+                );
+            }
+            self.press_seen |= pressed && !escaped;
+        }
+    }
+
+    /// Every 5-step history through the real hook procedure, for an
+    /// ordinary key, a Shift with phantom events interleaved, a Control with
+    /// the other Control interleaved (the escape's early return), and a Win
+    /// seeded or carried; with a true or stale belief, none, and any subset
+    /// of the key's events missed.
+    #[test]
+    fn the_hook_never_sends_the_peer_half_of_a_key() {
+        const STEPS: u32 = 5;
+        let _serial = capture_lock();
+        let _clean = CleanHookState::new();
+        for (vk, scan, beliefs) in [
+            (0x41, 0x1E, 2),
+            (LSHIFT, 0x2A, 2),
+            (LCTRL, 0x1D, 2),
+            (VK_LWIN, 0x5B, 3),
+        ] {
+            let choices: u32 = if vk == LSHIFT || vk == LCTRL { 6 } else { 4 };
+            for belief in 0..beliefs {
+                for start_down in [true, false] {
+                    for script in 0..choices.pow(STEPS) {
+                        check_hook_history(
+                            ModelKey::new(vk, scan, start_down),
+                            belief,
+                            script,
+                            (choices, STEPS),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// One history. `belief`: 0 none, 1 seeded, 2 carried (Win). Each digit
+    /// of `script` is a step: a transition or repeat, seen or missed, or one
+    /// of two interleaved events.
+    fn check_hook_history(
+        mut key: ModelKey,
+        belief: u32,
+        script: u32,
+        (choices, steps): (u32, u32),
+    ) {
+        let context = format!(
+            "vk {:#x}, belief {belief}, start_down {}, script {script}",
+            key.vk, key.physical
+        );
+        CleanHookState::reset();
+        match (key.vk, belief) {
+            (_, 0) => {}
+            (VK_LWIN, belief) => {
+                LEFT_WIN_DOWN.store(true, Ordering::Relaxed);
+                let flag = if belief == 1 {
+                    &LEFT_WIN_SEEDED
+                } else {
+                    &super::LEFT_WIN_CARRIED
+                };
+                flag.store(true, Ordering::Relaxed);
+            }
+            (vk, _) => {
+                super::seed_held_keys(|down| down == vk);
+            }
+        }
+        let mut other = ModelKey::new(RCTRL, 0x1D, false);
+        let mut repairs = 0;
+        for step in 0..steps {
+            match script / choices.pow(step) % choices {
+                0 => {
+                    key.toggle();
+                    key.seen(&context);
+                }
+                1 => key.toggle(),
+                2 if key.physical => key.seen(&context),
+                digit @ 4.. if key.vk == LSHIFT => {
+                    // A phantom release, or press: never the peer's.
+                    let (_, queued) = drive_hook(&[(LSHIFT, 0x22A, digit == 5)]);
+                    assert!(
+                        queued.iter().all(|&(scan, _)| scan == 0x22A),
+                        "{context}: {queued:?}"
+                    );
+                }
+                4 => {
+                    other.toggle();
+                    other.seen(&context);
+                }
+                5 if other.physical => other.seen(&context),
+                _ => {}
+            }
+            repairs += u32::from(super::REPAIR_LWIN.swap(false, Ordering::Relaxed));
+        }
+        assert!(
+            repairs <= u32::from(belief == 1 && key.vk == VK_LWIN),
+            "{context}: {repairs} repairs"
+        );
+        // Whatever the belief, one seen release ends it.
+        drive_hook(&[(RCTRL, 0x1D, false), (key.vk, key.scan, false)]);
+        let (_, queued) = drive_hook(&[(key.vk, key.scan, true)]);
+        assert_eq!(queued.len(), 1, "{context}: a fresh press is the peer's");
+    }
+
     /// Win+L locks this machine whatever was seeded, so the L is dropped
     /// and control handed back, even if a stale seed covers the L.
     #[test]
@@ -2360,9 +2572,16 @@ mod tests {
         assert!(capture.is_capturing());
         capture.stop_capture().unwrap();
         assert!(
-            !LINGER_LWIN.load(Ordering::Relaxed),
-            "nothing held, no linger"
+            LINGER_LWIN.load(Ordering::Relaxed),
+            "a carried Win, still held, lingers again"
         );
+
+        // Nothing held, no linger.
+        let (sink, _seen) = collecting_sink();
+        capture.start_capture(sink).unwrap();
+        LEFT_WIN_DOWN.store(false, Ordering::Relaxed);
+        capture.stop_capture().unwrap();
+        assert!(!LINGER_LWIN.load(Ordering::Relaxed));
 
         // Left alone, the bound ends it.
         held_through_stop(&capture);

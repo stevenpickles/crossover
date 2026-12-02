@@ -36,6 +36,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Windows virtual-key code for the left Shift key (`VK_LSHIFT`).
 pub const VK_LSHIFT: u32 = 0xA0;
+/// Windows virtual-key code for the right Shift key (`VK_RSHIFT`).
+pub const VK_RSHIFT: u32 = 0xA1;
 /// Windows virtual-key code for the left Control key (`VK_LCONTROL`).
 pub const VK_LCONTROL: u32 = 0xA2;
 /// Windows virtual-key code for the right Control key (`VK_RCONTROL`).
@@ -123,13 +125,22 @@ pub fn needs_mask_at_seed(vk: u32) -> bool {
     matches!(vk, VK_LCONTROL | VK_RCONTROL | VK_LMENU | VK_RMENU)
 }
 
-/// Whether an event is the phantom left Shift the keyboard driver
-/// synthesizes around navigation keys (`E0 0x2A`, or a flagged scan code
-/// past a byte) rather than the key itself (`0x2A`). It says nothing about
+/// Whether an event is a phantom Shift, synthesized around navigation keys,
+/// rather than the key itself (`0x2A` or `0x36`). It says nothing about
 /// whether the held Shift was released.
+///
+/// Two shapes: the left Shift as `E0 0x2A`, and either Shift under a flagged
+/// scan code past a byte. **The second is unverified until hardware** shows
+/// it; matching it costs nothing, since no real Shift has such a code. The
+/// extended flag alone is not a sign on the right Shift: real keyboards
+/// report `0x36` with it.
 #[must_use]
 pub fn phantom_shift(vk: u32, scancode: u32, extended: bool) -> bool {
-    vk == VK_LSHIFT && (extended || scancode > 0xFF)
+    match vk {
+        VK_LSHIFT => extended || scancode > 0xFF,
+        VK_RSHIFT => scancode > 0xFF,
+        _ => false,
+    }
 }
 
 /// The seeded keys, one bit per virtual-key code. A code past a byte is
@@ -300,23 +311,18 @@ mod tests {
         assert!(phantom_shift(VK_LSHIFT, 0x2A, true));
         assert!(phantom_shift(VK_LSHIFT, 0x22A, false));
         assert!(!phantom_shift(VK_LSHIFT, 0x2A, false));
+        assert!(phantom_shift(VK_RSHIFT, 0x236, false));
         // Right Shift is reported extended by real keyboards.
-        assert!(!phantom_shift(0xA1, 0x36, true));
+        assert!(!phantom_shift(VK_RSHIFT, 0x36, true));
+        assert!(!phantom_shift(VK_LCONTROL, 0x21D, true));
 
-        let keys = seeded(&[VK_LSHIFT]);
-        assert_eq!(
-            keys.on_event(VK_LSHIFT, false, true),
-            SeededVerdict::Release
-        );
-        assert_eq!(
-            keys.on_event(VK_LSHIFT, true, true),
-            SeededVerdict::Withhold
-        );
-        assert_eq!(
-            keys.on_event(VK_LSHIFT, false, false),
-            SeededVerdict::Release
-        );
-        assert!(!keys.contains(VK_LSHIFT));
+        for vk in [VK_LSHIFT, VK_RSHIFT] {
+            let keys = seeded(&[vk]);
+            assert_eq!(keys.on_event(vk, false, true), SeededVerdict::Release);
+            assert_eq!(keys.on_event(vk, true, true), SeededVerdict::Withhold);
+            assert_eq!(keys.on_event(vk, false, false), SeededVerdict::Release);
+            assert!(!keys.contains(vk));
+        }
     }
 
     #[test]
@@ -326,9 +332,13 @@ mod tests {
         }
     }
 
-    /// Every history of one key up to a length, from every true or false
-    /// belief at install, with every subset of its events missed by the
-    /// hook.
+    /// Every 6-step history of one ordinary key through [`SeededKeys`]
+    /// alone, from every true or false belief at install, with every subset
+    /// of its events missed by the hook. A release whose press the hook
+    /// never saw is exempt: no rule can match it. Not covered here: the
+    /// Windows keys, phantom Shifts, and the escape, which `capture`'s
+    /// `the_hook_never_sends_the_peer_half_of_a_key` runs through the hook
+    /// (on Windows only).
     #[test]
     fn the_peer_never_gets_half_of_a_key_whatever_the_hook_missed() {
         const STEPS: u32 = 6;

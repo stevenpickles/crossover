@@ -213,8 +213,9 @@ pub struct WinSeed {
     /// Whether the key counts as held — and, being held with a press the
     /// OS saw, whether its release must be repaired (see the module).
     pub held: bool,
-    /// Whether the key was lingering, its press unseen by the OS: withheld
-    /// from the peer through its release, which is not repaired.
+    /// Whether the key was lingering, its press unseen by the OS: counts as
+    /// held too, but is withheld from the peer through its release with
+    /// nothing repaired.
     pub carried: bool,
     /// The key's new "OS state untrusted" mark, kept across captures.
     pub untrusted: bool,
@@ -549,8 +550,10 @@ mod tests {
     #[test]
     fn win_l_drops_the_l_forwards_win_and_hands_back_once() {
         // The hardware sequence: Win down, L down (repeating), then (if the
-        // hook still runs) L up and Win up. Win itself is still forwarded,
-        // so the peer's key state stays balanced through it.
+        // hook still runs) L up and Win up. This rule still forwards Win,
+        // so the peer's key state stays balanced through it; a Win seeded
+        // or carried into the capture is withheld whole before that
+        // (`seeded_keys`).
         for win in [VK_LWIN, VK_RWIN] {
             let (sent, hand_backs) = run(&[
                 (win, true, true),
