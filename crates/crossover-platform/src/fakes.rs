@@ -445,6 +445,9 @@ impl InputCapture for FakeInputCapture {
 #[derive(Default)]
 pub struct FakeInputInjector {
     injected: Mutex<Vec<InputEvent>>,
+    /// The subset of `injected` that arrived through
+    /// [`InputInjector::release_held`], in order.
+    released: Mutex<Vec<InputEvent>>,
     placements: Mutex<Vec<CursorPoint>>,
     fail_next: Mutex<Option<String>>,
     /// Scripts [`InputInjector::can_inject`]: `true` (default) = injectable;
@@ -470,6 +473,14 @@ impl FakeInputInjector {
         lock(&self.injected).clone()
     }
 
+    /// The events replayed as synthesized releases
+    /// ([`InputInjector::release_held`]), in order. They are in
+    /// [`Self::injected`] too.
+    #[must_use]
+    pub fn released(&self) -> Vec<InputEvent> {
+        lock(&self.released).clone()
+    }
+
     /// Only the pointer events injected, in order — a convenience for the
     /// many tests that predate the keyboard and reason in pointer terms.
     #[must_use]
@@ -492,6 +503,7 @@ impl FakeInputInjector {
     /// Forget the record.
     pub fn clear(&self) {
         lock(&self.injected).clear();
+        lock(&self.released).clear();
         lock(&self.placements).clear();
     }
 
@@ -523,6 +535,12 @@ impl InputInjector for FakeInputInjector {
             return Err(InputError::InjectionFailed { reason });
         }
         lock(&self.injected).extend_from_slice(events);
+        Ok(())
+    }
+
+    fn release_held(&self, events: &[InputEvent]) -> Result<(), InputError> {
+        self.inject(events)?;
+        lock(&self.released).extend_from_slice(events);
         Ok(())
     }
 

@@ -943,8 +943,16 @@ impl InputControlDriver {
                     // Cursor visibility follows the control-state transition
                     // (see `update_cursor`), not this action.
                 }
-                ControlAction::Inject(events) => {
-                    if let Err(error) = self.injector.inject(&events) {
+                ControlAction::Inject(ref events) | ControlAction::ReleaseHeld(ref events) => {
+                    // Synthesized releases go their own way, so the platform
+                    // can keep them from reading as a gesture (a lone Win
+                    // release opening the Start menu, ADR 0007).
+                    let result = if matches!(action, ControlAction::ReleaseHeld(_)) {
+                        self.injector.release_held(events)
+                    } else {
+                        self.injector.inject(events)
+                    };
+                    if let Err(error) = result {
                         // Nothing to retry into (UIPI and friends, R-1);
                         // observable, not silent (NFR-3).
                         tracing::warn!(error = %error, "input injection failed");
@@ -1159,6 +1167,7 @@ fn action_label(action: &ControlAction) -> &'static str {
         ControlAction::StartCapture => "StartCapture",
         ControlAction::StopCapture => "StopCapture",
         ControlAction::Inject(_) => "Inject",
+        ControlAction::ReleaseHeld(_) => "ReleaseHeld",
         ControlAction::PlaceCursor(_) => "PlaceCursor",
         ControlAction::ScheduleRequestTimeout { .. } => "ScheduleRequestTimeout",
         ControlAction::Terminate { .. } => "Terminate",
@@ -2153,6 +2162,16 @@ mod tests {
             })
             .count();
         assert_eq!(releases, 1, "exactly one release for one press");
+        // …and it went through `release_held`, the path the platform may
+        // mask (a lone Win release opening the Start menu, ADR 0007), while
+        // the forwarded press went through plain `inject`.
+        assert_eq!(
+            rig.injector.released(),
+            vec![InputEvent::Pointer(PointerEvent::Button {
+                button: PointerButton::X1,
+                pressed: false,
+            })]
+        );
     }
 
     /// End-to-end through the driver: while SESSION legitimately controls
