@@ -64,7 +64,8 @@ pub use outbound::{
 };
 pub use pairing::{PairingDriveError, PairingListener, pair_with};
 pub use resume::{
-    DisplayNotifier, DisplayWatch, PowerTransition, ResumeNotifier, ResumeWatch, log_resumes,
+    DisplayNotifier, DisplayWatch, PowerTransition, ResumeNotifier, ResumeWatch,
+    log_first_display_report, log_resumes,
 };
 pub use supervision::{
     DisconnectReason, KeepaliveConfig, ReconnectPolicy, SessionEvent, SupervisorConfig,

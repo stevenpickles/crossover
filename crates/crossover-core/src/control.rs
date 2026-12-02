@@ -196,8 +196,7 @@ pub enum ControlEvent {
     /// left wedged pretending to be driven (feature/87). Controlled side.
     InputDesktopUnavailable,
     /// This machine's console display turned off. A peer controlling it is
-    /// given up, so nothing it forwards keeps the machine awake
-    /// (feature/195). Controlled side only: this machine's own control of a
+    /// given up, so it stops forwarding input here (feature/195). Controlled side only: this machine's own control of a
     /// peer is untouched.
     DisplayOff,
     /// The user produced genuine local input — mouse or keyboard — on this
@@ -725,9 +724,11 @@ impl ControlEngine {
     }
 
     /// Give up a peer's control of this machine because its console display
-    /// turned off: on a Modern Standby machine that is how going to sleep
-    /// begins, and input still being forwarded would wake it (feature/195).
-    /// No-op if no peer holds control.
+    /// turned off, whatever turned it off — an idle timeout included
+    /// (feature/195). The reason is a laptop whose sleep begins that way and
+    /// which was woken at once while its controller held a key. Anything the
+    /// peer left held is released immediately, and no-op if no peer holds
+    /// control.
     fn on_display_off(&mut self) -> Vec<ControlAction> {
         self.relinquish_controlled(ControlNotice::PeerControlLostToDisplayOff)
     }

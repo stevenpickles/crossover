@@ -272,19 +272,33 @@ impl ResumeWatch {
 /// Tells a display *turning* off from a display that is off, given the
 /// states a platform reports. Pure; no I/O.
 ///
-/// The first report only seeds it: a platform may announce the current
-/// state on subscription, and a run started with the display already off
-/// has not seen it turn off.
+/// The display is taken to be on until told otherwise, so the first `Off` is
+/// always a display turning off. A platform may or may not announce the
+/// current state on subscription, and treating a first `Off` as merely that
+/// announcement would swallow a real one where it does not. A run started
+/// with the display already off therefore reports it turning off once, which
+/// costs nothing: the application subscribes before any session exists, so
+/// no peer holds control to lose.
 #[derive(Debug, Default)]
 struct DisplayEdges {
+    first: Option<DisplayPower>,
     last: Option<DisplayPower>,
+    /// How many times the display has turned off; wraps.
+    offs: u64,
 }
 
 impl DisplayEdges {
-    /// Take one reported state; `true` if the display just turned off.
+    /// Take one reported state; `true` if it changed anything.
     fn observe(&mut self, power: DisplayPower) -> bool {
-        let before = self.last.replace(power);
-        power == DisplayPower::Off && before.is_some_and(|before| before != DisplayPower::Off)
+        if self.last == Some(power) {
+            return false;
+        }
+        if power == DisplayPower::Off {
+            self.offs = self.offs.wrapping_add(1);
+        }
+        self.first.get_or_insert(power);
+        self.last = Some(power);
+        true
     }
 
     fn is_off(&self) -> bool {
@@ -328,9 +342,9 @@ impl DisplayNotifier {
     /// before.
     #[must_use]
     pub fn watch(&self) -> DisplayWatch {
-        DisplayWatch {
-            edges: self.edges.subscribe(),
-        }
+        let edges = self.edges.subscribe();
+        let seen = edges.borrow().offs;
+        DisplayWatch { edges, seen }
     }
 
     /// Subscribe this notifier to the platform's display notifications, for
@@ -354,6 +368,8 @@ impl DisplayNotifier {
 #[derive(Debug)]
 pub struct DisplayWatch {
     edges: watch::Receiver<DisplayEdges>,
+    /// The `offs` count already reported.
+    seen: u64,
 }
 
 impl DisplayWatch {
@@ -365,20 +381,38 @@ impl DisplayWatch {
     ///
     /// Cancel-safe, like [`ResumeWatch::resumed`].
     pub async fn turned_off(&mut self) {
-        loop {
-            if self.edges.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-            if self.is_off() {
-                return;
-            }
+        let seen = self.seen;
+        let turned_off = self
+            .edges
+            .wait_for(|edges| edges.is_off() && edges.offs != seen)
+            .await
+            .map(|edges| edges.offs);
+        match turned_off {
+            Ok(offs) => self.seen = offs,
+            Err(_) => std::future::pending().await,
         }
     }
 
-    /// Whether the display was last reported off.
-    #[must_use]
-    pub fn is_off(&self) -> bool {
-        self.edges.borrow().is_off()
+    /// Whether the display is off now. Counts every time it has turned off
+    /// so far as reported, so a holder that took a while to act on
+    /// [`Self::turned_off`] does not act again for an off it is already
+    /// covering.
+    pub fn still_off(&mut self) -> bool {
+        let edges = self.edges.borrow_and_update();
+        self.seen = edges.offs;
+        edges.is_off()
+    }
+}
+
+/// Log the first display state the platform reports: whether it announced
+/// the current one on subscription, and what it was, is otherwise invisible.
+/// Written from async code, never from the platform's callback. Returns once
+/// logged, or once every notifier is gone.
+pub async fn log_first_display_report(mut watch: DisplayWatch) {
+    if let Ok(edges) = watch.edges.wait_for(|edges| edges.first.is_some()).await
+        && let Some(power) = edges.first
+    {
+        tracing::info!(?power, "console display: first state reported");
     }
 }
 
@@ -699,22 +733,25 @@ mod tests {
     }
 
     /// How many times the display turned off, over these reports.
-    fn times_turned_off(reports: &[DisplayPower]) -> usize {
+    fn times_turned_off(reports: &[DisplayPower]) -> u64 {
         let mut edges = DisplayEdges::default();
-        reports
-            .iter()
-            .filter(|power| edges.observe(**power))
-            .count()
+        for power in reports {
+            edges.observe(*power);
+        }
+        edges.offs
     }
 
+    /// The display is on until reported otherwise, so a platform that
+    /// announces no state on subscription loses no display-off.
     #[test]
-    fn the_first_display_report_only_seeds() {
-        assert_eq!(times_turned_off(&[Off]), 0);
+    fn the_first_off_is_always_the_display_turning_off() {
+        assert_eq!(times_turned_off(&[Off]), 1);
+        assert_eq!(times_turned_off(&[On, Off]), 1);
+        assert_eq!(times_turned_off(&[Dimmed, Off]), 1);
         assert_eq!(times_turned_off(&[On]), 0);
-        // Started dark, and reported again: still never seen turning off.
-        assert_eq!(times_turned_off(&[Off, Off]), 0);
-        // Once it has been on, it counts.
-        assert_eq!(times_turned_off(&[Off, On, Off]), 1);
+        // Started dark, and announced twice: still one.
+        assert_eq!(times_turned_off(&[Off, Off]), 1);
+        assert_eq!(times_turned_off(&[Off, On, Off]), 2);
     }
 
     #[test]
@@ -748,19 +785,57 @@ mod tests {
         assert!(!turns_off(&mut watch).await);
     }
 
-    /// A worker launched while the display is off hears `Off` first, and
-    /// must not read it as the display turning off.
+    /// No announcement on subscription: the first report is a real
+    /// display-off, and must not be taken for one.
     #[tokio::test(start_paused = true)]
-    async fn a_run_started_with_the_display_off_sees_no_turning_off() {
+    async fn a_display_off_is_heard_without_any_earlier_report() {
         let source = FakeResumeSource::new();
         let notifier = DisplayNotifier::new();
         let mut watch = notifier.watch();
         let _subscription = notifier.attach(&source).unwrap();
         source.display(Off);
-        assert!(!turns_off(&mut watch).await);
-        source.display(On);
-        source.display(Off);
         assert!(turns_off(&mut watch).await);
+        source.display(Off);
+        assert!(!turns_off(&mut watch).await);
+    }
+
+    /// Off again before a busy holder acts is the off it is about to act on.
+    #[tokio::test(start_paused = true)]
+    async fn checking_still_off_covers_every_off_so_far() {
+        let notifier = DisplayNotifier::new();
+        let mut watch = notifier.watch();
+        notifier.notify(Off);
+        assert!(turns_off(&mut watch).await);
+        notifier.notify(On);
+        notifier.notify(Off);
+        assert!(watch.still_off());
+        assert!(!turns_off(&mut watch).await);
+        notifier.notify(On);
+        assert!(!watch.still_off());
+        notifier.notify(Off);
+        assert!(turns_off(&mut watch).await);
+    }
+
+    /// The first state is logged once, on the async side only.
+    #[test]
+    fn the_first_display_state_is_logged_once_and_never_on_the_callback_thread() {
+        let notifier = DisplayNotifier::new();
+        let watch = notifier.watch();
+        let on_callback = crate::testing::captured(|| notifier.notify(Off));
+        assert!(on_callback.is_empty(), "{on_callback}");
+        notifier.notify(On);
+        let output = crate::testing::captured(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(super::log_first_display_report(watch));
+        });
+        assert_eq!(
+            output.matches("first state reported").count(),
+            1,
+            "{output}"
+        );
+        assert!(output.contains("Off"), "{output}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -771,7 +846,7 @@ mod tests {
         notifier.notify(Off);
         notifier.notify(On);
         assert!(!turns_off(&mut watch).await);
-        assert!(!watch.is_off());
+        assert!(!watch.still_off());
         notifier.notify(Off);
         assert!(turns_off(&mut watch).await);
     }

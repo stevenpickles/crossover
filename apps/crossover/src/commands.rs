@@ -1470,13 +1470,15 @@ async fn release_on_suspend(
     }
 }
 
-/// Each time the console display turns off: end a peer's control of this
-/// machine, so nothing the peer forwards keeps it awake (feature/195). Only
-/// that: sessions stay up, and so does this machine's control of the peer.
+/// Each time the console display turns off, whatever turned it off: end a
+/// peer's control of this machine, so it stops forwarding input here
+/// (feature/195). Only that: sessions stay up, and so does this machine's
+/// control of the peer.
 ///
 /// Waits for room in a full control queue rather than dropping the release,
 /// because no session close follows to cover for it; having waited, it sends
-/// nothing if the display is back on. Never returns (it is spawned for the
+/// nothing, and logs nothing, if the display is back on, and covers with one
+/// release however often it went off meanwhile. Never returns (it is spawned for the
 /// life of the run), except once the control driver is gone.
 async fn release_on_display_off(
     mut watch: crossover_core::DisplayWatch,
@@ -1484,11 +1486,13 @@ async fn release_on_display_off(
 ) {
     loop {
         watch.turned_off().await;
-        tracing::info!("console display turned off; ending any control a peer has of this machine");
         let Ok(room) = control_events.reserve().await else {
             return;
         };
-        if watch.is_off() {
+        if watch.still_off() {
+            tracing::info!(
+                "console display turned off; ending any control a peer has of this machine"
+            );
             room.send(InputControlEvent::DisplayOff);
         }
     }
@@ -1637,6 +1641,7 @@ fn watch_for_display_off(
     control_events: &mpsc::Sender<InputControlEvent>,
 ) -> Option<Box<dyn crossover_platform::ResumeSubscription>> {
     let display = crossover_core::DisplayNotifier::new();
+    tokio::spawn(crossover_core::log_first_display_report(display.watch()));
     tokio::spawn(release_on_display_off(
         display.watch(),
         control_events.clone(),
@@ -3809,12 +3814,7 @@ mod tests {
         tokio::pin!(task);
         let quiet = std::time::Duration::from_secs(1);
 
-        // The state announced on registration releases nothing.
-        notifier.notify(Off);
-        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
-        assert!(received.try_recv().is_err());
-
-        notifier.notify(On);
+        // The first state reported, with no announcement before it, counts.
         notifier.notify(Off);
         assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
         assert!(matches!(received.try_recv(), Ok(DisplayOff)));
@@ -3828,6 +3828,19 @@ mod tests {
         assert!(matches!(received.try_recv(), Ok(RequestControl)));
         assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
         assert!(matches!(received.try_recv(), Ok(DisplayOff)));
+
+        // Queue full, and off-on-off before there is room: one release.
+        events.try_send(RequestControl).unwrap();
+        notifier.notify(On);
+        notifier.notify(Off);
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        notifier.notify(On);
+        notifier.notify(Off);
+        assert!(matches!(received.try_recv(), Ok(RequestControl)));
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(matches!(received.try_recv(), Ok(DisplayOff)));
+        assert!(tokio::time::timeout(quiet, &mut task).await.is_err());
+        assert!(received.try_recv().is_err(), "released twice for one off");
 
         // Queue full, and the display back on before there is room.
         events.try_send(RequestControl).unwrap();
