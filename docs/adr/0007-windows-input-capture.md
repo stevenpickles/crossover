@@ -338,6 +338,10 @@ The window now has its own class and window procedure (feature/187):
   removed, the message is not held at all.
 - `WM_ENDSESSION` with `FALSE` (the end was cancelled) changes nothing.
 
+A worker the service relaunches after a shutdown or logoff first waits while
+Windows reports (`SM_SHUTTINGDOWN`) its session logging off; see ADR 0011's
+2026-12-02 addendum.
+
 While the session is ending, `stop_capture` returns at once and refuses a
 new `start_capture`. The pump is parked in `WM_ENDSESSION` and could not
 answer either request, so a request would only stall the release.
