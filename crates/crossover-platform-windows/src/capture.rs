@@ -113,6 +113,7 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY, VK_LCONTROL,
@@ -865,6 +866,14 @@ impl InputCapture for WindowsInputCapture {
         } else {
             None
         }
+    }
+
+    fn current_tick(&self) -> Option<u32> {
+        // GetLastInputInfo's dwTime is a GetTickCount value, so this is
+        // "now" on the same (wrapping, millisecond) clock.
+        // SAFETY: GetTickCount takes no arguments and only reads the
+        // system tick count.
+        Some(unsafe { GetTickCount() })
     }
 }
 

@@ -227,6 +227,10 @@ windows = { version = "0.62", features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_StationsAndDesktops",
+    # GetTickCount: "now" on GetLastInputInfo's clock, so the controlled-side
+    # reclaim can tell a late-landing tick of our own injection from the
+    # user's input (ADR 0009's 2026-12-04 amendment).
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     # FILEGROUPDESCRIPTORW and the CFSTR_* format names files paste through.

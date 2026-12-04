@@ -270,12 +270,27 @@ pub trait InputCapture: Send + Sync {
     ///
     /// This is a **system-wide** query, independent of whether capture is
     /// active — it reports physical local input as well as injected input.
-    /// The control driver uses it as the cursor fail-safe (ADR 0009): while
-    /// the cursor is hidden and this machine is *not* driving the peer,
-    /// fresh local input means the user is here, so the cursor is shown
-    /// again. Platforms without the query keep the default and simply do
-    /// not offer the fail-safe.
+    /// The control driver uses it twice (ADR 0009): as the cursor fail-safe
+    /// (while the cursor is hidden and this machine is *not* driving the
+    /// peer, fresh local input means the user is here, so the cursor is
+    /// shown again), and as the controlled-side reclaim (while a peer drives
+    /// this machine, fresh input that is not our own injection means the user
+    /// is here, so the grant is given up). Platforms without the query keep
+    /// the default and simply offer neither.
     fn last_input_tick(&self) -> Option<u32> {
+        None
+    }
+
+    /// The current tick on the **same clock** as
+    /// [`last_input_tick`](Self::last_input_tick) (milliseconds since boot,
+    /// wrapping, on Windows), or `None` if unavailable.
+    ///
+    /// The control driver stamps each injection it makes with this, so a
+    /// last-input tick that lands just after an injection can be attributed
+    /// to that injection rather than to the user (ADR 0009's 2026-12-04
+    /// amendment). Platforms without it keep the default, and the reclaim
+    /// then treats every changed tick as the user's.
+    fn current_tick(&self) -> Option<u32> {
         None
     }
 }
