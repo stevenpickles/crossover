@@ -349,6 +349,9 @@ pub struct FakeInputCapture {
     /// Scriptable last-local-input tick for the cursor fail-safe; `None`
     /// (the default) reports no query available.
     last_input: Mutex<Option<u32>>,
+    /// Scriptable "now" on the same clock as `last_input`; `None` (the
+    /// default) reports no current-tick query available.
+    current: Mutex<Option<u32>>,
 }
 
 impl FakeInputCapture {
@@ -407,6 +410,12 @@ impl FakeInputCapture {
     pub fn set_last_input_tick(&self, tick: u32) {
         *lock(&self.last_input) = Some(tick);
     }
+
+    /// Set the tick `current_tick` reports — "now" on the last-input clock,
+    /// which the control driver stamps its injections with.
+    pub fn set_current_tick(&self, tick: u32) {
+        *lock(&self.current) = Some(tick);
+    }
 }
 
 impl InputCapture for FakeInputCapture {
@@ -438,6 +447,10 @@ impl InputCapture for FakeInputCapture {
 
     fn last_input_tick(&self) -> Option<u32> {
         *lock(&self.last_input)
+    }
+
+    fn current_tick(&self) -> Option<u32> {
+        *lock(&self.current)
     }
 }
 

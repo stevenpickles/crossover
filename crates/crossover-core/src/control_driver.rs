@@ -68,6 +68,19 @@ const CAPTURE_HEALTH_PERIOD: Duration = Duration::from_millis(200);
 /// the loop (NFR-1).
 const MAX_DRAIN_BATCH: usize = 512;
 
+/// How long after one of our own injections, while a peer controls this
+/// machine, a changed local-input tick is still attributed to that injection
+/// rather than to the user (ADR 0009's 2026-12-04 amendment). The system
+/// stamps an injected event when it processes it, which under load can be
+/// after the re-baseline read that follows `SendInput`; the late tick then
+/// looked like the user's input and handed the grant back.
+const INJECTION_ABSORB_WINDOW_MS: i32 = 500;
+
+/// How far *before* our injection stamp a changed tick may land and still be
+/// attributed to it — tick granularity (~16 ms on Windows) and the moment
+/// between reading "now" and `SendInput` stamping the event.
+const INJECTION_ABSORB_LEAD_MS: i32 = 50;
+
 /// Capacity of the driver's event queue. Sized for bursts: at a 1 kHz
 /// mouse a full queue is a quarter second of undelivered motion, well
 /// past the point where dropping stale motion beats queueing it.
@@ -216,6 +229,18 @@ pub struct InputControlDriver {
     /// here — and control is relinquished to neutral. `None` while not
     /// controlled, or on a platform without the tick query (detection off).
     controlled_input_baseline: Option<u32>,
+    /// "Now" on the local-input clock, read just *before* the most recent
+    /// injection we made while controlled (ADR 0009's 2026-12-04 amendment).
+    /// A changed tick landing within the absorb window of it is our own
+    /// injection arriving late, not the user. `None` while not controlled,
+    /// before the grant's first injection, or on a platform without the
+    /// current-tick query — the reclaim then fires on any changed tick.
+    last_injection_tick: Option<u32>,
+    /// How many changed ticks this grant attributed to our own injection, and
+    /// the largest such delta in milliseconds — logged once when the grant
+    /// ends, so a soak can see how late injected ticks actually land.
+    absorbed_ticks: u32,
+    absorbed_max_delta_ms: i32,
     /// The cursor visibility a transition wants, held until *after* its actions
     /// run (ADR 0009). `update_cursor` records the desired state during the
     /// engine step; `execute` flushes it once `StartCapture`/`StopCapture` and
@@ -308,6 +333,9 @@ pub fn input_control(
         cursor_hidden: false,
         cursor_wake_baseline: None,
         controlled_input_baseline: None,
+        last_injection_tick: None,
+        absorbed_ticks: 0,
+        absorbed_max_delta_ms: 0,
         pending_cursor: None,
         seamless,
         // Idle until a session establishes: emitting the initial mode is
@@ -396,7 +424,7 @@ impl InputControlDriver {
                             }
                         }
                     } else {
-                        self.controlled_input_baseline = None;
+                        self.reset_controlled_tracking();
                     }
                 }
             }
@@ -790,7 +818,30 @@ impl InputControlDriver {
             );
         }
         self.update_cursor(was_controlling, was_controlled, is_edge_return);
+        if self.engine.is_controlled() != was_controlled {
+            // A grant began or ended: nothing observed under the previous
+            // state may carry over — above all a stale injection stamp,
+            // which could otherwise absorb the user's input in a new grant.
+            self.reset_controlled_tracking();
+        }
         actions
+    }
+
+    /// Drop the controlled-side reclaim state (baseline, injection stamp,
+    /// absorb counters) so detection re-arms cleanly on the next grant,
+    /// logging the grant's absorb summary first if anything was absorbed.
+    fn reset_controlled_tracking(&mut self) {
+        if self.absorbed_ticks > 0 {
+            tracing::info!(
+                absorbed = self.absorbed_ticks,
+                max_delta_ms = self.absorbed_max_delta_ms,
+                "controlled: grant ended; local-input ticks attributed to our own injection"
+            );
+        }
+        self.controlled_input_baseline = None;
+        self.last_injection_tick = None;
+        self.absorbed_ticks = 0;
+        self.absorbed_max_delta_ms = 0;
     }
 
     /// Publish the local cursor's desired visibility when — and only when —
@@ -868,22 +919,55 @@ impl InputControlDriver {
     /// The signal is the system input tick, re-baselined after every injection
     /// we make (see `execute`), so the peer's driving does not read as the
     /// user's. The first poll of a fresh grant only arms the baseline; a later
-    /// poll seeing a different tick fires. A platform without the tick query
-    /// keeps `None` and never fires, so the reclaim is simply unavailable
-    /// there. During simultaneous driving-and-touching the peer's next
-    /// injection can re-baseline past a local event; that contention is not
-    /// the reversal case, and it resolves the moment the peer pauses.
+    /// poll seeing a different tick fires — unless that tick lands within the
+    /// absorb window of our last injection's stamp (ADR 0009's 2026-12-04
+    /// amendment), in which case it is our own injection stamped late, so it
+    /// is re-baselined and counted instead. The *changed* tick is compared
+    /// with the stamp, never "now at poll time", so a user touching this
+    /// machine while the peer is idle still reclaims. A platform without the
+    /// tick query keeps `None` and never fires, so the reclaim is simply
+    /// unavailable there. During simultaneous driving-and-touching the
+    /// peer's injections absorb or re-baseline past a local event; that
+    /// contention is not the reversal case, and it resolves the moment the
+    /// peer pauses for longer than the window.
     fn local_input_reclaim_due(&mut self) -> bool {
         let Some(tick) = self.capture.last_input_tick() else {
             return false; // no query on this platform — detection off
         };
-        match self.controlled_input_baseline {
-            None => {
-                self.controlled_input_baseline = Some(tick);
-                false
-            }
-            Some(baseline) => tick != baseline,
+        let Some(baseline) = self.controlled_input_baseline else {
+            self.controlled_input_baseline = Some(tick);
+            return false;
+        };
+        if tick == baseline {
+            return false;
         }
+        // Signed, wrap-safe distance from our last injection's stamp to the
+        // changed tick: the clock wraps every ~49.7 days.
+        let since_injection = self
+            .last_injection_tick
+            .map(|stamp| tick.wrapping_sub(stamp).cast_signed());
+        if let Some(delta_ms) = since_injection
+            && (-INJECTION_ABSORB_LEAD_MS..=INJECTION_ABSORB_WINDOW_MS).contains(&delta_ms)
+        {
+            self.controlled_input_baseline = Some(tick);
+            if self.absorbed_ticks == 0 || delta_ms > self.absorbed_max_delta_ms {
+                self.absorbed_max_delta_ms = delta_ms;
+            }
+            self.absorbed_ticks = self.absorbed_ticks.saturating_add(1);
+            tracing::debug!(
+                delta_ms,
+                "controlled: local-input tick attributed to our own injection"
+            );
+            return false;
+        }
+        // Ticks and timings only — never what the input was.
+        tracing::info!(
+            tick,
+            baseline,
+            ms_since_last_injection = since_injection,
+            "controlled: local input detected; reclaiming the grant"
+        );
+        true
     }
 
     /// Execute engine actions in order. Returns `false` when the
@@ -947,6 +1031,13 @@ impl InputControlDriver {
                     // Synthesized releases go their own way, so the platform
                     // can keep them from reading as a gesture (a lone Win
                     // release opening the Start menu, ADR 0007).
+                    // Stamp the injection *before* making it, so a slow
+                    // SendInput cannot eat into the absorb window its own
+                    // late-landing tick is judged against (ADR 0009's
+                    // 2026-12-04 amendment).
+                    if self.engine.is_controlled() {
+                        self.last_injection_tick = self.capture.current_tick();
+                    }
                     let result = if matches!(action, ControlAction::ReleaseHeld(_)) {
                         self.injector.release_held(events)
                     } else {
@@ -1861,6 +1952,327 @@ mod tests {
             next_notice(&mut rig).await,
             ControlNotice::PeerControlReclaimedLocally
         );
+    }
+
+    /// Bring `rig` to "a peer controls this machine and has just injected one
+    /// motion": a paired session, a grant, and the
+    /// motion actually injected — which re-baselines the reclaim to the
+    /// fake's current last-input tick and stamps the injection with its
+    /// current tick, if one is set.
+    async fn controlled_after_one_injection(rig: &mut Rig) {
+        rig.events
+            .send(InputControlEvent::InputGrant {
+                session: SESSION,
+                grant: crate::control::InputGrant::FULL,
+            })
+            .await
+            .unwrap();
+        rig.events
+            .send(InputControlEvent::SessionEstablished { session: SESSION })
+            .await
+            .unwrap();
+        let take = ControlRequest {
+            request_id: 1,
+            entry: None,
+        };
+        rig.events
+            .send(frame(
+                MessageType::ControlRequest,
+                take.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let _grant = next_command(rig).await;
+        assert_eq!(next_notice(rig).await, ControlNotice::PeerTookControl);
+        let batch = InputBatch {
+            sequence: 1,
+            events: vec![WireInputEvent::Motion { dx: 10, dy: 0 }],
+        };
+        rig.events
+            .send(frame(
+                MessageType::InputBatch,
+                batch.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rig.injector.injected_pointers().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "peer motion never injected"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Several health polls pass and the grant is *not* reclaimed.
+    async fn assert_not_reclaimed(rig: &mut Rig) {
+        tokio::time::sleep(super::CAPTURE_HEALTH_PERIOD * 4).await;
+        assert!(
+            rig.notices.try_recv().is_err(),
+            "the grant was given up although only our own injection moved the tick"
+        );
+    }
+
+    /// The grant is reclaimed: the peer is told to release, and the notice
+    /// names the local reclaim.
+    async fn assert_reclaimed(rig: &mut Rig) {
+        let SessionCommand::SendFrame { message_type, .. } = next_command(rig).await else {
+            panic!("expected the Release frame to the peer");
+        };
+        assert_eq!(message_type, MessageType::ControlRelease.wire());
+        assert_eq!(
+            next_notice(rig).await,
+            ControlNotice::PeerControlReclaimedLocally
+        );
+    }
+
+    /// ADR 0009's 2026-12-04 amendment: the tick of our own injection can be
+    /// stamped after the re-baseline that follows it. A changed tick landing
+    /// within the absorb window of the injection's stamp is ours, not the
+    /// user's — but the user touching this machine long after the peer went
+    /// idle still reclaims, because the *changed* tick is what is judged.
+    #[tokio::test]
+    async fn a_late_landing_injected_tick_does_not_reclaim() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        // Our motion's tick lands 300 ms after its stamp, past the re-baseline.
+        rig.capture.set_last_input_tick(1300);
+        assert_not_reclaimed(&mut rig).await;
+
+        // The peer then sits idle; a minute later the user touches this
+        // machine. Detection is still armed, and that is the user.
+        rig.capture.set_last_input_tick(61_300);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// A changed tick just past the absorb window is the user's.
+    #[tokio::test]
+    async fn a_tick_beyond_the_absorb_window_reclaims() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        let past_window = 1000 + super::INJECTION_ABSORB_WINDOW_MS.cast_unsigned() + 1;
+        rig.capture.set_last_input_tick(past_window);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// A tick a little *before* the stamp (tick granularity) is still ours.
+    #[tokio::test]
+    async fn a_tick_just_before_the_injection_stamp_does_not_reclaim() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1100);
+        controlled_after_one_injection(&mut rig).await;
+
+        let just_before = 1100 - super::INJECTION_ABSORB_LEAD_MS.cast_unsigned() + 10;
+        rig.capture.set_last_input_tick(just_before);
+        assert_not_reclaimed(&mut rig).await;
+    }
+
+    /// The window's far edge is inclusive: exactly +500 ms is still ours.
+    #[tokio::test]
+    async fn a_tick_exactly_at_the_window_edge_does_not_reclaim() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        let at_edge = 1000 + super::INJECTION_ABSORB_WINDOW_MS.cast_unsigned();
+        rig.capture.set_last_input_tick(at_edge);
+        assert_not_reclaimed(&mut rig).await;
+    }
+
+    /// One millisecond further before the stamp than the lead allows is the
+    /// user's.
+    #[tokio::test]
+    async fn a_tick_just_beyond_the_lead_reclaims() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1100);
+        controlled_after_one_injection(&mut rig).await;
+
+        let beyond_lead = 1100 - super::INJECTION_ABSORB_LEAD_MS.cast_unsigned() - 1;
+        rig.capture.set_last_input_tick(beyond_lead);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// The tick clock wraps (~49.7 days on Windows); the window is measured
+    /// with wrapping arithmetic, so a late tick across the wrap is still ours
+    /// and a far one still reclaims.
+    #[tokio::test]
+    async fn the_absorb_window_survives_tick_wrap_around() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(u32::MAX - 200);
+        rig.capture.set_current_tick(u32::MAX - 100);
+        controlled_after_one_injection(&mut rig).await;
+
+        // 300 ms after the stamp, on the far side of the wrap.
+        rig.capture.set_last_input_tick(199);
+        assert_not_reclaimed(&mut rig).await;
+
+        rig.capture.set_last_input_tick(10_000);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// A stamp from a previous grant must never absorb input in a new one:
+    /// the new grant has made no injection, so any changed tick is the user.
+    #[tokio::test]
+    async fn a_stale_injection_stamp_does_not_absorb_in_a_new_grant() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        // The peer releases and at once takes control again — back to back,
+        // so no not-controlled health poll is likely to run in between.
+        // The test relies on that: both frames are queued before the driver
+        // runs on the current-thread test runtime, so one drain handles both;
+        // were a poll to run between them, its reset would pass this test
+        // without the grant-transition reset in `dispatch`.
+        rig.events
+            .send(frame(
+                MessageType::ControlRelease,
+                ControlRelease { entry: None }.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        rig.events
+            .send(frame(
+                MessageType::ControlRequest,
+                ControlRequest {
+                    request_id: 2,
+                    entry: None,
+                }
+                .encode_payload()
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_notice(&mut rig).await,
+            ControlNotice::PeerReleasedControl
+        );
+        let _grant = next_command(&mut rig).await;
+        assert_eq!(next_notice(&mut rig).await, ControlNotice::PeerTookControl);
+        // Let the new grant's first poll arm its baseline at 1000.
+        tokio::time::sleep(super::CAPTURE_HEALTH_PERIOD * 3).await;
+
+        // Within the window of the *old* stamp — but this grant never
+        // injected, so it is the user.
+        rig.capture.set_last_input_tick(1100);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// Without the current-tick query no injection is stamped, so the reclaim
+    /// behaves exactly as before the window existed: any changed tick fires.
+    #[tokio::test]
+    async fn without_a_current_tick_any_changed_tick_reclaims() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        rig.capture.set_last_input_tick(1100);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// The false reclaim seen on hardware followed *clicks* on this machine,
+    /// so both injection paths a click takes are covered: a button press and
+    /// release through `inject`, and a held button drained through
+    /// `release_held` (the peer's release-all) while still controlled. Each
+    /// is stamped before it is made, so its own late tick is absorbed.
+    #[tokio::test]
+    async fn late_ticks_after_injected_and_drained_clicks_do_not_reclaim() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        // A click through `inject`: press and release, stamped at 2000.
+        rig.capture.set_current_tick(2000);
+        let injected_before = rig.injector.injected().len();
+        let click = InputBatch {
+            sequence: 2,
+            events: vec![
+                WireInputEvent::Button {
+                    button: WireButton::Left,
+                    pressed: true,
+                },
+                WireInputEvent::Button {
+                    button: WireButton::Left,
+                    pressed: false,
+                },
+            ],
+        };
+        rig.events
+            .send(frame(
+                MessageType::InputBatch,
+                click.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rig.injector.injected().len() < injected_before + 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "click never injected"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The click's tick lands 400 ms after its stamp.
+        rig.capture.set_last_input_tick(2400);
+        assert_not_reclaimed(&mut rig).await;
+
+        // A press left held, then drained by the peer's release-all through
+        // `release_held`, stamped at 5000 — far beyond the click's window, so
+        // only the drain's own stamp can absorb its late tick.
+        let press = InputBatch {
+            sequence: 3,
+            events: vec![WireInputEvent::Button {
+                button: WireButton::Left,
+                pressed: true,
+            }],
+        };
+        rig.events
+            .send(frame(
+                MessageType::InputBatch,
+                press.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rig.injector.injected().len() < injected_before + 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "press never injected"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        rig.capture.set_current_tick(5000);
+        rig.events
+            .send(frame(
+                MessageType::ReleaseAllInput,
+                ReleaseAllInput { after_sequence: 3 }
+                    .encode_payload()
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rig.injector.released().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "held press never drained"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        rig.capture.set_last_input_tick(5300);
+        assert_not_reclaimed(&mut rig).await;
     }
 
     #[tokio::test]

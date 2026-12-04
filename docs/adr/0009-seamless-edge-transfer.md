@@ -118,7 +118,8 @@ the peer sits idle — is caught cleanly; simultaneous driving-and-touching
 can let the peer's next injection re-baseline past a local event, but that
 contention is not the reversal case and resolves the moment the peer
 pauses. A platform without the tick query simply does not offer the
-reclaim.
+reclaim. An injection whose tick lands after that re-baseline is still
+attributed to the injection — see the 2026-12-04 amendment below.
 
 ### Crossing position travels as a fraction, not pixels
 
@@ -441,3 +442,61 @@ controlled side, which revokes, so the controller returns to `LOCAL` on the
 resulting release with no transitional state of its own. ARCHITECTURE §5.1's
 diagram is corrected to the `LOCAL / REQUESTING / REMOTE` the code has always
 had.
+
+## Amendment (2026-12-04): our own late injection tick no longer reclaims
+
+Hardware showed the controlled machine (B) handing control back on its own
+while the user worked only at the controller (A): `PeerControlReclaimedLocally`
+ended 25 of 124 grants in a day, mostly right after a click on B, often one
+on B's tray while B was under load. The reclaim above compares the system
+input tick with a baseline re-read after every injection. The suspected
+mechanism is that Windows stamps an injected event's tick when it processes
+it, which can be after that re-read; the next 200 ms poll then saw our own
+injection as the user. That is unproven, so the change logs what is needed
+to confirm it (below).
+
+**The window.** The controlled machine stamps each injection it makes while
+controlled with "now" on the same clock (`GetTickCount`, read just *before*
+`SendInput`, so a slow call cannot use up the window). When a poll finds the
+last-input tick changed, it measures that **changed tick** against the
+stamp, wrap-safe: from 50 ms before to 500 ms after the stamp, the change is
+attributed to our injection — re-baselined, counted, no reclaim. Anything
+else reclaims as before. The stamp and counters are cleared at every grant
+start and end, so a stamp from one grant never absorbs input in the next.
+Without the current-tick query, or before a grant's first injection,
+behaviour is exactly as before.
+
+**The trade-off.** A single genuine local event that lands within the window
+of the peer's last injection is dropped, not deferred: it does not reclaim.
+Continued local input still reclaims once it lands outside the window — which,
+while the peer drives continuously, is when the peer pauses for more than
+500 ms. So any peer injecting at 2 Hz or more (a jittering mouse on A, say)
+suppresses the reclaim for as long as it continues; before, a local event
+could still reclaim if a 200 ms poll fell between two injections. A user at
+B while A is idle always reclaims, because the changed tick is judged, never
+the time of the poll. The window covers only *our* injections: other software injecting
+input at unrelated times still reads as the user. If the logs show that, a
+new ADR should consider Raw Input (`RIDEV_INPUTSINK`), where injected events
+arrive with a null `hDevice` and can be told apart at the source.
+
+**Diagnostics** (ticks and timings only, never input contents): each absorb
+logs at debug with its `delta_ms`; at the end of a grant that absorbed
+anything, one info line gives `absorbed` and `max_delta_ms`; the reclaim
+line `controlled: local input detected; reclaiming the grant` carries
+`tick`, `baseline` and `ms_since_last_injection` (signed; absent when the
+grant made no injection). A reclaim with a small `ms_since_last_injection`
+just outside the window would say the window is too narrow; absorbs with
+`max_delta_ms` far below 500 would say it can shrink. The 50 ms lead is
+judged against the *latest* stamp only: a reclaim with
+`ms_since_last_injection` below -50 means an older injection's tick in a
+burst landed after a newer stamp — possible only if `dwTime` is not the time
+the event was processed — and the remedy would be a wider lead or keeping the
+previous stamp as well.
+
+**Not changed: the cursor fail-safe.** `wake_cursor_on_local_input` uses the
+same tick-against-baseline pattern, but acts only while the cursor is hidden
+and this machine is not driving the peer — after a return, when it no longer
+injects. Its baseline is read as the grant ends, though, so the same late
+tick of the peer's last injection — or a release drained on hand-back, which
+runs after the baseline is read — can show B's cursor after a return. That
+shows a cursor; it never moves control. A follow-up, if soak logs show it.

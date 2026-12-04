@@ -878,6 +878,14 @@ Carried out of the phase, none of them blocking:
     fires whenever the derived map has no crossings, including when a
     screen *is* matched but abuts nothing — say "no crossing" instead.
     Fixed in feature/189 (2026-12-01).
+- **Found on hardware 2026-12-04, outside any open branch's scope:**
+  - **The controlled machine handed control back on its own.**
+    `PeerControlReclaimedLocally` ended 25 of 124 grants while only A was
+    used, mostly after clicks on B. Suspected: the tick of our own injection
+    lands after the reclaim's re-baseline. feature/198 (2026-12-04) treats
+    a changed tick within 500 ms of our last injection as ours and logs the
+    timings (ADR 0009's 2026-12-04 amendment); awaiting hardware
+    confirmation (SOAK.md, "Check: no false hand-back").
 
 ### How the phase was built
 
