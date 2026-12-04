@@ -2075,6 +2075,33 @@ mod tests {
         assert_not_reclaimed(&mut rig).await;
     }
 
+    /// The window's far edge is inclusive: exactly +500 ms is still ours.
+    #[tokio::test]
+    async fn a_tick_exactly_at_the_window_edge_does_not_reclaim() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        let at_edge = 1000 + super::INJECTION_ABSORB_WINDOW_MS.cast_unsigned();
+        rig.capture.set_last_input_tick(at_edge);
+        assert_not_reclaimed(&mut rig).await;
+    }
+
+    /// One millisecond further before the stamp than the lead allows is the
+    /// user's.
+    #[tokio::test]
+    async fn a_tick_just_beyond_the_lead_reclaims() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1100);
+        controlled_after_one_injection(&mut rig).await;
+
+        let beyond_lead = 1100 - super::INJECTION_ABSORB_LEAD_MS.cast_unsigned() - 1;
+        rig.capture.set_last_input_tick(beyond_lead);
+        assert_reclaimed(&mut rig).await;
+    }
+
     /// The tick clock wraps (~49.7 days on Windows); the window is measured
     /// with wrapping arithmetic, so a late tick across the wrap is still ours
     /// and a far one still reclaims.
@@ -2104,6 +2131,10 @@ mod tests {
 
         // The peer releases and at once takes control again — back to back,
         // so no not-controlled health poll is likely to run in between.
+        // The test relies on that: both frames are queued before the driver
+        // runs on the current-thread test runtime, so one drain handles both;
+        // were a poll to run between them, its reset would pass this test
+        // without the grant-transition reset in `dispatch`.
         rig.events
             .send(frame(
                 MessageType::ControlRelease,

@@ -470,9 +470,11 @@ behaviour is exactly as before.
 of the peer's last injection is dropped, not deferred: it does not reclaim.
 Continued local input still reclaims once it lands outside the window — which,
 while the peer drives continuously, is when the peer pauses for more than
-500 ms (the contention case above, slightly widened). A user at B while A is
-idle always reclaims, because the changed tick is judged, never the time of
-the poll. The window covers only *our* injections: other software injecting
+500 ms. So any peer injecting at 2 Hz or more (a jittering mouse on A, say)
+suppresses the reclaim for as long as it continues; before, a local event
+could still reclaim if a 200 ms poll fell between two injections. A user at
+B while A is idle always reclaims, because the changed tick is judged, never
+the time of the poll. The window covers only *our* injections: other software injecting
 input at unrelated times still reads as the user. If the logs show that, a
 new ADR should consider Raw Input (`RIDEV_INPUTSINK`), where injected events
 arrive with a null `hDevice` and can be told apart at the source.
@@ -484,7 +486,12 @@ line `controlled: local input detected; reclaiming the grant` carries
 `tick`, `baseline` and `ms_since_last_injection` (signed; absent when the
 grant made no injection). A reclaim with a small `ms_since_last_injection`
 just outside the window would say the window is too narrow; absorbs with
-`max_delta_ms` far below 500 would say it can shrink.
+`max_delta_ms` far below 500 would say it can shrink. The 50 ms lead is
+judged against the *latest* stamp only: a reclaim with
+`ms_since_last_injection` below -50 means an older injection's tick in a
+burst landed after a newer stamp — possible only if `dwTime` is not the time
+the event was processed — and the remedy would be a wider lead or keeping the
+previous stamp as well.
 
 **Not changed: the cursor fail-safe.** `wake_cursor_on_local_input` uses the
 same tick-against-baseline pattern, but acts only while the cursor is hidden

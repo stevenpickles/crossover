@@ -1425,7 +1425,7 @@ injection` (fields `absorbed`, `max_delta_ms`).
 | R1 | Drive B from A for 10 minutes, mouse and keyboard on A only. Click a lot: windows, B's tray icons, flyouts that open and close (volume, network, clock), clicks that move focus between windows | No `PeerControlReclaimedLocally` on B. Note `absorbed` and `max_delta_ms` from any grant-end line |
 | R2 | Leave A idle; move B's own mouse | Control returns to neutral at once (the reclaim line, `ms_since_last_injection` large or absent) |
 | R3 | Leave A idle; press a key on B's own keyboard | As R2 |
-| R4 | If R1 still hands back | Record `ms_since_last_injection` from the reclaim line: just over 500 means the window is narrow; a large value means other input, not our injection's late tick |
+| R4 | If R1 still hands back | Record `ms_since_last_injection` from the reclaim line: just over 500 means the window is narrow; a large value means other input, not our injection's late tick; below -50 means an older injection's tick in a burst landed after the latest stamp (only possible if `dwTime` is not processing time), so the lead needs widening or the previous stamp keeping |
 
 ### Setup
 
