@@ -1,7 +1,9 @@
-# 0024. Driving the controlled machine's lock and sign-in screen (secure desktop)
+# 0024. A SYSTEM input injector on the controlled machine: the lock and sign-in screen, and windows the worker cannot reach
 
 Status: Proposed
-Date: 2026-12-01
+Date: 2026-12-01; extended 2026-12-16 (feature/199) to windows on the
+user's own desktop that drop the worker's input — VMware Workstation's VM
+console first among them
 
 ## Context
 
@@ -31,6 +33,40 @@ B's device identity and trust store are per-user DPAPI blobs under
 [SECURITY.md](../SECURITY.md) §2, §4), unreadable until that user signs in.
 There is no Crossover identity on the machine to authenticate A against.
 
+**3. A window on the user's own desktop that drops the worker's input
+(added 2026-12-16).** With a VMware Workstation virtual machine running on
+B and its console window focused, B ignores everything A sends: the cursor
+does not move, no key arrives, and the user cannot cross back to A at the
+edge — only the both-Control escape on A gets them out. Unfocus the VM and
+Crossover works again; stop the VM and it works again. The user needs to
+work inside B's VMs from A, so "keep the VM unfocused" is not an answer.
+This is the user's desktop, not the secure desktop, and the worker is
+already high-integrity there (ADR 0012), so neither case 1's give-up nor
+ADR 0012 covers it. Measured on B (PicklesWorkDell, Windows 11, VMware
+Workstation, Linux guest with gedit focused) with one probe script run
+twice against the same focused console, minutes apart:
+
+| Injection | As the user, **High** integrity (the worker's level) | As **SYSTEM** (`psexec -s -i`) |
+|---|---|---|
+| `SendInput`, relative motion | accepted 1/1, cursor did not move | cursor moved |
+| `SendInput`, absolute motion (`VIRTUALDESK`) | accepted 1/1, cursor did not move | cursor landed on target |
+| `SetCursorPos` | **failed** | cursor landed on target |
+| `SendInput` keys, by virtual key | accepted 2/2, nothing typed | typed `abc` in the guest |
+| `SendInput` keys, by scan code | accepted 2/2, nothing typed | typed ` xyz` in the guest |
+
+The foreground window was `vmware.exe`'s `VMUIFrame` in both runs; the VM
+process, `vmware-vmx.exe`, runs as the user at high integrity, started by
+VMware's SYSTEM service. Why SYSTEM succeeds where High fails is not
+established, and this decision does not rest on a mechanism — only on the
+measurement. Two corroborations: Synergy 3.9.1 drives the same focused VM
+(and UAC prompts) on the same machine, and its `synergy-core` runs as
+`NT AUTHORITY\SYSTEM`; and a public report against an unrelated tool found
+that scan-code `SendInput`, posted key messages, and focusing VMware's
+inner `MKSWindow` all fail to reach the console from a user process
+([trycua/cua#3210](https://github.com/trycua/cua/issues/3210)). Note the
+`accepted 1/1`: `SendInput` reports success for input that is then
+discarded, so the worker cannot tell from the call that it failed (R-1).
+
 Two further facts bound the design:
 
 - **The secure-attention sequence cannot be forwarded.** A cannot capture
@@ -48,7 +84,9 @@ Two further facts bound the design:
 
 Support the locked-session case now, through a separate minimal SYSTEM
 injector fed by the existing user worker; defer the before-sign-in case to
-its own ADR, because it is a trust-model change.
+its own ADR, because it is a trust-model change. The same injector also
+serves the user's own desktop (case 3, Stage 1b below), behind its own
+machine switch: one SYSTEM process, one pipe, one message set, two routes.
 
 ### Stage 1 — locked session (covers wake from sleep)
 
@@ -131,7 +169,67 @@ pressed on one desktop is never released on the other, and an up event
 with no matching down on the current side is dropped. A stuck key or
 button across the lock/unlock edge is release-blocking, as everywhere.
 
-### Authorization: two layers, both default off
+### Stage 1b — the user's desktop (covers VM consoles; added 2026-12-16)
+
+**When the route is on, all of B's injected input goes through the
+injector, on every desktop.** Not only when the worker's own injection is
+judged to have failed. Three reasons:
+
+- *Failure is not observable where it matters.* `SendInput` reported
+  success for every dropped event in the measurement above. The only
+  signals are indirect — the cursor not moving, `SetCursorPos` failing —
+  and they say nothing about keys. A detect-then-switch design would drop
+  the first keystrokes into a VM on every focus change, and would need a
+  heuristic tuned per application.
+- *One injector means one ordering.* Two processes injecting the same
+  stream (the worker for some windows, the injector for others) can
+  reorder a down and its up across the switch, which is the stuck-key
+  class this project treats as release-blocking. With one route there is
+  one held-state table and one `ReleaseAll` path.
+- *It is simpler to test.* The route is a configuration fact, decided when
+  the pipe connects, not a runtime guess.
+
+The worker's own `SendInput` stays as the fallback: when the injector is
+not running (route off, not installed, crashed and not yet relaunched) the
+worker injects exactly as today, and the feature/87 give-up still covers
+the secure desktop. Changing route mid-control is a desktop-switch-shaped
+edge and gets the same treatment: release everything on the old route
+before the first event on the new one.
+
+**The injector follows the input desktop.** Stage 1 starts it on
+`winsta0\Winlogon`; with this route it must inject on `winsta0\Default`
+too. It is launched on `winsta0\Default`, and a dedicated injection thread
+— one that owns no window and no hook, which `SetThreadDesktop` requires —
+opens the input desktop (`OpenInputDesktop`) and attaches to it before
+injecting, re-attaching when the desktop changes (the switch it already
+detects for `DesktopChanged`) or when an injection fails with access
+denied. The release-on-every-desktop-switch rule above applies unchanged.
+
+**What stays in the worker.** On the user's desktop the worker can still
+read the cursor (`GetCursorPos`) and B's own input (`GetLastInputInfo`),
+so the edge detector and ADR 0009's local-input reclaim keep working
+there without the `Cursor` report. Two things change and must be built
+and tested deliberately:
+
+- *Own-injection attribution.* The reclaim check discounts input ticks
+  that follow the worker's own injection (feature/198). Through the pipe,
+  the injection happens in another process a pipe hop later. The worker
+  stamps the time before writing to the pipe, as it stamps before
+  `SendInput` today, and the attribution window must cover the hop; its
+  size is measured on hardware, not assumed.
+- *The injection tag.* The injector tags events exactly as the worker does
+  (`dwExtraInfo`), so B's own capture and loop guards still recognise
+  Crossover's input.
+
+**Latency.** One local pipe write per batch, with no allocation on either
+side. The injection lane's budget (NFR-2, the Phase 7 interactive-lane
+numbers) is re-measured with the route on before it ships, not assumed.
+
+**Lifetime.** With this route on, the injector runs whenever a worker runs
+in the session. That settles open question 5 for machines with the route
+on; the question remains for machines with only the secure-desktop route.
+
+### Authorization: switches and grants, all default off
 
 1. **A machine-level switch, read on the SYSTEM side.** Driving the secure
    desktop is enabled per machine by an administrator, in machine-scoped
@@ -170,6 +268,31 @@ button across the lock/unlock edge is release-blocking, as everywhere.
 The grants are published to the control driver per session, like ADR
 0021's, and re-read on the trust-store poll; withdrawing one mid-control
 releases held input at once.
+
+4. **The user-desktop route (Stage 1b) has its own machine switch**,
+   default off, set the same way as the others. It needs **no new
+   per-peer grant**: on the user's desktop the peer does nothing it could
+   not already do with ADR 0021's `keyboard` and `mouse`, which still
+   apply. What changes is *which windows* that input reaches, and that is
+   a property of the machine, decided by its administrator. Two cases
+   differ in what the switch confers, and the install-time text must say
+   so:
+   - **Administrator, UAC on** (the worker is already high-integrity, ADR
+     0012): the uplift is from High to the windows High cannot reach —
+     VM consoles as measured, and any SYSTEM-integrity window on the
+     user's desktop.
+   - **Standard user**: the worker is medium-integrity, so the route also
+     lets the peer drive *elevated* windows on that desktop — for example
+     an administrator's over-the-shoulder elevation. That is a UIPI bypass
+     the standard user did not have before. Recommended: the switch
+     refuses to turn on for a session whose worker is not
+     high-integrity, unless the administrator passes an explicit second
+     option (open question 7).
+
+   The injector enforces this switch itself, as it does the other two: it
+   is told at launch which routes the service enabled, and drops input for
+   a desktop whose route is off — so a compromised worker cannot turn the
+   user-desktop route on either.
 
 ### Return of control and the escape
 
@@ -252,7 +375,34 @@ framing, pairing, and every parser into a SYSTEM process, breaking ADR
 0011's minimal-service invariant and turning T11 from "worker compromise
 yields the user (or local admin)" into "network compromise yields
 SYSTEM". It also needs the identity readable by SYSTEM, which is the
-Stage 2 trust-model change brought in through the back door.
+Stage 2 trust-model change brought in through the back door. Confirmed on
+B on 2026-12-16: Synergy 3.9.1's `synergy-core` runs as
+`NT AUTHORITY\SYSTEM`, which is why it drives a focused VM console and UAC
+prompts where Crossover's worker cannot. Stage 1b gets the same reach
+while keeping every network-facing line out of SYSTEM.
+
+**For case 3: detect blocked input and route only then.** Keep the worker
+injecting, and switch to the injector when a window drops its input.
+Rejected as the primary design (Stage 1b gives the reasons): failure is
+invisible to `SendInput`, the signals that exist cover the mouse only, and
+two live injectors risk reordering a key's down and up. A cursor-did-not-
+move check remains useful as a *diagnostic* — to tell a user with the route
+off that a window is ignoring input, and to hand control back rather than
+strand them on B — and is worth building on its own.
+
+**For case 3: a virtual keyboard and mouse driver.** A kernel-mode virtual
+HID device on B would make Crossover's input indistinguishable from
+hardware, reaching VM consoles and the exclusive-input applications of R-6
+alike. Rejected for now: a kernel driver is a much larger privilege
+boundary than a user-mode SYSTEM process, needs Microsoft driver signing
+(an EV certificate and attestation), and complicates install and removal.
+The measurement shows SYSTEM is enough for the case in hand; R-6 may yet
+need its own decision.
+
+**For case 3: run Crossover inside the guest.** Treat the VM as a third
+machine. Rejected by the user — it changes how they work with B, and
+needs more than two peers, which the specification places at
+"Eventually" (§3).
 
 **Keep the status quo, and document OS workarounds.** Windows Hello
 (face/fingerprint) on B, or "Require sign-in after sleep: Never", or a
@@ -280,7 +430,15 @@ it is meant to contain.
 
 **Easier:** waking B and signing in from A's keyboard works for a machine
 whose administrator turned it on and a peer granted it. The feature/87
-give-up remains the default and the fallback.
+give-up remains the default and the fallback. With the user-desktop route
+on, a focused VMware Workstation console on B — and any other window that
+drops high-integrity input — is driven from A like any other window.
+
+**The injector becomes the main injection path on Windows** for machines
+with the user-desktop route on, not a lock-screen extra. Its latency,
+release behaviour, and supervision (relaunch on crash, release on pipe
+loss) are on the hot path of every session, and its tests and soak carry
+that weight.
 
 **A third binary and a second SYSTEM process.** The injector is small, has
 no network code by construction, and takes input only from one local,
@@ -307,6 +465,12 @@ recorded here per the ADR process.
   service-reported lock/elevation case, which the worker cannot alter.
   Not bounded: an attacker who controls the worker can type on the lock
   screen whatever the peer could — it gains no password it did not have.
+  With the user-desktop route on, the same holds for windows on the
+  user's desktop that the worker cannot otherwise reach: a compromised
+  worker can type into them. For an administrator's high-integrity worker
+  that adds little to what T11 already concedes; for a standard user it is
+  the UIPI bypass Stage 1b's switch describes, which is why that case
+  needs the administrator's explicit second option.
 
 **Passwords cross the wire and the pipe.** Keystrokes on the sign-in
 screen are credentials. They are already encrypted on the wire (TLS 1.3);
@@ -334,14 +498,25 @@ injector.
   kill the worker, the injector, and the network mid-typing on the lock
   screen, each time confirming nothing stays held; both-Control escape
   from A while on the lock screen; cross back to A at the edge from the
-  lock screen; the user at B typing at the same time.
+  lock screen; the user at B typing at the same time. For the user-desktop
+  route: with a VMware Workstation VM focused on B, move, click, type,
+  hold a key across a focus change into and out of the console, cross back
+  at the edge, and use the both-Control escape; kill the injector
+  mid-drag and confirm B's buttons and keys come up; repeat the ADR 0009
+  reclaim checks (no false reclaim, real local input still reclaims) and
+  the interactive-lane latency measurement with the route on; an elevated
+  window and a normal window, each with the route on and off.
 
 **Roadmap.** Not Phase 9, which is cross-platform validation and does not
 change Windows' capabilities. Proposed placement: **Stage 1 as a Windows
 item in Phase 10 (Productization)**, which already gathers usability work
 gated on preserving the security requirements; Stage 2 later in Phase 10,
 after its ADR. The maintainer places it; the current-phase marker is not
-changed by this ADR.
+changed by this ADR. **Amended 2026-12-16:** the user-desktop route answers
+a daily-use blocker on the maintainer's own pair (driving VMs on B), so it
+is a candidate to schedule ahead of the rest of Phase 10. Since it is
+built on Stage 1's injector, pipe, and codec, that means building that
+foundation first and the secure-desktop route on top of it.
 
 ## Open questions for acceptance
 
@@ -360,3 +535,11 @@ changed by this ADR.
    to route) or started only on `WTS_SESSION_LOCK` / secure-desktop entry
    (smaller exposure, slower first keystroke after wake)?
 6. **Roadmap placement** of Stage 1 and whether Stage 2 is wanted at all.
+7. **Standard users and the user-desktop route:** refuse the switch where
+   the worker is not high-integrity unless an explicit second option is
+   given (recommended), allow it plainly with install-time wording, or
+   never allow it?
+8. **Order of work:** build the injector, pipe, and codec with the
+   user-desktop route first (it fixes a daily-use blocker and exercises the
+   whole path on the ordinary desktop, where it is easiest to test), then
+   add the secure-desktop route — or both together?
