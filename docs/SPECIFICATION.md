@@ -315,8 +315,9 @@ that touch them:
   behavior: run elevated, degrade gracefully, or both. Injection silently
   failing against an elevated window must at least be detectable.
   Driving the secure desktop (lock and sign-in screen, UAC prompts) from a
-  peer is proposed in [ADR 0024](adr/0024-secure-desktop-input.md): a
-  minimal SYSTEM injector fed by the user worker, default off.
+  peer is decided in [ADR 0024](adr/0024-secure-desktop-input.md)
+  (accepted 2026-12-16): a minimal SYSTEM injector fed by the user worker,
+  default off.
   High integrity is not always enough even on the user's own desktop: a
   focused VMware Workstation VM console drops all input injected at High
   and accepts the same input injected as SYSTEM (measured 2026-12-16, ADR

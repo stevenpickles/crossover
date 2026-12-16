@@ -1,6 +1,7 @@
 # 0024. A SYSTEM input injector on the controlled machine: the lock and sign-in screen, and windows the worker cannot reach
 
-Status: Proposed
+Status: Accepted (2026-12-16, maintainer; the open questions are answered
+at the end)
 Date: 2026-12-01; extended 2026-12-16 (feature/199) to windows on the
 user's own desktop that drop the worker's input — VMware Workstation's VM
 console first among them
@@ -451,7 +452,7 @@ tree` checks gain a second "must not depend on" rule.
 recorded here per the ADR process.
 
 **Threat model.** Two new threats are recorded in
-[SECURITY.md](../SECURITY.md) §6 as proposed:
+[SECURITY.md](../SECURITY.md) §6:
 
 - **T25** — a paired, granted peer can attempt passwords or PINs on B's
   sign-in screen, and with the elevation grant can answer UAC prompts.
@@ -514,32 +515,42 @@ gated on preserving the security requirements; Stage 2 later in Phase 10,
 after its ADR. The maintainer places it; the current-phase marker is not
 changed by this ADR. **Amended 2026-12-16:** the user-desktop route answers
 a daily-use blocker on the maintainer's own pair (driving VMs on B), so it
-is a candidate to schedule ahead of the rest of Phase 10. Since it is
-built on Stage 1's injector, pipe, and codec, that means building that
-foundation first and the secure-desktop route on top of it.
+is a candidate to schedule ahead of the rest of Phase 10. **Decided
+2026-12-16:** Stage 1 and Stage 1b are pulled forward and built now, as a
+recorded deviation in [ROADMAP.md](../ROADMAP.md), while Phase 9's macOS
+work waits on the lab Mac; Stage 2 stays later, after its own ADR.
 
-## Open questions for acceptance
+## Open questions — answered 2026-12-16 (maintainer)
 
-1. **Elevation prompts:** separate `elevation_prompt` grant and machine
-   switch as recommended, or out of scope for Stage 1 entirely (keep the
-   feature/87 give-up for UAC)?
-2. **Where the machine switch lives** — a file in `%ProgramData%\Crossover`
-   or the service's registry parameters — and whether `crossover service
-   install` asks or it is a separate elevated command.
-3. **Local-input priority on the lock screen:** should the injector hook
-   Winlogon input to detect the user at B and drop the remote grant (ADR
-   0009's reclaim), at the cost of a hook in the SYSTEM process?
-4. **Return edge:** ship with injector-reported cursor position as
-   recommended, or start escape-only and add the report later?
-5. **Injector lifetime:** running whenever a worker runs (simplest, quickest
-   to route) or started only on `WTS_SESSION_LOCK` / secure-desktop entry
-   (smaller exposure, slower first keystroke after wake)?
-6. **Roadmap placement** of Stage 1 and whether Stage 2 is wanted at all.
-7. **Standard users and the user-desktop route:** refuse the switch where
-   the worker is not high-integrity unless an explicit second option is
-   given (recommended), allow it plainly with install-time wording, or
-   never allow it?
-8. **Order of work:** build the injector, pipe, and codec with the
-   user-desktop route first (it fixes a daily-use blocker and exercises the
-   whole path on the ordinary desktop, where it is easiest to test), then
-   add the secure-desktop route — or both together?
+The maintainer's goal: drive B's VMs from A's keyboard and mouse; handling
+B's lock screen and UAC prompts from A is approved along with it.
+
+1. **Elevation prompts:** in scope, with their **own** machine switch and
+   their own per-peer `elevation_prompt` grant, both default off and
+   independent of the sign-in pair, as recommended.
+2. **The machine switches** (user desktop, sign-in screen, elevation
+   prompts) live in **one file in `%ProgramData%\Crossover`**, writable
+   only by Administrators and SYSTEM, readable by the service. They are
+   set by an elevated `crossover service` subcommand, and optionally by
+   flags on `crossover service install`. Each is default off and none is
+   set by an upgrade.
+3. **Local input on the lock screen:** **no hook** in the SYSTEM
+   injector. Input from A and B's own keyboard both reach the sign-in
+   screen; a successful unlock switches the desktop and ends the route.
+   The privileged process stays hook-free.
+4. **Return edge:** the injector **reports the cursor** (`Cursor`), so
+   crossing back to A at the edge works on the secure desktop as it does
+   everywhere else.
+5. **Injector lifetime:** it runs **whenever a worker runs** in the
+   session and at least one machine switch is on. The user-desktop route
+   needs it at every moment, and one rule is simpler to supervise and test
+   than two.
+6. **Roadmap:** Stage 1 and Stage 1b are **pulled forward and built now**,
+   recorded as a deviation in [ROADMAP.md](../ROADMAP.md). **Stage 2**
+   (sign-in after boot) **is wanted, later**, after its own ADR.
+7. **Standard users:** the user-desktop switch **refuses to turn on** for a
+   session whose worker is not high-integrity, unless the administrator
+   passes an explicit, separately named option, as recommended.
+8. **Order of work:** the user-desktop, sign-in, and elevation routes are
+   **built together**, as one feature delivered in reviewable slices, not
+   shipped route by route.
