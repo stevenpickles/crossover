@@ -95,6 +95,9 @@ crossover/
                                     #   plus (behind the non-default `config`
                                     #   feature) the [layout] config writer and
                                     #   the worker→editor state-file schema
+        crossover-desktop-pipe/     # the worker↔SYSTEM-injector pipe codec
+                                    #   (ADR 0024): fixed, bounded messages,
+                                    #   NO dependencies at all, pure Rust
     tools/
         test-peer/                  # headless scriptable peer (see TESTING.md)
     tests/                          # cross-crate integration tests

@@ -49,7 +49,12 @@ into the fail-closed path ([PROTOCOL.md](PROTOCOL.md) §7). Decode targets
 also assert re-decode equality: anything that decodes must survive an
 encode → decode round trip unchanged. CI runs a short smoke of every
 target on each change (`fuzz-smoke` job); longer runs are scheduled
-later.
+later. The same standard covers the one parser on a local privilege
+boundary: `crossover-desktop-pipe`, which the SYSTEM injector reads from
+the user worker ([ADR 0024](adr/0024-secure-desktop-input.md)), has the
+`desktop_pipe` target, and because its encoding is canonical the target
+asserts the stronger property that a decoded frame re-encodes to exactly
+its own bytes.
 
 ### 1.4 Integration via the headless test peer
 
