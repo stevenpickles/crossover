@@ -4,6 +4,7 @@ members = [
     "apps/crossover-layout",
     "apps/crossover-svc",
     "crates/crossover-core",
+    "crates/crossover-desktop-pipe",
     "crates/crossover-platform",
     "crates/crossover-platform-macos",
     "crates/crossover-platform-windows",
@@ -44,6 +45,7 @@ repository = "https://github.com/stevenpickles/crossover"
 
 [workspace.dependencies]
 crossover-core = { path = "crates/crossover-core" }
+crossover-desktop-pipe = { path = "crates/crossover-desktop-pipe" }
 crossover-platform = { path = "crates/crossover-platform" }
 crossover-platform-macos = { path = "crates/crossover-platform-macos" }
 crossover-platform-windows = { path = "crates/crossover-platform-windows" }
