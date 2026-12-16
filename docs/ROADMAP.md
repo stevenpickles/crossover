@@ -25,6 +25,13 @@
 > slices. A deliberate deviation from "each validated
 > before the next", recorded rather than drifted into.
 >
+>
+> **Pulled forward, Windows** (maintainer, 2026-12-16): the SYSTEM input
+> injector of [ADR 0024](adr/0024-secure-desktop-input.md) — driving a
+> focused VM console, the lock screen, and UAC prompts on the controlled
+> machine from its peer. A Phase 10 item built now because it blocks daily
+> use and needs no Mac; recorded under *Sequencing decisions*.
+>
 > **Next, in order** (Phase 9's milestones, detailed below):
 >
 > 1. **9.1 — macOS**, to full parity with Windows.
@@ -1114,10 +1121,29 @@ clipboard formats
 (e.g. HTML), drag-and-drop, software updates, diagnostics UI, optional
 secure WAN operation.
 
+Already pulled forward (see *Sequencing decisions*, 2026-12-16): the SYSTEM
+input injector of [ADR 0024](adr/0024-secure-desktop-input.md) — its
+user-desktop, sign-in-screen, and elevation-prompt routes, built together.
+Signing in before any user has (its Stage 2) stays here, after its own
+ADR.
+
 ## Sequencing decisions
 
 Why the phases are in the order they are. Newest first; accepted ADRs
 that name an older phase number are left as written.
+
+**SYSTEM input injector pulled forward (2026-12-16):** maintainer decision.
+On the maintainer's own pair, a focused VMware Workstation VM on the
+controlled machine drops every event the high-integrity worker injects,
+and accepts the same events injected as SYSTEM (measured; [ADR
+0024](adr/0024-secure-desktop-input.md) case 3). Working in those VMs from
+the other machine is daily use, so ADR 0024's injector — with its
+user-desktop, sign-in-screen, and elevation-prompt routes, built together
+— is built now, during Phase 9, rather than in Phase 10. It is
+Windows-only and needs no Mac, so it does not compete with the macOS
+slices waiting on hardware. Phase 9's exit criteria and the current-phase
+marker are unchanged. A deliberate deviation, recorded rather than drifted
+into, like the one for the unavailable Mac.
 
 **Phase 9 scope (2026-09-28):** maintainer decisions, taken when Phase 8
 closed. Phase 9 is finished only at **full comparable functionality** —
