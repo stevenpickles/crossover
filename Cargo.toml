@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "apps/crossover",
+    "apps/crossover-desktop-input",
     "apps/crossover-layout",
     "apps/crossover-svc",
     "crates/crossover-core",

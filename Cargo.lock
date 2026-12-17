@@ -659,6 +659,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossover-desktop-input"
+version = "0.4.0"
+dependencies = [
+ "crossover-desktop-pipe",
+ "crossover-platform",
+ "crossover-platform-windows",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "winresource",
+]
+
+[[package]]
 name = "crossover-desktop-pipe"
 version = "0.4.0"
 dependencies = [
