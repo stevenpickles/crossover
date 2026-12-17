@@ -20,15 +20,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crossover_desktop_pipe::{
-    Error as PipeError, FromInjector, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, ToInjector,
+    Desktop, Error as PipeError, FromInjector, MAX_BATCH_EVENTS, MAX_FRAME_BYTES, ToInjector,
     decode_from_injector,
 };
-use crossover_platform::{CursorPoint, InputError, InputEvent, InputInjector};
+use crossover_platform::{CursorPoint, InputError, InputEvent, InputInjector, SecureDesktopPermit};
 
-use crate::desktop_events::to_pipe_point;
-use crate::desktop_input::{PipeClient, current_session_id};
+use crate::desktop_events::{from_pipe_point, to_pipe_point};
+use crate::desktop_input::{PipeClient, current_session_id, session_lock_state};
 use crate::injection_route::{Handover, Route, Router, pipe_batches};
 use crate::input::{WindowsInputInjector, check_accepted};
+use crate::secure_cursor;
 
 /// How often the link thread looks for an injector while none is connected.
 const RECONNECT_EVERY: Duration = Duration::from_secs(1);
@@ -59,6 +60,27 @@ struct State {
     router: Router,
     client: Option<Arc<PipeClient>>,
     frame: Vec<u8>,
+    /// This process's session, for its lock state.
+    session: Option<u32>,
+}
+
+impl State {
+    /// Re-read the lock state while the secure desktop has input. Read for
+    /// every decision there rather than cached, so the sign-in screen is
+    /// never mistaken for an elevation prompt, or the reverse, on a stale
+    /// value. Input there is typing a password or a click, not a stream.
+    fn refresh_lock_state(&mut self) {
+        if self.router.desktop() == Some(Desktop::Secure) {
+            self.read_lock_state();
+        }
+    }
+
+    fn read_lock_state(&mut self) {
+        let locked = self
+            .session
+            .and_then(|session| session_lock_state(session).ok().flatten());
+        self.router.set_locked(locked);
+    }
 }
 
 impl Default for RoutedInputInjector {
@@ -77,6 +99,7 @@ impl RoutedInputInjector {
                 router: Router::new(),
                 client: None,
                 frame: Vec::with_capacity(MAX_FRAME_BYTES),
+                session: current_session_id().ok(),
             }),
             stop: AtomicBool::new(false),
         });
@@ -101,6 +124,7 @@ impl RoutedInputInjector {
     /// batch, with the state still locked so nothing interleaves.
     fn begin(&self) -> (MutexGuard<'_, State>, Route) {
         let mut state = lock(&self.shared);
+        state.refresh_lock_state();
         let (route, handover) = state.router.begin();
         if !handover.is_empty() {
             self.hand_over(&mut state, &handover);
@@ -218,9 +242,32 @@ impl InputInjector for RoutedInputInjector {
     }
 
     fn can_inject(&self) -> bool {
-        // Unchanged until the secure-desktop routes: on the secure desktop
-        // the worker still gives the grant up (feature/87).
-        self.local.can_inject()
+        if self.local.can_inject() {
+            return true;
+        }
+        // The secure desktop: reachable only through the injector, for a
+        // screen this peer may drive. Otherwise the grant is given up as
+        // before (feature/87). Decided without waiting for the injector's
+        // report of the switch, which can arrive after this check; the
+        // injector still enforces its own routes on whatever it is sent.
+        let mut state = lock(&self.shared);
+        state.read_lock_state();
+        state.router.would_serve_secure_desktop()
+    }
+
+    fn permit_secure_desktop(&self, permit: SecureDesktopPermit) {
+        {
+            let mut state = lock(&self.shared);
+            state.router.set_permit(permit);
+            tracing::info!(?permit, "secure-desktop permit for the controlling peer");
+            if !state.router.serves_secure_desktop() {
+                secure_cursor::set(None);
+            }
+        }
+        // A permit withdrawn while the injector drives the secure desktop
+        // releases what it holds now, not at the next batch, which may never
+        // come once the grant is given up.
+        drop(self.begin());
     }
 }
 
@@ -255,6 +302,7 @@ fn disconnect(state: &mut State, client: &Arc<PipeClient>) {
     {
         state.client = None;
         state.router.disconnected();
+        secure_cursor::set(None);
         client.cancel();
     }
 }
@@ -360,7 +408,17 @@ fn handle_report(shared: &Shared, report: &FromInjector) {
     }
     let mut state = lock(shared);
     if let Some(desktop) = state.router.report(report) {
+        state.refresh_lock_state();
         let route = state.router.route();
         tracing::info!(?desktop, ?route, "the input desktop changed");
+    }
+    // The injector's cursor stands in for the worker's own read only while
+    // it serves the secure desktop.
+    if state.router.serves_secure_desktop() {
+        if let FromInjector::Cursor(point) = report {
+            secure_cursor::set(Some(from_pipe_point(*point)));
+        }
+    } else {
+        secure_cursor::set(None);
     }
 }

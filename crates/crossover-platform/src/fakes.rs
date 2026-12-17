@@ -474,6 +474,10 @@ pub struct FakeInputInjector {
     /// is linked (see [`FakeInputInjector::follow`]). Unlinked by default,
     /// so placements are only recorded.
     display: Mutex<Option<Arc<FakeDisplay>>>,
+    /// Every [`InputInjector::permit_secure_desktop`] call, in order.
+    permits: Mutex<Vec<crate::SecureDesktopPermit>>,
+    /// The permit in force at each placement, in order.
+    placement_permits: Mutex<Vec<crate::SecureDesktopPermit>>,
 }
 
 impl FakeInputInjector {
@@ -508,6 +512,20 @@ impl FakeInputInjector {
                 InputEvent::Key(_) => None,
             })
             .collect()
+    }
+
+    /// Every secure-desktop permit the control engine has set, in order.
+    #[must_use]
+    pub fn permits(&self) -> Vec<crate::SecureDesktopPermit> {
+        lock(&self.permits).clone()
+    }
+
+    /// The secure-desktop permit in force at each cursor placement, in
+    /// order: a placement on the sign-in screen goes through the injector
+    /// only once the permit is there.
+    #[must_use]
+    pub fn placement_permits(&self) -> Vec<crate::SecureDesktopPermit> {
+        lock(&self.placement_permits).clone()
     }
 
     /// The absolute cursor placements requested so far, in order.
@@ -562,6 +580,8 @@ impl InputInjector for FakeInputInjector {
 
     fn place_cursor(&self, position: CursorPoint) -> Result<(), InputError> {
         lock(&self.placements).push(position);
+        let permit = lock(&self.permits).last().copied().unwrap_or_default();
+        lock(&self.placement_permits).push(permit);
         // A real placement moves the pointer the display then reports; a
         // linked display models that, so tests see the same feedback the
         // machine does.
@@ -570,6 +590,10 @@ impl InputInjector for FakeInputInjector {
             display.set_cursor(position);
         }
         Ok(())
+    }
+
+    fn permit_secure_desktop(&self, permit: crate::SecureDesktopPermit) {
+        lock(&self.permits).push(permit);
     }
 
     fn can_inject(&self) -> bool {

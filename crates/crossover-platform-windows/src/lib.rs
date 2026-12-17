@@ -67,6 +67,8 @@ pub mod monitor_identity;
 pub mod reserved_chord;
 #[cfg(windows)]
 pub mod routed_input;
+#[cfg(windows)]
+mod secure_cursor;
 
 #[cfg(windows)]
 pub mod power;

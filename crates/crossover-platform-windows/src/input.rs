@@ -241,7 +241,7 @@ fn place_cursor(position: CursorPoint) -> Result<(), InputError> {
 /// there is silently dropped (R-1). On the user's own `Default` desktop the
 /// open succeeds. The controlled side polls this to give up a grant it can no
 /// longer serve (feature/87).
-fn input_desktop_is_injectable() -> bool {
+pub(crate) fn input_desktop_is_injectable() -> bool {
     // SAFETY: OpenInputDesktop has no preconditions; on success it returns a
     // desktop handle owned by the caller, which must be closed once.
     match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {

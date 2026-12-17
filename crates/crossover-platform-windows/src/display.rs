@@ -268,6 +268,12 @@ impl DisplayInfo for WindowsDisplayInfo {
     }
 
     fn cursor_position(&self) -> Result<CursorPoint, DisplayError> {
+        // While the SYSTEM injector drives the secure desktop, this process
+        // cannot read the cursor there; the injector's report stands in
+        // (ADR 0024).
+        if let Some(position) = crate::secure_cursor::get() {
+            return Ok(position);
+        }
         let mut point = POINT::default();
         // SAFETY: GetCursorPos writes the cursor position into the local
         // POINT we pass; on failure it returns an error and leaves it
