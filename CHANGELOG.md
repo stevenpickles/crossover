@@ -9,12 +9,46 @@ session and versioned separately (`PROTOCOL_VERSION` in
 `crossover-protocol`); a release note says so whenever that number moves.
 
 Builds that are not tagged releases identify themselves as such —
-`0.3.0-dev.7.gabc1234` — and say where they came from. Run
+`0.4.0-dev.7.gabc1234` — and say where they came from. Run
 `crossover version` on any binary to see exactly what it is.
 
-## [Unreleased]
+## [0.4.0] — 2026-12-17
+
+One machine now keeps hold of the other in the places Windows used to take
+it away: a focused virtual machine's console, the lock and sign-in screen,
+and UAC prompts. An administrator turns each on separately, and the
+secure-desktop ones also need a per-peer grant. All of it goes through a
+small SYSTEM input injector that the service runs beside your worker. The
+controlled machine also stops handing control back on its own, and a batch
+of fixes covers sleep, shutdown, reconnection and drawn layouts.
+
+**Protocol version 7, unchanged:** a 0.3.0 machine and a 0.4.0 machine
+still connect. Upgrade both anyway; see the upgrade notes.
 
 ### Added
+
+- **A SYSTEM input injector, so control holds where Windows used to drop
+  it.** A focused VMware (or other virtual machine) console ignores input
+  from an ordinary elevated process; the input it does accept is input
+  injected as SYSTEM. The service now starts `crossover-desktop-input.exe`
+  as SYSTEM in your session, beside your worker, and the worker sends its
+  input through it, over a local pipe that only that injector can serve.
+  Which desktops it may drive are **machine switches** only an
+  administrator can set, in `%ProgramData%\Crossover\desktop-input.conf`:
+  `crossover service enable user-desktop` (virtual machine consoles and
+  other windows that refuse ordinary input, in an administrator's session),
+  `sign-in-screen` and `elevation-prompt`; all off until turned on. `crossover service
+  switches` shows them. With the injector missing or every switch off,
+  input works exactly as before. See
+  [ADR 0024](docs/adr/0024-secure-desktop-input.md).
+- **The lock and sign-in screen, and UAC prompts, from the controlling
+  machine.** With the matching switch on *and* the per-peer grant below,
+  locking the controlled machine no longer ends control: you can wake it,
+  type its PIN or password, and sign in from the other machine's keyboard,
+  or answer a UAC prompt with its mouse. The cursor still crosses back from
+  either screen. The clipboard is paused while one of them is up, so a
+  peer's clipboard can never be pasted into a password box; an item that
+  arrives meanwhile waits and is installed once the screen closes.
 
 - **Per-peer grants for the sign-in screen and UAC prompts.** On the
   machine being controlled, `crossover peers allow-sign-in-screen
@@ -182,6 +216,30 @@ Builds that are not tagged releases identify themselves as such —
   still be mis-mapped when Windows reorders them, and upgrading it later
   makes its half stale again. Upgrade both first, then redraw once.
 
+### Known limitations
+
+- **The sign-in screen at boot is not covered.** Driving the sign-in screen
+  needs a signed-in session for the worker to run in, so the screen shown
+  after a restart, before anyone has signed in, stays local. A later ADR
+  covers it.
+- **A standard user's session gets no `user-desktop` route** unless an
+  administrator also turns on `user-desktop-standard-users`, because it
+  would let a peer drive windows that user cannot. Input there works as
+  before.
+- **macOS is a preview, and Linux has not started,** as in 0.3.0: a Mac
+  built from source pairs and shares text, clipboard-only, unchecked on Mac
+  hardware. Release packages are Windows only.
+- **Carried over from 0.3.0 and 0.2.0:** two different unreadable copies
+  across a disconnection can look unchanged; two machines only; binaries are
+  not code-signed (verify the published SHA-256); no automatic updates;
+  images are capped at 64 MiB and files at 256 MiB; a paste target that
+  cannot take an `IStream` cannot paste a received file; Windows Cloud
+  Clipboard sees what Crossover writes; and, with the `user-desktop` switch
+  off, injection into an elevated window may still be swallowed by UIPI.
+  See the [0.3.0](https://github.com/stevenpickles/crossover/releases/tag/v0.3.0)
+  and [0.2.0](https://github.com/stevenpickles/crossover/releases/tag/v0.2.0)
+  release notes.
+
 ## [0.3.0] — 2026-10-02
 
 Two Windows machines get a tighter grip on what a paired peer may do —
@@ -317,6 +375,7 @@ version ranges.
   Each is described in the
   [0.2.0 release notes](https://github.com/stevenpickles/crossover/releases/tag/v0.2.0).
 
+[0.4.0]: https://github.com/stevenpickles/crossover/releases/tag/v0.4.0
 [0.3.0]: https://github.com/stevenpickles/crossover/releases/tag/v0.3.0
 
 ## [0.2.0] — 2026-09-01
