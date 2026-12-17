@@ -2603,7 +2603,9 @@ fn clipboard_grants(
 }
 
 /// What `fingerprint`'s peer may do to this machine's input (ADR 0021):
-/// the `keyboard` and `mouse` flags on this machine's record of it. Judged
+/// the `keyboard` and `mouse` flags on this machine's record of it, and the
+/// secure-desktop grants `sign_in_screen` and `elevation_prompt` (ADR
+/// 0024), each mapped from its own stored flag and nothing else. Judged
 /// for one peer, because the control engine knows which session asks —
 /// unlike the clipboard grants, which must hold for every live peer. An
 /// unknown peer, or a store that will not load, grants nothing.
@@ -2618,6 +2620,8 @@ fn input_grant(storage: &dyn SecureStorage, fingerprint: SpkiFingerprint) -> Inp
             InputGrant {
                 keyboard: permissions.keyboard,
                 mouse: permissions.mouse,
+                sign_in_screen: permissions.sign_in_screen,
+                elevation_prompt: permissions.elevation_prompt,
             }
         })
 }
@@ -5223,6 +5227,33 @@ mod tests {
             InputGrant {
                 keyboard: false,
                 mouse: true,
+                ..InputGrant::default()
+            }
+        );
+
+        // Each secure-desktop grant is published from its own flag, and
+        // neither moves the other or the input kinds.
+        trust.set_sign_in_screen(id, true).unwrap();
+        trust.save(&storage).unwrap();
+        assert_eq!(
+            input_grant(&storage, fingerprint),
+            InputGrant {
+                keyboard: false,
+                mouse: true,
+                sign_in_screen: true,
+                elevation_prompt: false,
+            }
+        );
+        trust.set_sign_in_screen(id, false).unwrap();
+        trust.set_elevation_prompt(id, true).unwrap();
+        trust.save(&storage).unwrap();
+        assert_eq!(
+            input_grant(&storage, fingerprint),
+            InputGrant {
+                keyboard: false,
+                mouse: true,
+                sign_in_screen: false,
+                elevation_prompt: true,
             }
         );
 
