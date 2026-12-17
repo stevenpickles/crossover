@@ -14,6 +14,16 @@ Builds that are not tagged releases identify themselves as such —
 
 ## [Unreleased]
 
+### Changed
+
+- **The installers now ship `crossover-desktop-input.exe`.** The portable
+  archive's `install.ps1` and the Chocolatey package deploy the SYSTEM
+  input injector (ADR 0024) beside `crossover-svc.exe` in
+  `%ProgramFiles%\Crossover`, the location only administrators can write,
+  because the service launches it as SYSTEM from its own folder. Upgrade
+  and uninstall remove the service first, which ends the injector with the
+  worker, so its file is released before it is replaced or deleted.
+
 ### Fixed
 
 - **Win+L on the controlling machine no longer types an `l` on the other
