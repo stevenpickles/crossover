@@ -14,6 +14,19 @@ Builds that are not tagged releases identify themselves as such —
 
 ## [Unreleased]
 
+### Added
+
+- **Per-peer grants for the sign-in screen and UAC prompts.** On the
+  machine being controlled, `crossover peers allow-sign-in-screen
+  <device-id>` lets that peer drive the lock and sign-in screen, including
+  typing a password there, and `crossover peers allow-elevation-prompt
+  <device-id>` lets it drive UAC prompts, approving elevation as you would
+  (`deny-…` withdraws each). Both are off for every peer: pairing does not
+  grant them and upgrading does not turn them on. Each takes effect only if
+  an administrator has also turned on the matching machine switch
+  (`crossover service enable sign-in-screen` / `elevation-prompt`), and
+  `crossover peers` shows both for every peer. See ADR 0024.
+
 ### Fixed
 
 - **Win+L on the controlling machine no longer types an `l` on the other
@@ -100,6 +113,11 @@ Builds that are not tagged releases identify themselves as such —
   warning. See ADR 0018's 2026-12-01 amendment.
 
 ### Upgrade notes
+
+- **The trust store moves to format version 3** to hold the new
+  secure-desktop grants. An existing store upgrades on load with both
+  grants off. Once Crossover has saved it again, an older build refuses it
+  as a newer format rather than guessing.
 
 - **Redraw your arrangement once** with `crossover layout`. Existing
   layouts name monitors the old way, and mapping them automatically would

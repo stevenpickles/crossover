@@ -222,6 +222,17 @@ pub fn peers_list() -> anyhow::Result<()> {
             allowed(permissions.keyboard),
             allowed(permissions.mouse)
         );
+        // The secure-desktop grants (ADR 0024), for every peer: off unless
+        // the user granted them, and worded as the exception they are.
+        let granted = |on: bool| if on { "ALLOWED" } else { "not allowed" };
+        println!(
+            "      sign-in screen: {}",
+            granted(permissions.sign_in_screen)
+        );
+        println!(
+            "      UAC prompts:    {}",
+            granted(permissions.elevation_prompt)
+        );
         if !peer.remembered_addresses().is_empty() {
             println!(
                 "      addresses:      {}",
@@ -243,6 +254,112 @@ pub fn peers_list() -> anyhow::Result<()> {
         "Stop a peer driving this machine with `crossover peers deny-input <device-id> \
          [--keyboard] [--mouse]` (`allow-input` to restore)."
     );
+    println!(
+        "Let a peer drive the lock and sign-in screen, or UAC prompts, with `crossover peers \
+         allow-sign-in-screen <device-id>` or `allow-elevation-prompt <device-id>` (`deny-…` \
+         to withdraw)."
+    );
+    Ok(())
+}
+
+/// One of the two per-peer secure-desktop grants (ADR 0024).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecureDesktopGrant {
+    /// `sign_in_screen`: the lock and sign-in screen.
+    SignInScreen,
+    /// `elevation_prompt`: UAC elevation prompts.
+    ElevationPrompt,
+}
+
+impl SecureDesktopGrant {
+    /// The verb suffix and machine-switch name, as the command line spells
+    /// both.
+    fn cli_name(self) -> &'static str {
+        match self {
+            Self::SignInScreen => "sign-in-screen",
+            Self::ElevationPrompt => "elevation-prompt",
+        }
+    }
+
+    /// What holding the grant lets the peer do, in plain words.
+    fn consequence(self) -> &'static str {
+        match self {
+            Self::SignInScreen => {
+                "drive this machine's lock and sign-in screen, including typing a password there"
+            }
+            Self::ElevationPrompt => "drive UAC prompts, approving elevation as you would",
+        }
+    }
+}
+
+/// `crossover peers allow-sign-in-screen|deny-sign-in-screen <device-id>`
+/// and `allow-elevation-prompt|deny-elevation-prompt <device-id>` (ADR
+/// 0024).
+///
+/// The only path that changes either flag, and it takes a device id the
+/// user typed on the controlled machine: pairing does not grant them, an
+/// upgrade does not confer them, and nothing on the wire reaches here
+/// (docs/SECURITY.md invariant 8). A running worker picks the change up on
+/// its next trust poll.
+pub fn peers_set_secure_desktop(
+    device_id: Uuid,
+    grant: SecureDesktopGrant,
+    allowed: bool,
+) -> anyhow::Result<()> {
+    let storage = open_secure_storage()?;
+    let mut store = TrustStore::load(&*storage).context("loading trust store")?;
+
+    let previous = match grant {
+        SecureDesktopGrant::SignInScreen => store.set_sign_in_screen(device_id, allowed),
+        SecureDesktopGrant::ElevationPrompt => store.set_elevation_prompt(device_id, allowed),
+    };
+    let Some(previous) = previous else {
+        anyhow::bail!("no trusted peer with device id {device_id}; `crossover peers` lists them");
+    };
+    let name = store
+        .find_by_peer_id(device_id)
+        .map_or_else(String::new, |peer| peer.device_name().to_owned());
+    let switch = grant.cli_name();
+
+    if previous == allowed {
+        println!(
+            "\"{name}\" ({device_id}) {} the {switch} grant; nothing changed.",
+            if allowed {
+                "already holds"
+            } else {
+                "already lacks"
+            }
+        );
+        return Ok(());
+    }
+    store.save(&*storage).context("persisting trust store")?;
+    // Who may reach the secure desktop, and since when, belongs in the log
+    // as well as on the terminal (NFR-3).
+    tracing::info!(
+        peer = %device_id,
+        grant = switch,
+        allowed,
+        "secure-desktop permission changed"
+    );
+
+    if allowed {
+        println!(
+            "\"{name}\" ({device_id}) may now {}. No other peer gains this.",
+            grant.consequence()
+        );
+        println!(
+            "This takes effect only if an administrator has also turned on the {switch} \
+             machine switch (`crossover service enable {switch}`), and the peer still needs its \
+             keyboard and mouse permissions."
+        );
+        println!("Withdraw it with `crossover peers deny-{switch} {device_id}`.");
+    } else {
+        println!(
+            "\"{name}\" ({device_id}) may no longer {}. A running Crossover applies this \
+             within a few seconds.",
+            grant.consequence()
+        );
+    }
     Ok(())
 }
 
@@ -2603,7 +2720,9 @@ fn clipboard_grants(
 }
 
 /// What `fingerprint`'s peer may do to this machine's input (ADR 0021):
-/// the `keyboard` and `mouse` flags on this machine's record of it. Judged
+/// the `keyboard` and `mouse` flags on this machine's record of it, and the
+/// secure-desktop grants `sign_in_screen` and `elevation_prompt` (ADR
+/// 0024), each mapped from its own stored flag and nothing else. Judged
 /// for one peer, because the control engine knows which session asks —
 /// unlike the clipboard grants, which must hold for every live peer. An
 /// unknown peer, or a store that will not load, grants nothing.
@@ -2618,6 +2737,8 @@ fn input_grant(storage: &dyn SecureStorage, fingerprint: SpkiFingerprint) -> Inp
             InputGrant {
                 keyboard: permissions.keyboard,
                 mouse: permissions.mouse,
+                sign_in_screen: permissions.sign_in_screen,
+                elevation_prompt: permissions.elevation_prompt,
             }
         })
 }
@@ -5223,6 +5344,33 @@ mod tests {
             InputGrant {
                 keyboard: false,
                 mouse: true,
+                ..InputGrant::default()
+            }
+        );
+
+        // Each secure-desktop grant is published from its own flag, and
+        // neither moves the other or the input kinds.
+        trust.set_sign_in_screen(id, true).unwrap();
+        trust.save(&storage).unwrap();
+        assert_eq!(
+            input_grant(&storage, fingerprint),
+            InputGrant {
+                keyboard: false,
+                mouse: true,
+                sign_in_screen: true,
+                elevation_prompt: false,
+            }
+        );
+        trust.set_sign_in_screen(id, false).unwrap();
+        trust.set_elevation_prompt(id, true).unwrap();
+        trust.save(&storage).unwrap();
+        assert_eq!(
+            input_grant(&storage, fingerprint),
+            InputGrant {
+                keyboard: false,
+                mouse: true,
+                sign_in_screen: false,
+                elevation_prompt: true,
             }
         );
 

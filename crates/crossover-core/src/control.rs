@@ -103,24 +103,41 @@ struct Controlled {
 }
 
 /// What a peer may do to this machine's input (ADR 0021): the `keyboard`
-/// and `mouse` flags on this machine's record of that peer.
+/// and `mouse` flags on this machine's record of that peer, and the two
+/// secure-desktop grants (ADR 0024).
 ///
 /// Supplied per session by the application, which holds the trust store;
 /// absent means none, so a session nobody has said anything about cannot
 /// drive this machine.
+// Four named grants mirror the trust store's per-peer flags one for one;
+// a bitmask would hide which grant a check reads.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InputGrant {
     /// The peer may inject keystrokes here.
     pub keyboard: bool,
     /// The peer may move and click the pointer here.
     pub mouse: bool,
+    /// The peer may drive this machine's lock and sign-in screen (ADR
+    /// 0024). Gates *which desktop* input may reach, not which kinds:
+    /// `keyboard`/`mouse` still apply on top, so [`Self::permits`] does not
+    /// read it. Effective only if the `sign-in-screen` machine switch is
+    /// also on.
+    pub sign_in_screen: bool,
+    /// The peer may drive UAC elevation prompts here (ADR 0024). A desktop
+    /// gate like `sign_in_screen`; effective only with the
+    /// `elevation-prompt` machine switch on.
+    pub elevation_prompt: bool,
 }
 
 impl InputGrant {
-    /// Both kinds — what pairing grants.
+    /// Both kinds — what pairing grants. Neither secure-desktop grant:
+    /// pairing does not confer them (docs/SECURITY.md invariant 8).
     pub const FULL: Self = Self {
         keyboard: true,
         mouse: true,
+        sign_in_screen: false,
+        elevation_prompt: false,
     };
 
     /// Whether the grant permits anything at all.
@@ -1999,6 +2016,7 @@ mod tests {
         let mut engine = engine_granted(InputGrant {
             keyboard: true,
             mouse: false,
+            ..InputGrant::default()
         });
         assert!(granted(&engine.handle(request(1))));
 
@@ -2084,6 +2102,7 @@ mod tests {
             grant: InputGrant {
                 keyboard: false,
                 mouse: true,
+                ..InputGrant::default()
             },
         });
         assert_eq!(

@@ -35,13 +35,18 @@ pub const MAX_ADDRESS_BYTES: usize = 256;
 
 /// Version of the at-rest trust-store blob; independent of the wire
 /// protocol version. Version 2 added `file_receive` to the per-peer
-/// permissions (ADR 0015).
-const STORED_FORMAT_VERSION: u8 = 2;
+/// permissions (ADR 0015); version 3 added `sign_in_screen` and
+/// `elevation_prompt` (ADR 0024).
+const STORED_FORMAT_VERSION: u8 = 3;
 
-/// The one older layout still readable: the four-flag permission record
-/// that predates file receive. Its blobs are upgraded on load and written
-/// back at [`STORED_FORMAT_VERSION`].
+/// An older layout still readable: the four-flag permission record that
+/// predates file receive. Its blobs are upgraded on load and written back
+/// at [`STORED_FORMAT_VERSION`].
 const STORED_FORMAT_VERSION_V1: u8 = 1;
+
+/// An older layout still readable: the five-flag permission record that
+/// predates the secure-desktop grants. Upgraded and rewritten as v1 is.
+const STORED_FORMAT_VERSION_V2: u8 = 2;
 
 /// Failures in trust-store persistence or mutation.
 #[non_exhaustive]
@@ -77,7 +82,7 @@ pub enum TrustStoreError {
 /// The data model is granular from day one so enforcement can arrive
 /// later without a storage migration; pairing currently grants
 /// [`PeerPermissions::FULL`].
-// Five named booleans is the documented permission model (docs/SECURITY.md
+// Seven named booleans is the documented permission model (docs/SECURITY.md
 // §4) and the stored wire shape; a bitmask would trade grep-able field
 // names for nothing at this scale.
 #[allow(clippy::struct_excessive_bools)]
@@ -100,6 +105,20 @@ pub struct PeerPermissions {
     /// (`crossover peers allow-files`) — never by pairing and never by an
     /// upgrade (docs/SECURITY.md invariant 8, §4).
     pub file_receive: bool,
+    /// May drive this machine's lock and sign-in screen, including typing
+    /// a password there (ADR 0024). **Off by default** for every peer,
+    /// existing records included, like `file_receive`: set only by an
+    /// explicit user grant (`crossover peers allow-sign-in-screen`), never
+    /// by pairing and never by an upgrade (docs/SECURITY.md invariant 8).
+    /// Effective only with the administrator's `sign-in-screen` machine
+    /// switch also on, and `keyboard`/`mouse` still apply on top.
+    pub sign_in_screen: bool,
+    /// May drive UAC elevation prompts on this machine — approving
+    /// elevation as the signed-in user would (ADR 0024). Off by default and
+    /// granted only as `sign_in_screen` is (`crossover peers
+    /// allow-elevation-prompt`); effective only with the `elevation-prompt`
+    /// machine switch also on.
+    pub elevation_prompt: bool,
 }
 
 impl PeerPermissions {
@@ -109,13 +128,17 @@ impl PeerPermissions {
     /// `file_receive` is deliberately **not** part of it — pairing is not
     /// consent to a filesystem write surface (ADR 0015, docs/SECURITY.md
     /// invariant 8), so "full" here means full *pairing* capability, not
-    /// every flag set.
+    /// every flag set. The same holds for `sign_in_screen` and
+    /// `elevation_prompt` (ADR 0024): driving the secure desktop is a
+    /// separate consent from driving the user's desktop.
     pub const FULL: Self = Self {
         keyboard: true,
         mouse: true,
         clipboard_send: true,
         clipboard_receive: true,
         file_receive: false,
+        sign_in_screen: false,
+        elevation_prompt: false,
     };
 }
 
@@ -275,6 +298,22 @@ impl TrustedPeer {
         std::mem::replace(&mut self.permissions.mouse, allowed)
     }
 
+    /// Grant or revoke this peer driving this machine's lock and sign-in
+    /// screen (`sign_in_screen`, ADR 0024), returning the value it
+    /// replaced. Like [`Self::set_file_receive`], the only way the flag is
+    /// ever set: a local call with an explicit value (docs/SECURITY.md
+    /// invariant 8).
+    pub fn set_sign_in_screen(&mut self, allowed: bool) -> bool {
+        std::mem::replace(&mut self.permissions.sign_in_screen, allowed)
+    }
+
+    /// Grant or revoke this peer driving UAC elevation prompts
+    /// (`elevation_prompt`, ADR 0024), returning the value it replaced. As
+    /// [`Self::set_sign_in_screen`].
+    pub fn set_elevation_prompt(&mut self, allowed: bool) -> bool {
+        std::mem::replace(&mut self.permissions.elevation_prompt, allowed)
+    }
+
     /// Known addresses for reconnection attempts.
     #[must_use]
     pub fn remembered_addresses(&self) -> &[String] {
@@ -315,9 +354,9 @@ fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, TrustStoreError>
     })
 }
 
-/// At-rest layout, format version 2 — what [`TrustStore::save`] writes.
+/// At-rest layout, format version 3 — what [`TrustStore::save`] writes.
 #[derive(Serialize, Deserialize)]
-struct StoredTrustStoreV2 {
+struct StoredTrustStoreV3 {
     format_version: u8,
     peers: Vec<TrustedPeer>,
 }
@@ -340,7 +379,9 @@ struct StoredTrustStoreV2 {
 /// A frozen v1 decoder with no such field, selected by the version byte
 /// before any decoding, plus the literal `false` in
 /// [`TrustedPeerV1::upgrade`], is what makes both unrepresentable
-/// (docs/SECURITY.md invariant 8; ADR 0015).
+/// (docs/SECURITY.md invariant 8; ADR 0015). The v2 layout is frozen
+/// the same way, for the same reason, now that v3 appends the
+/// secure-desktop grants ([`StoredTrustStoreV2`]).
 #[derive(Serialize, Deserialize)]
 struct StoredTrustStoreV1 {
     format_version: u8,
@@ -374,6 +415,8 @@ impl TrustedPeerV1 {
     /// have expressed consent to file receive, so it did not give it: the
     /// flag is a literal `false` here, not a default, not a carried-over
     /// byte, and not derived from anything in the blob.
+    /// The same holds for the v2 secure-desktop grants, which v1 predates
+    /// as well.
     fn upgrade(self) -> TrustedPeer {
         TrustedPeer {
             peer_id: self.peer_id,
@@ -387,6 +430,74 @@ impl TrustedPeerV1 {
                 clipboard_send: self.permissions.clipboard_send,
                 clipboard_receive: self.permissions.clipboard_receive,
                 file_receive: false,
+                sign_in_screen: false,
+                elevation_prompt: false,
+            },
+            remembered_addresses: self.remembered_addresses,
+        }
+    }
+}
+
+/// At-rest layout, format version 2 — **frozen**, read only.
+///
+/// Frozen for exactly the reason [`StoredTrustStoreV1`] is: appending
+/// `sign_in_screen` and `elevation_prompt` to the live [`PeerPermissions`]
+/// would make the current decoder read a v2 record out of step from the
+/// sixth permission byte, where the remembered-address count — `1` for any
+/// peer with one — would land on **`sign_in_screen: true`**, consent to
+/// drive the sign-in screen that the user never gave. This decoder has no
+/// such fields; [`TrustedPeerV2::upgrade`] supplies them as literal
+/// `false` (docs/SECURITY.md invariant 8; ADR 0024).
+#[derive(Serialize, Deserialize)]
+struct StoredTrustStoreV2 {
+    format_version: u8,
+    peers: Vec<TrustedPeerV2>,
+}
+
+/// A v2 peer record: [`TrustedPeer`] as it was before the secure-desktop
+/// grants.
+#[derive(Serialize, Deserialize)]
+struct TrustedPeerV2 {
+    peer_id: Uuid,
+    device_name: String,
+    fingerprint: SpkiFingerprint,
+    first_paired_unix: u64,
+    last_connected_unix: Option<u64>,
+    permissions: PeerPermissionsV2,
+    remembered_addresses: Vec<String>,
+}
+
+/// The v2 permission record: five flags, no secure-desktop grants.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Serialize, Deserialize)]
+struct PeerPermissionsV2 {
+    keyboard: bool,
+    mouse: bool,
+    clipboard_send: bool,
+    clipboard_receive: bool,
+    file_receive: bool,
+}
+
+impl TrustedPeerV2 {
+    /// Upgrade to the current record. `file_receive` carries over — v2
+    /// could express it, and only an explicit grant set it — but a v2 store
+    /// could not have expressed consent to the secure desktop, so both
+    /// new flags are a literal `false`, not a default and not a blob byte.
+    fn upgrade(self) -> TrustedPeer {
+        TrustedPeer {
+            peer_id: self.peer_id,
+            device_name: self.device_name,
+            fingerprint: self.fingerprint,
+            first_paired_unix: self.first_paired_unix,
+            last_connected_unix: self.last_connected_unix,
+            permissions: PeerPermissions {
+                keyboard: self.permissions.keyboard,
+                mouse: self.permissions.mouse,
+                clipboard_send: self.permissions.clipboard_send,
+                clipboard_receive: self.permissions.clipboard_receive,
+                file_receive: self.permissions.file_receive,
+                sign_in_screen: false,
+                elevation_prompt: false,
             },
             remembered_addresses: self.remembered_addresses,
         }
@@ -440,8 +551,16 @@ impl TrustStore {
                     .map(TrustedPeerV1::upgrade)
                     .collect()
             }
-            Some(&STORED_FORMAT_VERSION) => {
+            Some(&STORED_FORMAT_VERSION_V2) => {
                 let stored: StoredTrustStoreV2 = decode(&bytes)?;
+                stored
+                    .peers
+                    .into_iter()
+                    .map(TrustedPeerV2::upgrade)
+                    .collect()
+            }
+            Some(&STORED_FORMAT_VERSION) => {
+                let stored: StoredTrustStoreV3 = decode(&bytes)?;
                 stored.peers
             }
             Some(&version) => {
@@ -484,7 +603,7 @@ impl TrustStore {
     /// [`TrustStoreError::Encode`] on serialization failure;
     /// [`TrustStoreError::Storage`] on backend failure.
     pub fn save(&self, storage: &dyn SecureStorage) -> Result<(), TrustStoreError> {
-        let stored = StoredTrustStoreV2 {
+        let stored = StoredTrustStoreV3 {
             format_version: STORED_FORMAT_VERSION,
             peers: self.peers.clone(),
         };
@@ -575,6 +694,22 @@ impl TrustStore {
     pub fn set_mouse(&mut self, peer_id: Uuid, allowed: bool) -> Option<bool> {
         let peer = self.peers.iter_mut().find(|p| p.peer_id == peer_id)?;
         Some(peer.set_mouse(allowed))
+    }
+
+    /// Grant or revoke a peer driving this machine's lock and sign-in
+    /// screen, returning the value it replaced — or `None` if no peer has
+    /// that device UUID. Addressed and persisted exactly as
+    /// [`Self::set_file_receive`].
+    pub fn set_sign_in_screen(&mut self, peer_id: Uuid, allowed: bool) -> Option<bool> {
+        let peer = self.peers.iter_mut().find(|p| p.peer_id == peer_id)?;
+        Some(peer.set_sign_in_screen(allowed))
+    }
+
+    /// Grant or revoke a peer driving UAC elevation prompts, returning the
+    /// value it replaced — or `None` if no peer has that device UUID.
+    pub fn set_elevation_prompt(&mut self, peer_id: Uuid, allowed: bool) -> Option<bool> {
+        let peer = self.peers.iter_mut().find(|p| p.peer_id == peer_id)?;
+        Some(peer.set_elevation_prompt(allowed))
     }
 
     /// Remove (revoke) a peer by device UUID, returning the removed record.
@@ -733,7 +868,7 @@ mod tests {
         storage.store(TRUST_STORE_STORAGE_KEY, &[9, 0]).unwrap();
         assert!(matches!(
             TrustStore::load(&storage),
-            Err(TrustStoreError::UnsupportedFormatVersion { found: 9, max: 2 })
+            Err(TrustStoreError::UnsupportedFormatVersion { found: 9, max: 3 })
         ));
     }
 
@@ -742,7 +877,7 @@ mod tests {
         // Serialize a store containing two records with one fingerprint,
         // bypassing add_peer's upsert, to prove load() enforces the
         // invariant independently.
-        let stored = super::StoredTrustStoreV2 {
+        let stored = super::StoredTrustStoreV3 {
             format_version: super::STORED_FORMAT_VERSION,
             peers: vec![peer(0xAA, "one"), peer(0xAA, "two")],
         };
@@ -843,6 +978,8 @@ mod tests {
                 clipboard_send: true,
                 clipboard_receive: true,
                 file_receive: false,
+                sign_in_screen: false,
+                elevation_prompt: false,
             }
         );
     }
@@ -858,7 +995,7 @@ mod tests {
         // failure: an upgrade that loses the whole store. Neither outcome
         // is acceptable, and the frozen v1 decoder is what avoids both —
         // this asserts it is load-bearing, not decoration.
-        assert!(postcard::from_bytes::<super::StoredTrustStoreV2>(V1_STORE_BLOB).is_err());
+        assert!(postcard::from_bytes::<super::StoredTrustStoreV3>(V1_STORE_BLOB).is_err());
     }
 
     #[test]
@@ -897,7 +1034,166 @@ mod tests {
         let rewritten = storage.load(TRUST_STORE_STORAGE_KEY).unwrap().unwrap();
         assert_eq!(rewritten.first(), Some(&super::STORED_FORMAT_VERSION));
         // A rewrite is not a grant either.
-        assert!(!TrustStore::load(&storage).unwrap().peers()[0].may_receive_files());
+        let reloaded = TrustStore::load(&storage).unwrap();
+        let permissions = reloaded.peers()[0].permissions();
+        assert!(!permissions.file_receive);
+        assert!(!permissions.sign_in_screen);
+        assert!(!permissions.elevation_prompt);
+    }
+
+    /// A trust store as written by the previous binary: format version 2,
+    /// captured as bytes like [`V1_STORE_BLOB`]. One peer with all five v2
+    /// flags granted — `file_receive` included, so its carry-over shows —
+    /// and **two remembered addresses**, so the byte sitting where
+    /// `sign_in_screen` would be read by a positional re-decode is a
+    /// non-zero count; any desync would show as a wrong flag or address.
+    const V2_STORE_BLOB: &[u8] = &[
+        0x02, 0x01, 0x10, 0x8F, 0x8B, 0x1A, 0x2C, 0x3D, 0x4E, 0x5F, 0x60, 0x71, 0x82, 0x93, 0xA4,
+        0xB5, 0xC6, 0xD7, 0xE8, 0x11, 0x77, 0x6F, 0x72, 0x6B, 0x73, 0x74, 0x61, 0x74, 0x69, 0x6F,
+        0x6E, 0x2D, 0x72, 0x69, 0x67, 0x68, 0x74, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+        0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+        0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x80, 0xE2, 0xCF, 0xAA, 0x06, 0x01,
+        0xF4, 0xE5, 0xCF, 0xAA, 0x06, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x12, 0x31, 0x39, 0x32,
+        0x2E, 0x31, 0x36, 0x38, 0x2E, 0x31, 0x2E, 0x32, 0x35, 0x3A, 0x32, 0x37, 0x36, 0x37, 0x37,
+        0x0E, 0x31, 0x30, 0x2E, 0x30, 0x2E, 0x30, 0x2E, 0x39, 0x3A, 0x32, 0x37, 0x36, 0x37, 0x37,
+    ];
+
+    #[test]
+    fn v2_blob_fixture_matches_the_frozen_v2_encoder() {
+        let stored = super::StoredTrustStoreV2 {
+            format_version: super::STORED_FORMAT_VERSION_V2,
+            peers: vec![super::TrustedPeerV2 {
+                peer_id: Uuid::parse_str("8f8b1a2c-3d4e-5f60-7182-93a4b5c6d7e8").unwrap(),
+                device_name: "workstation-right".to_owned(),
+                fingerprint: fingerprint(0xAA),
+                first_paired_unix: 1_700_000_000,
+                last_connected_unix: Some(1_700_000_500),
+                permissions: super::PeerPermissionsV2 {
+                    keyboard: true,
+                    mouse: true,
+                    clipboard_send: true,
+                    clipboard_receive: true,
+                    file_receive: true,
+                },
+                remembered_addresses: vec![
+                    "192.168.1.25:27677".to_owned(),
+                    "10.0.0.9:27677".to_owned(),
+                ],
+            }],
+        };
+        assert_eq!(postcard::to_stdvec(&stored).unwrap(), V2_STORE_BLOB);
+    }
+
+    #[test]
+    fn previous_format_version_loads_with_secure_desktop_grants_off() {
+        let storage = InMemorySecureStorage::new();
+        storage
+            .store(TRUST_STORE_STORAGE_KEY, V2_STORE_BLOB)
+            .unwrap();
+
+        let loaded = TrustStore::load(&storage).unwrap();
+        let peer = loaded.find_by_fingerprint(fingerprint(0xAA)).unwrap();
+        // An upgrade never confers the secure desktop (docs/SECURITY.md
+        // invariant 8; ADR 0024)…
+        assert!(!peer.permissions().sign_in_screen);
+        assert!(!peer.permissions().elevation_prompt);
+        // …while the explicit v2 file grant carries over, and nothing else
+        // shifted: the flags came from the upgrade's literals, not from blob
+        // bytes decoded out of step.
+        assert!(peer.may_receive_files());
+        assert_eq!(peer.device_name(), "workstation-right");
+        assert_eq!(peer.first_paired_unix(), 1_700_000_000);
+        assert_eq!(peer.last_connected_unix(), Some(1_700_000_500));
+        assert_eq!(
+            peer.remembered_addresses(),
+            &["192.168.1.25:27677", "10.0.0.9:27677"]
+        );
+        assert_eq!(
+            peer.permissions(),
+            PeerPermissions {
+                keyboard: true,
+                mouse: true,
+                clipboard_send: true,
+                clipboard_receive: true,
+                file_receive: true,
+                sign_in_screen: false,
+                elevation_prompt: false,
+            }
+        );
+
+        // Rewritten at the current version, still without the new grants.
+        loaded.save(&storage).unwrap();
+        let rewritten = storage.load(TRUST_STORE_STORAGE_KEY).unwrap().unwrap();
+        assert_eq!(rewritten.first(), Some(&super::STORED_FORMAT_VERSION));
+        let reloaded = TrustStore::load(&storage).unwrap();
+        assert_eq!(reloaded.peers()[0].permissions(), peer.permissions());
+        assert_eq!(
+            reloaded.peers()[0].remembered_addresses(),
+            peer.remembered_addresses()
+        );
+    }
+
+    #[test]
+    fn the_v2_and_v3_layouts_are_genuinely_incompatible() {
+        // As for v1: the current decoder cannot read a v2 blob, so the
+        // frozen v2 decoder is load-bearing.
+        assert!(postcard::from_bytes::<super::StoredTrustStoreV3>(V2_STORE_BLOB).is_err());
+    }
+
+    #[test]
+    fn pairing_does_not_grant_the_secure_desktop() {
+        const { assert!(!PeerPermissions::FULL.sign_in_screen) };
+        const { assert!(!PeerPermissions::FULL.elevation_prompt) };
+        let fresh = peer(0xAA, "freshly-paired").permissions();
+        assert!(!fresh.sign_in_screen && !fresh.elevation_prompt);
+    }
+
+    /// The two secure-desktop grants move independently of each other and
+    /// of every other flag, survive a v3 round trip, and an unknown peer
+    /// grants nothing.
+    #[test]
+    fn secure_desktop_grants_are_independent_and_survive_a_reload() {
+        let storage = InMemorySecureStorage::new();
+        let mut store = TrustStore::new();
+        let record = peer(0xAA, "desk");
+        let id = record.peer_id();
+        store.add_peer(record).unwrap();
+        store.add_peer(peer(0xBB, "bystander")).unwrap();
+
+        assert_eq!(store.set_sign_in_screen(id, true), Some(false));
+        store.save(&storage).unwrap();
+        let reloaded = TrustStore::load(&storage).unwrap();
+        let permissions = reloaded.find_by_peer_id(id).unwrap().permissions();
+        assert!(permissions.sign_in_screen);
+        assert!(!permissions.elevation_prompt, "the other grant moved");
+        assert!(!permissions.file_receive);
+        let bystander = reloaded
+            .find_by_fingerprint(fingerprint(0xBB))
+            .unwrap()
+            .permissions();
+        assert!(!bystander.sign_in_screen && !bystander.elevation_prompt);
+
+        let mut store = reloaded;
+        assert_eq!(store.set_elevation_prompt(id, true), Some(false));
+        store.save(&storage).unwrap();
+        let permissions = TrustStore::load(&storage)
+            .unwrap()
+            .find_by_peer_id(id)
+            .unwrap()
+            .permissions();
+        assert!(permissions.sign_in_screen && permissions.elevation_prompt);
+
+        assert_eq!(store.set_sign_in_screen(id, false), Some(true));
+        store.save(&storage).unwrap();
+        let permissions = TrustStore::load(&storage)
+            .unwrap()
+            .find_by_peer_id(id)
+            .unwrap()
+            .permissions();
+        assert!(!permissions.sign_in_screen && permissions.elevation_prompt);
+
+        assert_eq!(store.set_sign_in_screen(Uuid::new_v4(), true), None);
+        assert_eq!(store.set_elevation_prompt(Uuid::new_v4(), true), None);
     }
 
     #[test]
