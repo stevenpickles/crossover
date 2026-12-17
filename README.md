@@ -133,6 +133,17 @@ crossover peers deny-input <id> --keyboard       # it may point but not type
 crossover peers allow-input <id>                 # restore; takes the same flags
 ```
 
+Driving this machine's lock and sign-in screen, or its UAC elevation prompts,
+is **off for every peer** and takes its own grant, per peer. It also needs an
+administrator to turn on the matching machine switch (`crossover service
+enable sign-in-screen` / `elevation-prompt`):
+
+```powershell
+crossover peers allow-sign-in-screen <id>    # may type a password at sign-in
+crossover peers allow-elevation-prompt <id>  # may approve UAC prompts as you would
+crossover peers deny-sign-in-screen <id>     # deny-elevation-prompt likewise
+```
+
 ## Documentation
 
 | Document | Contents |

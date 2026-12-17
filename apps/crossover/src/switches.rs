@@ -11,15 +11,6 @@
 use crossover_platform_windows::machine_switches::MachineSwitches;
 use crossover_platform_windows::machine_switches::Switch;
 
-/// Said when a secure-desktop switch is turned on, until the per-peer
-/// grants that go with it exist: the worker still gives up control on the
-/// secure desktop. Remove with the slice that adds those grants.
-#[cfg(windows)]
-const SECURE_DESKTOP_NOT_YET_ACTIVE: &str = "This build records the sign-in-screen and \
-                                             elevation-prompt switches, but does not yet drive \
-                                             the secure desktop; that arrives with the per-peer \
-                                             grants in a later build (ADR 0024).";
-
 // Used by the Windows commands only; kept on every OS so its tests run there.
 #[cfg_attr(not(windows), allow(dead_code))]
 /// The switch's command-line name, as `crossover service enable` takes it.
@@ -161,9 +152,13 @@ pub fn set_many(switches: &[Switch], on: bool) -> anyhow::Result<()> {
                 .iter()
                 .any(|switch| matches!(switch, Switch::SignInScreen | Switch::ElevationPrompt))
         {
-            println!("{SECURE_DESKTOP_NOT_YET_ACTIVE}");
+            println!(
+                "No peer can use it until you also grant that peer the same permission: \
+                 `crossover peers allow-sign-in-screen <device-id>` or \
+                 `crossover peers allow-elevation-prompt <device-id>`."
+            );
         }
-        if on && switches.contains(&Switch::UserDesktop) {
+        if on {
             println!(
                 "Takes effect the next time the service starts your worker: sign out and back \
                  in, or restart the Crossover service."

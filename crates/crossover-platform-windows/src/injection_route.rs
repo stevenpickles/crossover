@@ -11,11 +11,12 @@
 //!   has reported its routes and the desktop with input, and one of those
 //!   routes covers that desktop. Every other case injects locally, exactly
 //!   as before the injector existed, which is the fail-closed default.
-//! - **The secure desktop stays local here.** The worker does not know
-//!   whether the session is locked, which is what tells the sign-in route
-//!   from the elevation route, so it treats that as unknown and allows
-//!   neither. The secure-desktop routes are switched on by the slice that
-//!   adds the per-peer grants.
+//! - **The secure desktop needs three agreements.** Input goes to the
+//!   injector on the secure desktop only when the injector serves the case
+//!   (the machine switch, enforced again on the SYSTEM side), the controlling
+//!   peer holds the matching per-peer grant ([`SecureDesktopPermit`]), and
+//!   the session's lock state is known. Locked is the sign-in screen, and
+//!   unlocked is an elevation prompt. An unknown lock state allows neither.
 //! - **A switch of route releases what the old route holds, first.** Keys
 //!   pressed locally are released locally before the first event goes to
 //!   the pipe, because the injector drops a release it did not see the
@@ -25,7 +26,7 @@
 //!   blocking.
 
 use crossover_desktop_pipe::{Batch, Desktop, FromInjector, Held, MAX_BATCH_EVENTS, RouteSet};
-use crossover_platform::InputEvent;
+use crossover_platform::{InputEvent, SecureDesktopPermit};
 
 use crate::desktop_events::{from_pipe, to_pipe};
 
@@ -61,6 +62,8 @@ pub struct Router {
     connected: bool,
     routes: Option<RouteSet>,
     desktop: Option<Desktop>,
+    locked: Option<bool>,
+    permit: SecureDesktopPermit,
     last: Route,
     local_held: Held,
 }
@@ -79,6 +82,11 @@ impl Router {
             connected: false,
             routes: None,
             desktop: None,
+            locked: None,
+            permit: SecureDesktopPermit {
+                sign_in_screen: false,
+                elevation_prompt: false,
+            },
             last: Route::Local,
             local_held: Held::new(),
         }
@@ -123,17 +131,48 @@ impl Router {
         }
     }
 
+    /// The session's lock state, as the worker last read it: `None` when
+    /// Windows could not say.
+    pub const fn set_locked(&mut self, locked: Option<bool>) {
+        self.locked = locked;
+    }
+
+    /// Which secure-desktop screens the controlling peer may drive. Nothing,
+    /// whenever no peer controls this machine.
+    pub const fn set_permit(&mut self, permit: SecureDesktopPermit) {
+        self.permit = permit;
+    }
+
+    /// The desktop with input, as the injector last reported it.
+    #[must_use]
+    pub const fn desktop(&self) -> Option<Desktop> {
+        self.desktop
+    }
+
     /// Whether input would go through the injector now.
     #[must_use]
     pub fn route(&self) -> Route {
         let served = self.connected
             && match (self.routes, self.desktop) {
-                // The lock state is unknown on this side, so only the user
-                // desktop's route can match (see the module notes).
-                (Some(routes), Some(desktop)) => routes.allows(desktop, None),
+                (Some(routes), Some(Desktop::User)) => routes.user_desktop,
+                (Some(routes), Some(Desktop::Secure)) => {
+                    let permitted = RouteSet {
+                        user_desktop: false,
+                        sign_in_screen: routes.sign_in_screen && self.permit.sign_in_screen,
+                        elevation_prompt: routes.elevation_prompt && self.permit.elevation_prompt,
+                    };
+                    permitted.allows(Desktop::Secure, self.locked)
+                }
                 _ => false,
             };
         if served { Route::Pipe } else { Route::Local }
+    }
+
+    /// Whether the injector drives the secure desktop for this peer now, so
+    /// the worker can keep a grant it would otherwise give up there.
+    #[must_use]
+    pub fn serves_secure_desktop(&self) -> bool {
+        matches!(self.desktop, Some(Desktop::Secure)) && self.route() == Route::Pipe
     }
 
     /// Choose the route for the next batch, and what must be released before
@@ -188,7 +227,7 @@ pub fn pipe_batches(events: &[InputEvent]) -> Vec<Batch> {
 #[cfg(test)]
 mod tests {
     use crossover_desktop_pipe::{Desktop, FromInjector, MAX_BATCH_EVENTS, RouteSet};
-    use crossover_platform::{InputEvent, KeyEvent, PointerEvent};
+    use crossover_platform::{InputEvent, KeyEvent, PointerEvent, SecureDesktopPermit};
 
     use super::{Handover, Route, Router, pipe_batches};
 
@@ -242,14 +281,94 @@ mod tests {
         assert_eq!(serving(secure_only, Desktop::User).route(), Route::Local);
     }
 
+    const ALL: RouteSet = RouteSet {
+        user_desktop: true,
+        sign_in_screen: true,
+        elevation_prompt: true,
+    };
+
+    const BOTH: SecureDesktopPermit = SecureDesktopPermit {
+        sign_in_screen: true,
+        elevation_prompt: true,
+    };
+
     #[test]
-    fn the_secure_desktop_stays_local_whatever_the_routes() {
-        let all = RouteSet {
-            user_desktop: true,
+    fn the_secure_desktop_stays_local_without_a_permit() {
+        let mut router = serving(ALL, Desktop::Secure);
+        router.set_locked(Some(true));
+        assert_eq!(router.route(), Route::Local);
+        router.set_locked(Some(false));
+        assert_eq!(router.route(), Route::Local);
+        assert!(!router.serves_secure_desktop());
+    }
+
+    #[test]
+    fn the_sign_in_screen_needs_the_route_the_grant_and_a_locked_session() {
+        let mut router = serving(ALL, Desktop::Secure);
+        router.set_permit(SecureDesktopPermit {
             sign_in_screen: true,
+            elevation_prompt: false,
+        });
+        router.set_locked(Some(true));
+        assert_eq!(router.route(), Route::Pipe);
+        assert!(router.serves_secure_desktop());
+        // Unlocked is an elevation prompt, which this peer may not drive.
+        router.set_locked(Some(false));
+        assert_eq!(router.route(), Route::Local);
+        // Unknown allows neither.
+        router.set_locked(None);
+        assert_eq!(router.route(), Route::Local);
+
+        // The machine switch off: no route, whatever the grant.
+        let mut no_switch = serving(
+            RouteSet {
+                sign_in_screen: false,
+                ..ALL
+            },
+            Desktop::Secure,
+        );
+        no_switch.set_permit(BOTH);
+        no_switch.set_locked(Some(true));
+        assert_eq!(no_switch.route(), Route::Local);
+    }
+
+    #[test]
+    fn an_elevation_prompt_needs_the_route_the_grant_and_an_unlocked_session() {
+        let mut router = serving(ALL, Desktop::Secure);
+        router.set_permit(SecureDesktopPermit {
+            sign_in_screen: false,
             elevation_prompt: true,
-        };
-        assert_eq!(serving(all, Desktop::Secure).route(), Route::Local);
+        });
+        router.set_locked(Some(false));
+        assert_eq!(router.route(), Route::Pipe);
+        router.set_locked(Some(true));
+        assert_eq!(router.route(), Route::Local);
+    }
+
+    #[test]
+    fn the_permit_does_not_open_the_user_desktop() {
+        let mut router = serving(
+            RouteSet {
+                user_desktop: false,
+                ..ALL
+            },
+            Desktop::User,
+        );
+        router.set_permit(BOTH);
+        router.set_locked(Some(false));
+        assert_eq!(router.route(), Route::Local);
+    }
+
+    #[test]
+    fn withdrawing_the_permit_mid_control_releases_the_injector() {
+        let mut router = serving(ALL, Desktop::Secure);
+        router.set_permit(BOTH);
+        router.set_locked(Some(true));
+        assert_eq!(router.begin().0, Route::Pipe);
+        router.set_permit(SecureDesktopPermit::default());
+        let (route, handover) = router.begin();
+        assert_eq!(route, Route::Local);
+        assert!(handover.release_pipe);
     }
 
     #[test]

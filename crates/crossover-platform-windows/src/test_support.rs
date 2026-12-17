@@ -12,11 +12,20 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Serialize a test that touches the machine clipboard, across this whole
 /// test binary.
+///
+/// While held, the clipboard behaves as on the user's desktop even if this
+/// machine is locked, since the tests are about the clipboard, not the
+/// secure-desktop pause (ADR 0024), which its own test sets.
 pub(crate) fn clipboard_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+    let guard = LOCK
+        .get_or_init(|| Mutex::new(()))
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner);
+    *crate::clipboard::TEST_SECURE_DESKTOP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(false);
+    guard
 }
 
 /// A private directory for a test's fixtures, removed on drop.
