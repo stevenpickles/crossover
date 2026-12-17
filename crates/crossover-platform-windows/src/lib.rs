@@ -37,6 +37,9 @@ pub mod edid;
 pub mod file_blob;
 #[cfg(windows)]
 pub mod image_convert;
+// Pure injector supervision (ADR 0024), not Windows-gated, like
+// `worker_supervisor`.
+pub mod injector_supervisor;
 #[cfg(windows)]
 pub mod input;
 #[cfg(windows)]

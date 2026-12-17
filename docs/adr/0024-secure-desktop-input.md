@@ -112,6 +112,29 @@ stops it on logoff. The service gains a second child, not an input: it
 still reads nothing but session state, its children's exit codes, and its
 own machine-scoped configuration. ADR 0011's invariant is unchanged.
 
+**Refined in the service's launch (2026-12-17, feature/205,
+`crossover_platform_windows::injector_supervisor`).** Settled in code:
+
+- *One injector per worker.* When the service launches a worker it reads
+  the switches and computes that worker's routes (the standard-user rule
+  uses the token the worker was launched with). With any route on, it
+  launches an injector bound to that worker's PID and session. The routes
+  are fixed for the worker's life, so a switch changed with `crossover
+  service enable|disable` takes effect at the next worker launch: the next
+  sign-in, or a service restart.
+- *On `winsta0\Default`, not `winsta0\Winlogon`.* As the user-desktop
+  paragraph below requires, the injector starts on the user's desktop and
+  follows the input desktop from there.
+- *Relaunch rules.* An injector that ends while its worker runs is
+  relaunched with the worker's backoff (1 s doubling to 30 s, reset by a
+  10 s run). One that refused its arguments (exit code 2) is not
+  relaunched until the next worker, because the service built those
+  arguments and would build the same ones again. When the worker stops,
+  the injector is given 2 s to release what it holds and exit, then
+  terminated.
+- *Not installed means off.* Without `crossover-desktop-input.exe` beside
+  the service, every route is off and the worker injects as before.
+
 **A fixed, tiny message set.** The injector accepts only fixed-size,
 fully validated records on one named pipe:
 

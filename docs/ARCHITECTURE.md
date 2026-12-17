@@ -67,7 +67,9 @@ crossover/
                                     #   edge.
         crossover/                  # the binary: CLI, config, wiring, worker
         crossover-svc/              # the service daemon (ADR 0011): a minimal
-                                    #   Windows LocalSystem launcher. Depends
+                                    #   Windows LocalSystem launcher of the
+                                    #   worker and, when a machine switch is
+                                    #   on, the input injector. Depends
                                     #   ONLY on crossover-platform-windows —
                                     #   never on core/protocol/security — so the
                                     #   privileged process links no network code.
