@@ -172,6 +172,28 @@ passed it at launch, and refuses anything else. The worker checks
 out; the PID check keeps out the same user's other processes — any program
 the user runs would otherwise be a route to the secure desktop.
 
+**Refined in the injector's primitives (2026-12-16, feature/203,
+`crossover_platform_windows::desktop_input`).** Two details settled in
+code:
+
+- *The worker is held open by handle.* The injector opens the worker's
+  process at launch and keeps the handle. While a handle is open Windows
+  does not reuse the PID, so the client-PID check cannot be passed by a
+  process that inherited a dead worker's number. The same handle tells the
+  injector the worker has exited.
+- *The lock state comes from the OS, read by the injector itself.* The
+  injector asks `WTSQuerySessionInformation(WTSSessionInfoEx)` whether its
+  session is locked, rather than being told by the service. It needs no
+  second channel from the service, and it keeps the property the
+  Authorization section asks for: the worker cannot alter it. An unknown
+  state means neither secure-desktop route.
+
+The pipe is byte-mode and overlapped, so one thread can block reading
+frames while another sends `Cursor` and `Desktop` reports. Frames are
+delimited by the codec's own header. Only a desktop named `Default` is the
+user's desktop; every other name (Winlogon, the screen saver's) is treated
+as secure.
+
 **The worker keeps all the attackable surface.** TLS, authentication,
 framing, parsing, and authorization stay in the user-privilege worker,
 where they are now. When B's input desktop becomes the secure desktop

@@ -9,6 +9,11 @@ repository.workspace = true
 
 [dependencies]
 crossover-platform = { workspace = true }
+# The desktop pipe's codec (ADR 0024): pure and dependency-free. Both ends of
+# the pipe are Windows code in this crate, the worker's side and the SYSTEM
+# injector's, and `desktop_events` converts between its events and the
+# platform's on every OS.
+crossover-desktop-pipe = { workspace = true }
 # sha2 for every target, not only Windows: `monitor_identity` hashes a
 # display connection's device path into a monitor id when the path will not
 # canonicalise into a readable one, and that module is pure and compiled on

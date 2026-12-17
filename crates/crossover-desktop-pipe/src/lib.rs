@@ -54,6 +54,9 @@
 
 use std::fmt;
 
+pub mod held;
+pub use held::Held;
+
 /// The codec version carried in every frame. Both binaries ship together
 /// (ADR 0024), so a mismatch means a broken install; it is rejected rather
 /// than interpreted.
