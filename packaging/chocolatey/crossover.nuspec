@@ -24,10 +24,11 @@ computers over a pinned mutual-TLS link. Text, images, and files and folders
 travel on the clipboard in both directions; file transfer requires an explicit
 per-peer grant and is off by default.
 
-Installing deploys crossover.exe,
-crossover-svc.exe and crossover-layout.exe to Program Files and registers a
-background service that launches the worker into your logon session and keeps
-it running (ADR 0011). `crossover layout` opens the editor, where both
+Installing deploys crossover.exe, crossover-svc.exe, crossover-layout.exe and
+crossover-desktop-input.exe to Program Files and registers a background
+service that launches the worker into your logon session and keeps it running
+(ADR 0011), with the SYSTEM input injector beside it when an administrator
+turns on a machine switch (ADR 0024). `crossover layout` opens the editor, where both
 machines' monitors are arranged into the layout they physically sit in
 (ADR 0018, ADR 0019).
 

@@ -3,9 +3,9 @@
     Stage the built executables into tools\ and build the Chocolatey package.
 
 .DESCRIPTION
-    Copies crossover.exe, crossover-svc.exe and crossover-layout.exe next to
-    the install scripts (they are embedded in the .nupkg), stamps the package
-    version, and runs `choco pack`.
+    Copies crossover.exe, crossover-svc.exe, crossover-layout.exe and
+    crossover-desktop-input.exe next to the install scripts (they are embedded
+    in the .nupkg), stamps the package version, and runs `choco pack`.
 
     Usually invoked by scripts\build.ps1, which builds the binaries, derives
     the version from what they actually embed, and packages every artifact in
@@ -13,7 +13,7 @@
     already have.
 
     Build the release binaries first:
-        cargo build --release -p crossover -p crossover-svc -p crossover-layout
+        cargo build --release -p crossover -p crossover-svc -p crossover-layout -p crossover-desktop-input
 
 .PARAMETER Version
     Package version. Defaults to [workspace.package] version in the root
@@ -49,10 +49,10 @@ if (-not $OutputDirectory) { $OutputDirectory = $chocoDir }
 $BinariesDirectory = [System.IO.Path]::GetFullPath($BinariesDirectory)
 $OutputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory)
 
-foreach ($binary in @('crossover.exe', 'crossover-svc.exe', 'crossover-layout.exe')) {
+foreach ($binary in @('crossover.exe', 'crossover-svc.exe', 'crossover-layout.exe', 'crossover-desktop-input.exe')) {
     $source = Join-Path $BinariesDirectory $binary
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-        throw "$binary not found in $BinariesDirectory; run: cargo build --release -p crossover -p crossover-svc -p crossover-layout"
+        throw "$binary not found in $BinariesDirectory; run: cargo build --release -p crossover -p crossover-svc -p crossover-layout -p crossover-desktop-input"
     }
     Copy-Item -LiteralPath $source -Destination $toolsDir -Force
 }
