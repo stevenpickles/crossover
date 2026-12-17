@@ -43,6 +43,13 @@ pub mod input;
 pub mod keymap;
 #[cfg(windows)]
 pub mod link;
+// The SYSTEM injector's machine switches (ADR 0024): the file format, the
+// route rule, and the trust rule are pure and deliberately not
+// Windows-gated, for `edid`'s reason; reading and writing the file is the
+// Windows-only half beside it.
+pub mod machine_switches;
+#[cfg(windows)]
+pub mod machine_switches_file;
 // Pure monitor-identity canonicalisation and its cache (ADR 0018),
 // deliberately not Windows-gated for `edid`'s reason: the string-in /
 // id-out half and the refresh rules are tested on every CI OS, though only
