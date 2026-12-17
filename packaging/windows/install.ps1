@@ -4,11 +4,12 @@
     background service. Standalone, minimal, and re-runnable for upgrades.
 
 .DESCRIPTION
-    Deploys crossover.exe, crossover-svc.exe and crossover-layout.exe to a
-    protected location — which matters, because the service runs
-    crossover-svc.exe as LocalSystem, so a user-writable copy would be a
-    privilege-escalation hole (ADR 0011). The binaries must sit beside this
-    script (as shipped in the release zip).
+    Deploys crossover.exe, crossover-svc.exe, crossover-layout.exe and
+    crossover-desktop-input.exe to a protected location — which matters,
+    because the service runs crossover-svc.exe as LocalSystem and launches
+    crossover-desktop-input.exe as SYSTEM (ADR 0024), so a user-writable copy
+    of either would be a privilege-escalation hole (ADR 0011). The binaries
+    must sit beside this script (as shipped in the release zip).
 
     Idempotent: on a re-run it stops and removes any existing service, and
     closes a running layout editor, so the locked exes can be replaced, then
@@ -54,7 +55,7 @@ if (-not $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrat
 }
 
 $sourceDir = Split-Path -Parent $PSCommandPath
-# Everything an install deploys, in one list: the three executables and the
+# Everything an install deploys, in one list: the four executables and the
 # third-party notice the editor's embedded fonts require to travel with them
 # (ADR 0019). One list drives both the "is it here?" check and the copy, so a
 # file can never be verified and then not installed.
@@ -62,6 +63,7 @@ $deployedFiles = @(
     'crossover.exe',
     'crossover-svc.exe',
     'crossover-layout.exe',
+    'crossover-desktop-input.exe',
     'THIRD-PARTY-NOTICES.txt'
 )
 foreach ($file in $deployedFiles) {
@@ -70,10 +72,12 @@ foreach ($file in $deployedFiles) {
     }
 }
 
-# A running service holds crossover-svc.exe and its worker holds crossover.exe,
-# so the service goes first. Removing it stops both, but not instantly, and it
-# says nothing about anything else running out of the install directory — the
-# block below is what actually waits for the locks to drop.
+# A running service holds crossover-svc.exe, its worker holds crossover.exe,
+# and the input injector it runs as SYSTEM beside the worker holds
+# crossover-desktop-input.exe, so the service goes first. Removing it stops all
+# three, but not instantly, and it says nothing about anything else running out
+# of the install directory — the block below is what actually waits for the
+# locks to drop.
 if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
     Write-Host 'Removing the existing Crossover service so its binaries can be replaced...'
     $installedCli = Join-Path $InstallDir 'crossover.exe'
@@ -90,13 +94,15 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 # --- so identical text is the shared form available to them).
 #
 # Anything still running out of the install directory holds a file there. The
-# service stop above is asynchronous, a layout editor the user opened answers
-# to nothing at all (ADR 0019), and a hand-started `crossover run` answers to
-# nobody either. Processes are selected by executable path rather than by name,
-# so a copy someone is developing out of target\release is left alone and any
-# future binary in this directory is covered without editing this block. Ask
-# first and insist second: the editor is the one Crossover process with a
-# person looking at it.
+# service stop above is asynchronous: the service ends its worker and the
+# input injector it runs beside it (ADR 0024) on the way out, but not
+# instantly. A layout editor the user opened answers to nothing at all
+# (ADR 0019), and a hand-started `crossover run` answers to nobody either.
+# Processes are selected by executable path rather than by name, so a copy
+# someone is developing out of target\release is left alone and any future
+# binary in this directory is covered without editing this block. Ask first
+# and insist second: the editor is the one Crossover process with a person
+# looking at it.
 $holders = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
         $path = $null
         try { $path = $_.Path } catch { }
