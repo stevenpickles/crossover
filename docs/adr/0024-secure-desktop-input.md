@@ -317,8 +317,9 @@ Settled in code:
 - *The clipboard pause lives in the clipboard backend.* The clipboard is
   shared by every desktop of the window station, so the Windows clipboard
   and virtual-file providers refuse to read, write or offer while the input
-  desktop is not the user's. The engine sees `Unavailable`, as for any
-  clipboard it cannot use.
+  desktop is not the user's. They report `Busy`, so an item arriving
+  meanwhile parks (ADR 0005) and is installed once the prompt closes,
+  within the parked budget, rather than being lost.
 
 **The injector follows the input desktop.** Stage 1 starts it on
 `winsta0\Winlogon`; with this route it must inject on `winsta0\Default`
