@@ -179,6 +179,21 @@ pub fn set_process_dpi_awareness() {
 #[cfg(not(windows))]
 pub fn set_process_dpi_awareness() {}
 
+/// Whether this thread runs per-monitor DPI aware, as
+/// [`set_process_dpi_awareness`] makes a process. For tests that check a
+/// binary sets it.
+#[cfg(windows)]
+#[must_use]
+pub fn process_is_per_monitor_dpi_aware() -> bool {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext,
+        GetThreadDpiAwarenessContext,
+    };
+    // SAFETY: both calls only read the calling thread's DPI context.
+    let awareness = unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) };
+    awareness == DPI_AWARENESS_PER_MONITOR_AWARE
+}
+
 /// One-line statement of this crate's responsibility.
 pub const CRATE_PURPOSE: &str =
     "Win32 implementations of the crossover-platform traits (docs/ARCHITECTURE.md §4)";
