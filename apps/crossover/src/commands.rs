@@ -598,8 +598,11 @@ pub fn config_show() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `crossover service install` — register the background service (ADR 0011).
-pub fn service_install() -> anyhow::Result<()> {
+/// `crossover service install` — register the background service (ADR 0011),
+/// then turn on any machine switches named with `--enable` (ADR 0024).
+pub fn service_install(
+    enable: &[crossover_platform_windows::machine_switches::Switch],
+) -> anyhow::Result<()> {
     let manager = open_service_manager()?;
     match manager.status() {
         Ok(ServiceStatus::Installed { running }) => {
@@ -607,7 +610,7 @@ pub fn service_install() -> anyhow::Result<()> {
                 "The Crossover background service is already installed ({}).",
                 if running { "running" } else { "stopped" }
             );
-            return Ok(());
+            return enable_install_switches(enable);
         }
         Ok(ServiceStatus::NotInstalled) => {}
         Err(ServiceError::Unsupported) => {
@@ -629,7 +632,19 @@ pub fn service_install() -> anyhow::Result<()> {
         "Service supervision events (launches, exits, stops) are logged to \
          %ProgramData%\\Crossover\\logs — check there if the worker ever stops unexpectedly."
     );
-    Ok(())
+    enable_install_switches(enable)
+}
+
+/// The `--enable` half of `crossover service install`: nothing to do when no
+/// switch was named, so an install without it never touches the file.
+fn enable_install_switches(
+    enable: &[crossover_platform_windows::machine_switches::Switch],
+) -> anyhow::Result<()> {
+    if enable.is_empty() {
+        return Ok(());
+    }
+    println!();
+    crate::switches::set_many(enable, true)
 }
 
 /// `crossover service uninstall` — stop and remove the background service.
