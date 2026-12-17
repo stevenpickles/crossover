@@ -37,8 +37,8 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY,
-    TokenLogonSid,
+    GetTokenInformation, IsValidSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY, TokenLogonSid,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
@@ -184,18 +184,37 @@ impl WorkerProcess {
                 &raw mut needed,
             )
         }?;
-        // SAFETY: the call succeeded, so the buffer starts with a
-        // TOKEN_GROUPS whose first group is the logon SID.
-        let groups = unsafe { &*buffer.as_ptr().cast::<TOKEN_GROUPS>() };
-        if groups.GroupCount != 1 {
+        // TOKEN_GROUPS: a u32 count, then SID_AND_ATTRIBUTES entries whose
+        // SID pointers point later into the same buffer. Read the count and
+        // the first SID pointer at their offsets, inside the bytes Windows
+        // reported, rather than through a reference to the whole struct.
+        let filled = usize::try_from(needed).unwrap_or(0).min(buffer.len() * 8);
+        let first_sid_at = std::mem::offset_of!(TOKEN_GROUPS, Groups)
+            + std::mem::offset_of!(SID_AND_ATTRIBUTES, Sid);
+        if filled < first_sid_at + size_of::<PSID>() {
+            return Err(io::Error::other(
+                "the worker's logon SID record is too short",
+            ));
+        }
+        let bytes = buffer.as_ptr().cast::<u8>();
+        // SAFETY: the count is the buffer's first u32, inside `filled`.
+        let count = unsafe { std::ptr::read_unaligned(bytes.cast::<u32>()) };
+        if count != 1 {
             return Err(io::Error::other(
                 "the worker's token has no single logon SID",
             ));
         }
+        // SAFETY: the pointer lies inside `filled`, checked above.
+        let sid = unsafe { std::ptr::read_unaligned(bytes.add(first_sid_at).cast::<PSID>()) };
+        // SAFETY: IsValidSid reads only the SID's header and the
+        // sub-authorities it declares; Windows wrote it into `buffer`.
+        if sid.0.is_null() || !unsafe { IsValidSid(sid) }.as_bool() {
+            return Err(io::Error::other("the worker's logon SID is not valid"));
+        }
         let mut text = PWSTR::null();
         // SAFETY: the SID points into `buffer`, alive for the call; on
         // success `text` is LocalAlloc'd and freed below.
-        unsafe { ConvertSidToStringSidW(groups.Groups[0].Sid, &raw mut text) }?;
+        unsafe { ConvertSidToStringSidW(sid, &raw mut text) }?;
         // SAFETY: `text` is a NUL-terminated string from the call above.
         let sid = unsafe { text.to_string() };
         // SAFETY: allocated by ConvertSidToStringSidW, freed exactly once.
