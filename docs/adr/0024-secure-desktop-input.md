@@ -271,6 +271,30 @@ the secure desktop. Changing route mid-control is a desktop-switch-shaped
 edge and gets the same treatment: release everything on the old route
 before the first event on the new one.
 
+**Refined in the worker's routing (2026-12-17, feature/206,
+`crossover_platform_windows::injection_route` and `routed_input`).**
+Settled in code:
+
+- *The injector tells the worker its routes.* Its first report on every
+  connection is `Routes`, the set the service launched it with. Only the
+  injector knows them, and the worker needs them to inject locally where
+  the injector would refuse, rather than losing that input.
+- *The worker checks the server before sending anything.* A pipe is used
+  only if it is owned by SYSTEM or Administrators and its server process's
+  image is the `crossover-desktop-input.exe` installed beside the worker.
+  The worker connects with identification-level impersonation only. A
+  user-run process that creates the pipe name while no injector runs fails
+  the owner check.
+- *Per batch, the pipe or local.* The worker injects through the pipe while
+  the injector has reported its routes and desktop and a route covers that
+  desktop. Otherwise it injects locally. A change of route first releases
+  what the old route holds: keys pressed locally are released locally, and
+  leaving the pipe sends `ReleaseAll`. If a write fails, the connection is
+  dropped and the batch's unsent events are injected locally.
+- *The secure desktop stays local until the per-peer grants exist.* The
+  worker does not know whether the session is locked, so it allows neither
+  secure route and keeps the feature/87 give-up.
+
 **The injector follows the input desktop.** Stage 1 starts it on
 `winsta0\Winlogon`; with this route it must inject on `winsta0\Default`
 too. It is launched on `winsta0\Default`, and a dedicated injection thread
