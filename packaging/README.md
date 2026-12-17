@@ -43,11 +43,11 @@ each artifact's hash. `-SkipChecks` skips the gate; `-SkipChocolatey` stops
 after the archive.
 
 The version is derived from the source state rather than typed in: a tagged
-commit produces `0.3.0`, anything else produces something that names its
-origin, such as `0.4.0-dev.7.gabc1234.dirty`. Run `crossover version` (or
+commit produces `0.4.0`, anything else produces something that names its
+origin, such as `0.5.0-dev.7.gabc1234.dirty`. Run `crossover version` (or
 `crossover-svc.exe --version`) to see the full identity of any binary you
 find on a machine. NuGet rejects dots in a pre-release label, so the
-Chocolatey package for that build is versioned `0.4.0-dev-7-gabc1234-dirty`;
+Chocolatey package for that build is versioned `0.5.0-dev-7-gabc1234-dirty`;
 `artifacts.json` carries both forms.
 
 To compile without packaging:
@@ -86,7 +86,7 @@ To build only the package, from binaries you already have:
 
 ```powershell
 .\chocolatey\pack.ps1                                   # target\release, workspace version
-.\chocolatey\pack.ps1 -Version 0.3.0 -OutputDirectory ..\dist
+.\chocolatey\pack.ps1 -Version 0.4.0 -OutputDirectory ..\dist
 ```
 
 This produces `crossover.<version>.nupkg` in the output directory
@@ -133,18 +133,18 @@ not bookkeeping — leaving it alone breaks upgrades, silently:
 
 A development build names itself `<version>-dev.N.g<commit>`, and SemVer
 ranks a pre-release *below* the release it prefixes. So while the workspace
-still says `0.3.0` after `v0.3.0` ships, every build made is
-`0.3.0-dev.N` — a pre-release of the version already installed. Chocolatey
+still says `0.4.0` after `v0.4.0` ships, every build made is
+`0.4.0-dev.N` — a pre-release of the version already installed. Chocolatey
 correctly refuses it as a downgrade, `choco upgrade` reports the machine is
 already current, and testing the next build means `--force` or an uninstall.
 
-Bumping to the next minor (`0.4.0` after `v0.3.0`) right after the release
-makes those builds `0.4.0-dev.N`, which sorts above `0.3.0` and below the
-eventual `0.3.0`. Both channels then behave:
+Bumping to the next minor (`0.5.0` after `v0.4.0`) right after the release
+makes those builds `0.5.0-dev.N`, which sorts above `0.4.0` and below the
+eventual `0.5.0`. Both channels then behave:
 
 ```powershell
-choco upgrade crossover -y -s <source>          # stays on the released 0.3.0
-choco upgrade crossover -y --pre -s <source>    # takes 0.4.0-dev.N
+choco upgrade crossover -y -s <source>          # stays on the released 0.4.0
+choco upgrade crossover -y --pre -s <source>    # takes 0.5.0-dev.N
 ```
 
 The version lives in one place — `[workspace.package]` in the root
