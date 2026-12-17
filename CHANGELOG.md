@@ -16,6 +16,16 @@ Builds that are not tagged releases identify themselves as such —
 
 ### Fixed
 
+- **The controlled machine no longer hands control back on its own.**
+  While one machine drove the other, clicks on the controlled machine (a
+  tray icon, especially under load) could end control as though the user
+  had touched that machine, because Windows sometimes records the time of
+  Crossover's own injected input a moment late. A change in the last-input
+  time within 500 ms of Crossover's own injection is now treated as that
+  injection. Touching the controlled machine's own mouse or keyboard still
+  hands control back; a single touch in the same instant the other machine
+  is driving may be missed, and the next one counts. See ADR 0009's
+  2026-12-04 amendment.
 - **Win+L on the controlling machine no longer types an `l` on the other
   one.** Windows locks the local machine on Win+L beneath Crossover's
   keyboard hook, which cannot stop it, but the hook still saw the L and
