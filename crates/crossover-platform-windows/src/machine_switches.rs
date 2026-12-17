@@ -363,6 +363,9 @@ pub enum DescriptorError {
     WritableByOthers,
     /// An entry of a kind this code never writes.
     UnexpectedEntry,
+    /// The descriptor's bytes are not a well-formed self-relative security
+    /// descriptor.
+    Malformed,
 }
 
 impl fmt::Display for DescriptorError {
@@ -374,6 +377,7 @@ impl fmt::Display for DescriptorError {
                 "its access-control list lets someone other than SYSTEM or Administrators change it"
             }
             Self::UnexpectedEntry => "its access-control list has an entry of an unexpected kind",
+            Self::Malformed => "its security descriptor is malformed",
         })
     }
 }
@@ -405,11 +409,153 @@ pub fn check_descriptor(owner: Trustee, dacl: Option<&[Ace]>) -> Result<(), Desc
     Ok(())
 }
 
+/// The largest security descriptor [`parse_descriptor`] reads. A switches
+/// file's descriptor is about a hundred bytes; anything this large was not
+/// written by this code.
+pub const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
+
+/// `NT AUTHORITY\SYSTEM` (S-1-5-18) and `BUILTIN\Administrators`
+/// (S-1-5-32-544), in their binary form.
+const SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+const ADMINISTRATORS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+
+/// `SE_DACL_PRESENT` and `SE_SELF_RELATIVE` in a descriptor's control word.
+const SE_DACL_PRESENT: u16 = 0x0004;
+const SE_SELF_RELATIVE: u16 = 0x8000;
+
+/// The owner and DACL of a self-relative security descriptor, as the bytes
+/// `GetKernelObjectSecurity` writes into a caller's buffer. Pure and
+/// bounds-checked throughout, so the Windows half never dereferences a
+/// pointer into the descriptor. The DACL is `None` when there is none, which
+/// grants everyone access.
+///
+/// # Errors
+///
+/// [`DescriptorError::Malformed`] for anything that is not a well-formed
+/// self-relative descriptor: too short, too long, an offset or size that
+/// points outside it, or a SID that overruns its space.
+pub fn parse_descriptor(bytes: &[u8]) -> Result<(Trustee, Option<Vec<Ace>>), DescriptorError> {
+    const HEADER_BYTES: usize = 20;
+    if bytes.len() < HEADER_BYTES || bytes.len() > MAX_DESCRIPTOR_BYTES || bytes[0] != 1 {
+        return Err(DescriptorError::Malformed);
+    }
+    let control = u16_at(bytes, 2)?;
+    if control & SE_SELF_RELATIVE == 0 {
+        return Err(DescriptorError::Malformed);
+    }
+    let owner_at = u32_offset_at(bytes, 4)?;
+    let dacl_at = u32_offset_at(bytes, 16)?;
+
+    let owner = if owner_at == 0 {
+        Trustee::Other
+    } else {
+        classify_sid(sid_at(bytes, owner_at)?)
+    };
+    if control & SE_DACL_PRESENT == 0 || dacl_at == 0 {
+        return Ok((owner, None));
+    }
+    Ok((owner, Some(parse_acl(bytes, dacl_at)?)))
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> Result<u16, DescriptorError> {
+    bytes
+        .get(at..at + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .ok_or(DescriptorError::Malformed)
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Result<u32, DescriptorError> {
+    bytes
+        .get(at..at + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or(DescriptorError::Malformed)
+}
+
+fn u32_offset_at(bytes: &[u8], at: usize) -> Result<usize, DescriptorError> {
+    usize::try_from(u32_at(bytes, at)?).map_err(|_| DescriptorError::Malformed)
+}
+
+/// The SID starting at `at`, exactly as long as its own header says.
+fn sid_at(bytes: &[u8], at: usize) -> Result<&[u8], DescriptorError> {
+    let count = usize::from(*bytes.get(at + 1).ok_or(DescriptorError::Malformed)?);
+    // A SID has at most 15 sub-authorities (SID_MAX_SUB_AUTHORITIES).
+    if bytes.get(at) != Some(&1) || count > 15 {
+        return Err(DescriptorError::Malformed);
+    }
+    bytes
+        .get(at..at + 8 + 4 * count)
+        .ok_or(DescriptorError::Malformed)
+}
+
+fn classify_sid(sid: &[u8]) -> Trustee {
+    if sid == SYSTEM_SID {
+        Trustee::System
+    } else if sid == ADMINISTRATORS_SID {
+        Trustee::Administrators
+    } else {
+        Trustee::Other
+    }
+}
+
+/// The entries of the ACL at `at`, read within the ACL's own declared size,
+/// which must itself lie within the descriptor.
+fn parse_acl(bytes: &[u8], at: usize) -> Result<Vec<Ace>, DescriptorError> {
+    const ACL_HEADER_BYTES: usize = 8;
+    const ACE_HEADER_BYTES: usize = 4;
+    /// Header, mask, and the smallest SID.
+    const MIN_ALLOW_DENY_ACE_BYTES: usize = ACE_HEADER_BYTES + 4 + 8;
+
+    let acl_size = usize::from(u16_at(bytes, at + 2)?);
+    let ace_count = usize::from(u16_at(bytes, at + 4)?);
+    if acl_size < ACL_HEADER_BYTES {
+        return Err(DescriptorError::Malformed);
+    }
+    let acl = bytes
+        .get(at..at + acl_size)
+        .ok_or(DescriptorError::Malformed)?;
+
+    let mut entries = Vec::with_capacity(ace_count.min(acl_size / ACE_HEADER_BYTES));
+    let mut position = ACL_HEADER_BYTES;
+    for _ in 0..ace_count {
+        let ace_type = *acl.get(position).ok_or(DescriptorError::Malformed)?;
+        let entry_bytes = usize::from(u16_at(acl, position + 2)?);
+        if entry_bytes < ACE_HEADER_BYTES {
+            return Err(DescriptorError::Malformed);
+        }
+        let ace = acl
+            .get(position..position + entry_bytes)
+            .ok_or(DescriptorError::Malformed)?;
+        let kind = match ace_type {
+            0 => AceKind::Allow,
+            1 => AceKind::Deny,
+            _ => AceKind::Other,
+        };
+        entries.push(
+            if kind == AceKind::Other || entry_bytes < MIN_ALLOW_DENY_ACE_BYTES {
+                Ace {
+                    kind: AceKind::Other,
+                    trustee: Trustee::Other,
+                    mask: 0,
+                }
+            } else {
+                Ace {
+                    kind,
+                    trustee: classify_sid(sid_at(ace, 8)?),
+                    mask: u32_at(ace, 4)?,
+                }
+            },
+        );
+        position += entry_bytes;
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Ace, AceKind, DescriptorError, MAX_FILE_BYTES, MachineSwitches, ParseError, Routes, Switch,
-        Trustee, WRITE_RIGHTS, check_descriptor,
+        ADMINISTRATORS_SID, Ace, AceKind, DescriptorError, MAX_DESCRIPTOR_BYTES, MAX_FILE_BYTES,
+        MachineSwitches, ParseError, Routes, SE_DACL_PRESENT, SE_SELF_RELATIVE, SYSTEM_SID, Switch,
+        Trustee, WRITE_RIGHTS, check_descriptor, parse_descriptor,
     };
 
     fn all_on() -> MachineSwitches {
@@ -674,6 +820,117 @@ mod tests {
             allow(Trustee::Administrators, FULL),
         ];
         assert_eq!(check_descriptor(Trustee::System, Some(&dacl)), Ok(()));
+    }
+
+    /// A self-relative descriptor built by hand: owner, then a DACL of
+    /// `(type, mask, sid)` entries.
+    fn descriptor(owner: &[u8], aces: &[(u8, u32, &[u8])]) -> Vec<u8> {
+        let mut acl = vec![2u8, 0, 0, 0, 0, 0, 0, 0];
+        for (ace_type, mask, sid) in aces {
+            let size = u16::try_from(8 + sid.len()).unwrap();
+            acl.extend_from_slice(&[*ace_type, 0]);
+            acl.extend_from_slice(&size.to_le_bytes());
+            acl.extend_from_slice(&mask.to_le_bytes());
+            acl.extend_from_slice(sid);
+        }
+        let acl_size = u16::try_from(acl.len()).unwrap();
+        acl[2..4].copy_from_slice(&acl_size.to_le_bytes());
+        acl[4..6].copy_from_slice(&u16::try_from(aces.len()).unwrap().to_le_bytes());
+
+        let owner_at = 20u32;
+        let dacl_at = owner_at + u32::try_from(owner.len()).unwrap();
+        let mut out = vec![1u8, 0];
+        out.extend_from_slice(&(SE_SELF_RELATIVE | SE_DACL_PRESENT).to_le_bytes());
+        out.extend_from_slice(&owner_at.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&dacl_at.to_le_bytes());
+        out.extend_from_slice(owner);
+        out.extend_from_slice(&acl);
+        out
+    }
+
+    /// S-1-5-11, Authenticated Users: an ordinary "anyone else".
+    const USERS_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0];
+
+    #[test]
+    fn the_writers_descriptor_parses_as_trusted() {
+        let bytes = descriptor(
+            &ADMINISTRATORS_SID,
+            &[
+                (0, FULL, &SYSTEM_SID),
+                (0, FULL, &ADMINISTRATORS_SID),
+                (0, GENERIC_READ_FILE, &USERS_SID),
+            ],
+        );
+        let (owner, dacl) = parse_descriptor(&bytes).expect("well formed");
+        assert_eq!(owner, Trustee::Administrators);
+        assert_eq!(
+            dacl.as_deref(),
+            Some(
+                &[
+                    allow(Trustee::System, FULL),
+                    allow(Trustee::Administrators, FULL),
+                    allow(Trustee::Other, GENERIC_READ_FILE),
+                ][..]
+            )
+        );
+        assert_eq!(check_descriptor(owner, dacl.as_deref()), Ok(()));
+    }
+
+    #[test]
+    fn a_users_write_entry_parses_as_untrusted() {
+        let bytes = descriptor(&SYSTEM_SID, &[(0, 0x2, &USERS_SID)]);
+        let (owner, dacl) = parse_descriptor(&bytes).expect("well formed");
+        assert_eq!(
+            check_descriptor(owner, dacl.as_deref()),
+            Err(DescriptorError::WritableByOthers)
+        );
+    }
+
+    #[test]
+    fn no_dacl_parses_as_none() {
+        let mut bytes = descriptor(&SYSTEM_SID, &[]);
+        bytes[2..4].copy_from_slice(&SE_SELF_RELATIVE.to_le_bytes());
+        assert_eq!(parse_descriptor(&bytes), Ok((Trustee::System, None)));
+    }
+
+    #[test]
+    fn other_entry_kinds_and_short_entries_are_marked_unexpected() {
+        let bytes = descriptor(&SYSTEM_SID, &[(5, FULL, &SYSTEM_SID)]);
+        let (_, dacl) = parse_descriptor(&bytes).expect("well formed");
+        assert_eq!(dacl.unwrap()[0].kind, AceKind::Other);
+    }
+
+    #[test]
+    fn every_truncation_is_malformed_never_a_panic() {
+        let bytes = descriptor(
+            &ADMINISTRATORS_SID,
+            &[(0, FULL, &SYSTEM_SID), (1, FULL, &USERS_SID)],
+        );
+        for len in 0..bytes.len() {
+            assert_eq!(
+                parse_descriptor(&bytes[..len]),
+                Err(DescriptorError::Malformed),
+                "truncated to {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_bytes_never_panic() {
+        let bytes = descriptor(&ADMINISTRATORS_SID, &[(0, FULL, &SYSTEM_SID)]);
+        for at in 0..bytes.len() {
+            for value in [0u8, 1, 0x7F, 0x80, 0xFF] {
+                let mut corrupt = bytes.clone();
+                corrupt[at] = value;
+                let _ = parse_descriptor(&corrupt);
+            }
+        }
+        assert_eq!(
+            parse_descriptor(&vec![0u8; MAX_DESCRIPTOR_BYTES + 1]),
+            Err(DescriptorError::Malformed)
+        );
     }
 
     #[test]

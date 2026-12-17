@@ -29,18 +29,15 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_OWNER, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE, HLOCAL,
-    LocalFree,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_OWNER, ERROR_PATH_NOT_FOUND, HANDLE, HLOCAL, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-    DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetTokenInformation, IsValidSid,
-    IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, GetTokenInformation,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION,
+    TOKEN_QUERY, TokenElevation,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -53,20 +50,9 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PCWSTR;
 
 use crate::machine_switches::{
-    Ace, AceKind, DescriptorError, FILE_NAME, MAX_FILE_BYTES, MachineSwitches, ParseError, Trustee,
-    check_descriptor,
+    DescriptorError, FILE_NAME, MAX_DESCRIPTOR_BYTES, MAX_FILE_BYTES, MachineSwitches, ParseError,
+    check_descriptor, parse_descriptor,
 };
-
-/// Where an allowed or denied ACE keeps its mask and its SID, and the
-/// smallest such entry: the header, the mask, and the smallest SID (revision,
-/// count, and a six-byte authority with no sub-authorities).
-const ACE_MASK_OFFSET: usize = std::mem::offset_of!(ACCESS_ALLOWED_ACE, Mask);
-const ACE_SID_OFFSET: usize = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-const MIN_ALLOW_DENY_ACE_BYTES: usize = ACE_SID_OFFSET + 8;
-
-/// `ACCESS_ALLOWED_ACE_TYPE` and `ACCESS_DENIED_ACE_TYPE`.
-const ACE_TYPE_ALLOWED: u8 = 0;
-const ACE_TYPE_DENIED: u8 = 1;
 
 /// The descriptor every switches file is created with: owner
 /// Administrators; a protected DACL (nothing inherited from
@@ -261,7 +247,8 @@ fn wide_nul(value: &OsStr) -> Vec<u16> {
 /// there is nothing there.
 fn open_for_read(path: &Path) -> Result<Option<OwnedHandle>, SwitchesFileError> {
     let wide = wide_nul(path.as_os_str());
-    // FILE_GENERIC_READ includes READ_CONTROL, which GetSecurityInfo needs.
+    // FILE_GENERIC_READ includes READ_CONTROL, which reading the descriptor
+    // needs.
     // FILE_FLAG_OPEN_REPARSE_POINT opens a link itself rather than its
     // target, so require_plain_file can refuse it.
     //
@@ -307,135 +294,58 @@ fn require_plain_file(handle: &OwnedHandle, path: &Path) -> Result<(), SwitchesF
     }
 }
 
-/// Owns the descriptor `GetSecurityInfo` allocates.
+/// Owns the descriptor the SDDL conversion allocates.
 struct LocalDescriptor(PSECURITY_DESCRIPTOR);
 
 impl Drop for LocalDescriptor {
     fn drop(&mut self) {
         if !self.0.0.is_null() {
-            // SAFETY: allocated by GetSecurityInfo or
-            // ConvertStringSecurityDescriptorToSecurityDescriptorW, both of
-            // which document LocalFree as the release; freed exactly once.
+            // SAFETY: allocated by
+            // ConvertStringSecurityDescriptorToSecurityDescriptorW, which
+            // documents LocalFree as the release; freed exactly once.
             unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
         }
     }
 }
 
 fn check_handle_descriptor(handle: &OwnedHandle) -> Result<(), SwitchesFileError> {
-    let mut owner = PSID::default();
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: the handle is live and was opened with READ_CONTROL; the out
-    // parameters are locals. On success `owner` and `dacl` point into
-    // `descriptor`, which LocalDescriptor frees after the last use below.
-    let status = unsafe {
-        GetSecurityInfo(
+    let information = (OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).0;
+    let mut needed = 0u32;
+    // SAFETY: a size query with no buffer: Windows writes only `needed`.
+    // The handle is live and was opened with READ_CONTROL.
+    let _ = unsafe {
+        GetKernelObjectSecurity(
             HANDLE(handle.as_raw_handle()),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            Some(&raw mut owner),
+            information,
             None,
-            Some(&raw mut dacl),
-            None,
-            Some(&raw mut descriptor),
+            0,
+            &raw mut needed,
         )
     };
-    let descriptor = LocalDescriptor(descriptor);
-    if status != ERROR_SUCCESS {
-        return Err(io_error(
-            "reading the switches file's security descriptor",
-            &windows::core::Error::from(status.to_hresult()),
-        ));
+    let len = usize::try_from(needed).unwrap_or(usize::MAX);
+    if len == 0 || len > MAX_DESCRIPTOR_BYTES {
+        return Err(SwitchesFileError::Untrusted(DescriptorError::Malformed));
     }
-
-    let owner = classify(owner);
-    let entries = if dacl.is_null() {
-        None
-    } else {
-        Some(read_dacl(dacl)?)
-    };
-    let verdict = check_descriptor(owner, entries.as_deref());
-    drop(descriptor);
-    verdict.map_err(SwitchesFileError::Untrusted)
-}
-
-fn classify(sid: PSID) -> Trustee {
-    // SAFETY: IsValidSid only reads the SID's header and the
-    // sub-authorities that header declares, inside the live descriptor.
-    if sid.0.is_null() || !unsafe { IsValidSid(sid) }.as_bool() {
-        return Trustee::Other;
-    }
-    // SAFETY: `sid` points at a valid SID inside a live descriptor.
-    if unsafe { IsWellKnownSid(sid, WinLocalSystemSid) }.as_bool() {
-        Trustee::System
-    // SAFETY: as above.
-    } else if unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) }.as_bool() {
-        Trustee::Administrators
-    } else {
-        Trustee::Other
-    }
-}
-
-/// The ACEs of `dacl`, reduced to what the trust rule reads.
-fn read_dacl(dacl: *const ACL) -> Result<Vec<Ace>, SwitchesFileError> {
-    let mut size = ACL_SIZE_INFORMATION::default();
-    // SAFETY: `dacl` points at a valid ACL inside a live descriptor; the
-    // buffer is a local of the size passed.
+    // Windows copies the descriptor into this buffer, which this code owns;
+    // the owner and DACL are then read from its bytes by the pure parser,
+    // never through a pointer into memory Windows manages.
+    let mut buffer = vec![0u8; len];
+    // SAFETY: `buffer` is `needed` bytes long and outlives the call; the
+    // handle is live and was opened with READ_CONTROL.
     unsafe {
-        GetAclInformation(
-            dacl,
-            (&raw mut size).cast(),
-            u32::try_from(size_of::<ACL_SIZE_INFORMATION>()).unwrap_or(0),
-            AclSizeInformation,
+        GetKernelObjectSecurity(
+            HANDLE(handle.as_raw_handle()),
+            information,
+            Some(PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast())),
+            needed,
+            &raw mut needed,
         )
     }
-    .map_err(|e| io_error("reading the switches file's access-control list", &e))?;
+    .map_err(|e| io_error("reading the switches file's security descriptor", &e))?;
+    buffer.truncate(usize::try_from(needed).unwrap_or(len).min(len));
 
-    let mut entries = Vec::new();
-    for index in 0..size.AceCount {
-        let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: `index` is below the ACL's own count; `raw` is a local
-        // the call points into the ACL on success.
-        unsafe { GetAce(dacl, index, &raw mut raw) }
-            .map_err(|e| io_error("reading an access-control entry", &e))?;
-        if raw.is_null() {
-            return Err(io_error(
-                "reading an access-control entry",
-                &"Windows returned no entry",
-            ));
-        }
-        let bytes = raw.cast::<u8>().cast_const();
-        // SAFETY: GetAce succeeded, so `bytes` points at an ACE inside the
-        // live ACL, and every ACE begins with an ACE_HEADER.
-        let header = unsafe { std::ptr::read_unaligned(bytes.cast::<ACE_HEADER>()) };
-        let kind = match header.AceType {
-            ACE_TYPE_ALLOWED => AceKind::Allow,
-            ACE_TYPE_DENIED => AceKind::Deny,
-            _ => AceKind::Other,
-        };
-        // Allowed and denied ACEs share one layout: the header, the mask,
-        // then the SID. An entry of another kind, or one too short to hold
-        // that layout, is never read further: the trust rule rejects it.
-        if kind == AceKind::Other || usize::from(header.AceSize) < MIN_ALLOW_DENY_ACE_BYTES {
-            entries.push(Ace {
-                kind: AceKind::Other,
-                trustee: Trustee::Other,
-                mask: 0,
-            });
-            continue;
-        }
-        // SAFETY: the entry is at least MIN_ALLOW_DENY_ACE_BYTES long (its
-        // own AceSize, checked above), so the mask lies inside it.
-        let mask = unsafe { std::ptr::read_unaligned(bytes.add(ACE_MASK_OFFSET).cast::<u32>()) };
-        // SAFETY: as above; the SID starts inside the entry.
-        let sid = PSID(unsafe { bytes.add(ACE_SID_OFFSET) }.cast_mut().cast());
-        entries.push(Ace {
-            kind,
-            trustee: classify(sid),
-            mask,
-        });
-    }
-    Ok(entries)
+    let (owner, dacl) = parse_descriptor(&buffer).map_err(SwitchesFileError::Untrusted)?;
+    check_descriptor(owner, dacl.as_deref()).map_err(SwitchesFileError::Untrusted)
 }
 
 /// A fresh name beside `path` for the staging file, so a name someone else
