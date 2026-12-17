@@ -222,6 +222,10 @@ windows = { version = "0.62", features = [
     # it was not running instead of waiting out the keepalive
     # (docs/ARCHITECTURE.md §5.3).
     "Win32_System_Power",
+    # CreateNamedPipeW, ConnectNamedPipe, GetNamedPipeClientProcessId: the
+    # SYSTEM input injector's one pipe, which admits only the worker the
+    # service launched (ADR 0024).
+    "Win32_System_Pipes",
     # RegQueryValueExW: reading the cached `EDID` value out of the monitor
     # hardware key SetupDi* above opens. Read-only, bounded before it
     # allocates, and never on the edge path.
