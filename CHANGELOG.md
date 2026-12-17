@@ -14,6 +14,19 @@ Builds that are not tagged releases identify themselves as such —
 
 ## [Unreleased]
 
+### Added
+
+- **Per-peer grants for the sign-in screen and UAC prompts.** On the
+  machine being controlled, `crossover peers allow-sign-in-screen
+  <device-id>` lets that peer drive the lock and sign-in screen, including
+  typing a password there, and `crossover peers allow-elevation-prompt
+  <device-id>` lets it drive UAC prompts, approving elevation as you would
+  (`deny-…` withdraws each). Both are off for every peer: pairing does not
+  grant them and upgrading does not turn them on. Each takes effect only if
+  an administrator has also turned on the matching machine switch
+  (`crossover service enable sign-in-screen` / `elevation-prompt`), and
+  `crossover peers` shows both for every peer. See ADR 0024.
+
 ### Changed
 
 - **The installers now ship `crossover-desktop-input.exe`.** The portable
@@ -26,6 +39,16 @@ Builds that are not tagged releases identify themselves as such —
 
 ### Fixed
 
+- **The controlled machine no longer hands control back on its own.**
+  While one machine drove the other, clicks on the controlled machine (a
+  tray icon, especially under load) could end control as though the user
+  had touched that machine, because Windows sometimes records the time of
+  Crossover's own injected input a moment late. A change in the last-input
+  time within 500 ms of Crossover's own injection is now treated as that
+  injection. Touching the controlled machine's own mouse or keyboard still
+  hands control back; a single touch in the same instant the other machine
+  is driving may be missed, and the next one counts. See ADR 0009's
+  2026-12-04 amendment.
 - **Win+L on the controlling machine no longer types an `l` on the other
   one.** Windows locks the local machine on Win+L beneath Crossover's
   keyboard hook, which cannot stop it, but the hook still saw the L and
@@ -137,6 +160,11 @@ Builds that are not tagged releases identify themselves as such —
   warning. See ADR 0018's 2026-12-01 amendment.
 
 ### Upgrade notes
+
+- **The trust store moves to format version 3** to hold the new
+  secure-desktop grants. An existing store upgrades on load with both
+  grants off. Once Crossover has saved it again, an older build refuses it
+  as a newer format rather than guessing.
 
 - **Redraw your arrangement once** with `crossover layout`. Existing
   layouts name monitors the old way, and mapping them automatically would

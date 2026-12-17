@@ -26,6 +26,8 @@ mod build_info;
 use clap::{Args, Parser, Subcommand};
 use uuid::Uuid;
 
+use crate::commands::SecureDesktopGrant;
+
 /// Secure keyboard, mouse, and clipboard sharing between trusted computers.
 ///
 /// The CLI surface required by FR-7.1 (docs/SPECIFICATION.md). Remaining
@@ -262,6 +264,31 @@ enum PeersAction {
         #[command(flatten)]
         kinds: InputKinds,
     },
+    /// Let a trusted peer drive this machine's lock and sign-in screen,
+    /// including typing a password there. Off for every peer until you run
+    /// this; also needs the administrator's `sign-in-screen` machine switch
+    /// (ADR 0024).
+    AllowSignInScreen {
+        /// The peer's device id (UUID).
+        device_id: Uuid,
+    },
+    /// Withdraw a peer's permission to drive the lock and sign-in screen.
+    DenySignInScreen {
+        /// The peer's device id (UUID).
+        device_id: Uuid,
+    },
+    /// Let a trusted peer drive UAC elevation prompts, approving elevation
+    /// as you would. Off for every peer until you run this; also needs the
+    /// administrator's `elevation-prompt` machine switch (ADR 0024).
+    AllowElevationPrompt {
+        /// The peer's device id (UUID).
+        device_id: Uuid,
+    },
+    /// Withdraw a peer's permission to drive UAC elevation prompts.
+    DenyElevationPrompt {
+        /// The peer's device id (UUID).
+        device_id: Uuid,
+    },
 }
 
 /// Which kinds of input a grant verb acts on (ADR 0021). Neither flag
@@ -420,7 +447,8 @@ fn protocol_fields() -> [(&'static str, build_info::Value); 2] {
 }
 
 /// `crossover peers` and its verbs: listing, revocation, and the per-peer
-/// grants (files, and the clipboard in each direction).
+/// grants (files, the clipboard in each direction, input, and the
+/// secure-desktop grants).
 fn dispatch_peers(action: Option<PeersAction>) -> anyhow::Result<()> {
     match action {
         None => commands::peers_list(),
@@ -453,6 +481,20 @@ fn dispatch_peers(action: Option<PeersAction>) -> anyhow::Result<()> {
             let (keyboard, mouse) = kinds.resolve();
             commands::peers_set_input(device_id, keyboard, mouse, false)
         }
+        Some(PeersAction::AllowSignInScreen { device_id }) => {
+            commands::peers_set_secure_desktop(device_id, SecureDesktopGrant::SignInScreen, true)
+        }
+        Some(PeersAction::DenySignInScreen { device_id }) => {
+            commands::peers_set_secure_desktop(device_id, SecureDesktopGrant::SignInScreen, false)
+        }
+        Some(PeersAction::AllowElevationPrompt { device_id }) => {
+            commands::peers_set_secure_desktop(device_id, SecureDesktopGrant::ElevationPrompt, true)
+        }
+        Some(PeersAction::DenyElevationPrompt { device_id }) => commands::peers_set_secure_desktop(
+            device_id,
+            SecureDesktopGrant::ElevationPrompt,
+            false,
+        ),
     }
 }
 
@@ -869,6 +911,51 @@ mod tests {
             );
             assert!(Cli::try_parse_from(["crossover", "peers", verb]).is_err());
             assert!(Cli::try_parse_from(["crossover", "peers", verb, "all"]).is_err());
+        }
+    }
+
+    #[test]
+    fn secure_desktop_grants_have_dedicated_verbs_naming_one_peer() {
+        let id: Uuid = "8f8b1a2c-3d4e-5f60-7182-93a4b5c6d7e8".parse().unwrap();
+        let id_text = id.to_string();
+        for (verb, expected) in [
+            (
+                "allow-sign-in-screen",
+                PeersAction::AllowSignInScreen { device_id: id },
+            ),
+            (
+                "deny-sign-in-screen",
+                PeersAction::DenySignInScreen { device_id: id },
+            ),
+            (
+                "allow-elevation-prompt",
+                PeersAction::AllowElevationPrompt { device_id: id },
+            ),
+            (
+                "deny-elevation-prompt",
+                PeersAction::DenyElevationPrompt { device_id: id },
+            ),
+        ] {
+            let cli = Cli::try_parse_from(["crossover", "peers", verb, &id_text]).unwrap();
+            let Command::Peers {
+                action: Some(action),
+            } = cli.command
+            else {
+                panic!("expected a peers action for {verb}");
+            };
+            assert_eq!(action, expected);
+            // Exactly one peer, by device id: no bare form, no "all".
+            assert!(Cli::try_parse_from(["crossover", "peers", verb]).is_err());
+            assert!(Cli::try_parse_from(["crossover", "peers", verb, "all"]).is_err());
+            assert!(Cli::try_parse_from(["crossover", "peers", verb, &id_text, &id_text]).is_err());
+        }
+
+        // The input verbs do not reach the secure desktop: there is no kind
+        // flag for it, so `allow-input` with or without kinds cannot grant it.
+        for flag in ["--sign-in-screen", "--elevation-prompt"] {
+            assert!(
+                Cli::try_parse_from(["crossover", "peers", "allow-input", &id_text, flag]).is_err()
+            );
         }
     }
 

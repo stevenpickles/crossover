@@ -49,9 +49,11 @@ These hold at all times, in every phase:
    see F16.
 8. **Pairing is not permission.** A paired peer holds exactly the capabilities
    its trust-store record grants, and nothing more. Any capability that writes
-   to the local filesystem is **off by default**, requires an explicit per-peer
-   grant, and is never implicitly conferred by an existing pairing or by a
-   version upgrade (§4, §7).
+   to the local filesystem (`file_receive`), or that reaches the secure
+   desktop — the lock and sign-in screen (`sign_in_screen`) or UAC elevation
+   prompts (`elevation_prompt`) — is **off by default**, requires an explicit
+   per-peer grant, and is never implicitly conferred by an existing pairing or
+   by a version upgrade (§4, §7; [ADR 0024](adr/0024-secure-desktop-input.md)).
 9. **Received bytes never choose their own destination.** Nothing arriving over
    the wire may determine *where* the local filesystem is written. Peer-supplied
    names are data to be validated, never paths to be followed; received content
@@ -116,7 +118,9 @@ first-paired and last-connected timestamps, permissions, optional remembered
 addresses.
 
 - Permissions model: per-peer flags (`keyboard`, `mouse`, `clipboard_send`,
-  `clipboard_receive`, and — with Phase 7 file transfer — `file_receive`).
+  `clipboard_receive`, and — with Phase 7 file transfer — `file_receive`;
+  with [ADR 0024](adr/0024-secure-desktop-input.md), `sign_in_screen` and
+  `elevation_prompt`).
   Pairing defaults a peer to full capability for the *input and clipboard*
   flags, and the data model supports granular permissions so each can be
   enforced without migration. **The clipboard flags are enforced** (Phase 9.0):
@@ -140,7 +144,16 @@ addresses.
   **stops at the filesystem**: `file_receive` defaults to **off** for every
   peer, existing records included, and only an explicit user grant turns it on
   (invariant 8, §7). A trust store written before file transfer existed reads
-  back as `file_receive: false`; no migration may enable it.
+  back as `file_receive: false`; no migration may enable it. The two
+  secure-desktop grants are default-off the same way and for a stronger
+  reason: `sign_in_screen` lets the peer drive this machine's lock and
+  sign-in screen, typing a password there included, and `elevation_prompt`
+  lets it answer UAC prompts, approving elevation as the user would. Neither
+  is set by pairing or by an upgrade, each is granted only by its own
+  explicit command, and each is effective only if an administrator has also
+  turned on the matching machine switch (ADR 0024). `keyboard`/`mouse` still
+  apply on top. Both are published to the control engine per session with
+  the input flags, and re-read on every trust poll.
 - The at-rest blob is versioned, and the version selects the decoder *before*
   anything is decoded. `file_receive` arrived with format version 2; version 1
   keeps a frozen decoder of its own, whose upgrade sets the flag to a literal
@@ -149,11 +162,19 @@ addresses.
   record against the current record shifts every field after the fourth
   permission byte — the byte that would be read as `file_receive` is the
   remembered-address count. An appended field would therefore either lose the
-  store or grant a filesystem write nobody consented to.
-- `crossover peers` lists the store, including each peer's file permission;
+  store or grant a filesystem write nobody consented to. `sign_in_screen` and
+  `elevation_prompt` arrived with format version 3, and version 2 is frozen
+  the same way: its upgrade carries `file_receive` over and sets both new
+  flags to a literal `false`. A binary older than the store it finds refuses
+  the newer version rather than guessing (fail closed).
+- `crossover peers` lists the store, including every peer's permissions;
   `crossover peers remove <device-id>` revokes trust entirely, and
   `crossover peers allow-files <device-id>` / `deny-files <device-id>` grant and
-  withdraw `file_receive`; `crossover peers allow-input` / `deny-input
+  withdraw `file_receive`; `crossover peers allow-sign-in-screen` /
+  `deny-sign-in-screen <device-id>` and `allow-elevation-prompt` /
+  `deny-elevation-prompt <device-id>` grant and withdraw the two secure-desktop
+  flags, each by its own verb so no other command implies them;
+  `crossover peers allow-input` / `deny-input
   <device-id> [--keyboard] [--mouse]` grant and withdraw the input flags; and
   `crossover peers allow-clipboard` /
   `deny-clipboard <device-id> [--incoming] [--outgoing]` grant and withdraw

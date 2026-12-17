@@ -414,6 +414,24 @@ install --enable <switch>`. Turning a switch on prints what it confers.
 The standard-user rule is applied per session, from whether the service
 launched that session's worker at high integrity (ADR 0012).
 
+**Refined in the per-peer grants (2026-12-17, feature/207,
+`crossover_security::trust`).** `PeerPermissions` gains `sign_in_screen`
+and `elevation_prompt`, both `false` in `PeerPermissions::FULL` (what
+pairing grants) and set only by explicit setters. Because the store is
+postcard-encoded and positional, appending them bumps the at-rest format to
+**version 3**; the v2 layout is frozen as a read-only decoder, as v1 was for
+`file_receive` (ADR 0015), and both the v1 and v2 upgrades set the new
+flags to a literal `false`. `InputGrant` carries both flags to the control
+driver beside `keyboard` and `mouse`; `permits()` does not read them,
+because they gate the desktop, not the event kind. The commands are
+dedicated verbs, `crossover peers allow-sign-in-screen|deny-sign-in-screen
+<device-id>` and `allow-elevation-prompt|deny-elevation-prompt
+<device-id>`, rather than kinds on `allow-input`, whose "no kind named
+means both" default restores what pairing gave and must never imply a
+default-off grant. Granting prints what it confers and that the matching
+machine switch must also be on; `crossover peers` shows both for every
+peer. Acting on the grants in the worker is a separate slice.
+
 ### Return of control and the escape
 
 - **The both-Control escape on A always works.** It is detected on A by
