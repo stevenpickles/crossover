@@ -288,6 +288,9 @@ fn injection_loop(
             Ok(Inbound::Connected) => {
                 reporter.connected = true;
                 reporter.last_cursor = None;
+                // Routes first: the worker injects locally where this
+                // process would refuse, so it needs them before any input.
+                reporter.send(FromInjector::Routes(routes.route_set()));
                 reporter.send(FromInjector::Desktop(engine.desktop()));
             }
             Ok(Inbound::Message(message)) => match engine.handle(&message, &mut backend) {
