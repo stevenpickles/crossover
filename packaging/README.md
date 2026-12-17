@@ -1,19 +1,24 @@
 # Packaging Crossover (Windows)
 
-Crossover ships three executables that deploy together:
+Crossover ships four executables that deploy together:
 
 - **`crossover.exe`** — the CLI and the worker (runs as the user).
 - **`crossover-svc.exe`** — the background service daemon (runs as LocalSystem).
 - **`crossover-layout.exe`** — the display layout editor, opened on demand by
   `crossover layout` (runs as the user, at plain integrity; the service never
   touches it — ADR 0019).
+- **`crossover-desktop-input.exe`** — the input injector, launched by the
+  service from its own folder, as SYSTEM in your session beside the worker,
+  when an administrator turns on a machine switch (ADR 0024). Never run by
+  hand.
 
-All three install into a **protected** location (`%ProgramFiles%\Crossover`).
-This is not cosmetic: the service runs `crossover-svc.exe` as SYSTEM, so a
-user-writable copy would let any user replace it and gain SYSTEM execution.
-Never install for service use into a user-writable directory (ADR 0011).
+All four install into a **protected** location (`%ProgramFiles%\Crossover`).
+This is not cosmetic: the service runs `crossover-svc.exe` and
+`crossover-desktop-input.exe` as SYSTEM, so a user-writable copy of either
+would let any user replace it and gain SYSTEM execution. Never install for
+service use into a user-writable directory (ADR 0011).
 
-A fourth file deploys with them: **`THIRD-PARTY-NOTICES.txt`**, because the
+One more file deploys with them: **`THIRD-PARTY-NOTICES.txt`**, because the
 editor embeds the Go fonts (BSD-3-Clause), whose licence asks that its notice
 travel with a binary distribution. It is committed once, here in
 `packaging\THIRD-PARTY-NOTICES.txt`, and copied verbatim by both the archive
@@ -30,7 +35,7 @@ across machines.
 .\scripts\build.ps1
 ```
 
-That is the whole build: it runs the CI gate, compiles all three executables,
+That is the whole build: it runs the CI gate, compiles all four executables,
 verifies they carry matching build metadata, and writes every deliverable to
 `dist\` — the portable archive plus its `.sha256`, the Chocolatey `.nupkg`,
 and an `artifacts.json` manifest recording versions, the source commit, and
@@ -48,15 +53,15 @@ Chocolatey package for that build is versioned `0.4.0-dev-7-gabc1234-dirty`;
 To compile without packaging:
 
 ```powershell
-cargo build --release -p crossover -p crossover-svc -p crossover-layout
+cargo build --release -p crossover -p crossover-svc -p crossover-layout -p crossover-desktop-input
 ```
 
-All three land in `target\release\`.
+All four land in `target\release\`.
 
 ## 1. Minimal: the PowerShell scripts
 
 `windows\install.ps1` and `windows\uninstall.ps1` are standalone and
-self-elevating. Ship them in a zip alongside the three `.exe`s and the notice
+self-elevating. Ship them in a zip alongside the four `.exe`s and the notice
 (the script expects every file it deploys beside it).
 
 ```powershell
@@ -146,18 +151,20 @@ The version lives in one place — `[workspace.package]` in the root
 `Cargo.toml` — and every crate inherits it. That is deliberate: the build
 stamps each binary from its own crate version, so two manifests drifting
 apart would ship a `crossover.exe` and a `crossover-svc.exe` claiming
-different versions; `scripts\build.ps1` compares all three and fails the
+different versions; `scripts\build.ps1` compares all four and fails the
 build rather than shipping a mismatched set.
 
 ### The upgrade lock, handled
 
 A running service holds `crossover-svc.exe`, its worker holds `crossover.exe`,
-and an open editor holds `crossover-layout.exe`, so an upgrade cannot overwrite
-them directly. Chocolatey runs `chocolateyBeforeModify.ps1` from the *old*
-package first: it removes the service, then closes **anything still running out
-of the install directory** — asking each process to close its window, waiting,
-and forcing only what refuses — before the new package lays down files and
-re-registers. Going by directory rather than by process name is what covers the
+the input injector it runs beside the worker holds
+`crossover-desktop-input.exe`, and an open editor holds `crossover-layout.exe`,
+so an upgrade cannot overwrite them directly. Chocolatey runs
+`chocolateyBeforeModify.ps1` from the *old* package first: it removes the
+service, which ends the worker and the injector with it, then closes
+**anything still running out of the install directory** — asking each process
+to close its window, waiting, and forcing only what refuses — before the new
+package lays down files and re-registers. Going by directory rather than by process name is what covers the
 unsupervised editor and a hand-started `crossover run` without touching a copy
 someone is developing out of `target\release`. `install.ps1` and
 `uninstall.ps1` carry the identical block; they ship standalone, so identical

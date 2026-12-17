@@ -66,8 +66,9 @@ Target today: two Windows machines on a LAN. Implementation language: Rust.
 ```
 
 One command: runs the CI gate (format, lint, tests, dependency audit), builds
-all three executables — `crossover`, the background service `crossover-svc`,
-and the layout editor `crossover-layout` — and writes every deliverable —
+all four executables — `crossover`, the background service `crossover-svc`,
+the layout editor `crossover-layout`, and the input injector the service runs
+as SYSTEM, `crossover-desktop-input` — and writes every deliverable —
 portable archive, checksum, Chocolatey package, and an `artifacts.json`
 manifest — into `dist\`. Use
 `-SkipChecks` for a fast iteration build and `-SkipChocolatey` to stop at the

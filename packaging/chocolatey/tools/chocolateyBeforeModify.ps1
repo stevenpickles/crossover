@@ -1,9 +1,10 @@
 # Chocolatey runs this from the CURRENTLY INSTALLED package before an upgrade or
 # an uninstall. It is the hook that releases the file locks: the running service
-# holds crossover-svc.exe and its worker holds crossover.exe, so the service is
-# removed first (which stops both), and then everything still running out of the
-# install directory is closed and waited for — before the new files are written
-# or the directory is deleted. A layout editor the user left open holds
+# holds crossover-svc.exe, its worker holds crossover.exe, and the input injector
+# it runs as SYSTEM beside the worker holds crossover-desktop-input.exe, so the
+# service is removed first (which stops all three), and then everything still
+# running out of the install directory is closed and waited for — before the new
+# files are written or the directory is deleted. A layout editor the user left open holds
 # crossover-layout.exe the same way and nothing supervises it (ADR 0019), which
 # is why the block below goes by directory rather than by service.
 $ErrorActionPreference = 'SilentlyContinue'
@@ -27,13 +28,15 @@ if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
 # --- so identical text is the shared form available to them).
 #
 # Anything still running out of the install directory holds a file there. The
-# service stop above is asynchronous, a layout editor the user opened answers
-# to nothing at all (ADR 0019), and a hand-started `crossover run` answers to
-# nobody either. Processes are selected by executable path rather than by name,
-# so a copy someone is developing out of target\release is left alone and any
-# future binary in this directory is covered without editing this block. Ask
-# first and insist second: the editor is the one Crossover process with a
-# person looking at it.
+# service stop above is asynchronous: the service ends its worker and the
+# input injector it runs beside it (ADR 0024) on the way out, but not
+# instantly. A layout editor the user opened answers to nothing at all
+# (ADR 0019), and a hand-started `crossover run` answers to nobody either.
+# Processes are selected by executable path rather than by name, so a copy
+# someone is developing out of target\release is left alone and any future
+# binary in this directory is covered without editing this block. Ask first
+# and insist second: the editor is the one Crossover process with a person
+# looking at it.
 $holders = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
         $path = $null
         try { $path = $_.Path } catch { }
