@@ -948,7 +948,16 @@ impl InputCapture for WindowsInputCapture {
     }
 
     fn is_capturing(&self) -> bool {
-        self.shared.active.load(Ordering::Relaxed)
+        let holds = capture_holds(self.shared.active.load(Ordering::Relaxed), || {
+            crate::input::input_desktop_is_injectable()
+        });
+        if !holds && self.shared.active.load(Ordering::Relaxed) {
+            tracing::info!(
+                "this machine's input desktop is a secure one (a UAC prompt or the sign-in \
+                 screen); its input cannot be captured there, so control comes back here"
+            );
+        }
+        holds
     }
 
     fn escape_requested(&self) -> bool {
@@ -1800,8 +1809,30 @@ fn pump_thread(shared: &Arc<Shared>, init: &mpsc::Sender<Result<isize, String>>)
     let _ = unsafe { DestroyWindow(hwnd) };
 }
 
+/// Whether capture still holds this machine's input: installed, and the
+/// input desktop is still this session's own. A secure desktop (a UAC
+/// prompt, or the sign-in screen when the machine locks other than by
+/// Win+L) gets input the hooks never see, the escape chord included, while
+/// the hooks stay installed; without this, the controlling machine kept its
+/// cursor hidden and could not be got back. The desktop is checked only
+/// while capture is active.
+fn capture_holds(active: bool, desktop_is_ours: impl FnOnce() -> bool) -> bool {
+    active && desktop_is_ours()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_lets_go_when_the_input_desktop_is_not_this_sessions() {
+        assert!(super::capture_holds(true, || true));
+        // A UAC prompt or the sign-in screen has the input desktop.
+        assert!(!super::capture_holds(true, || false));
+        // Not capturing: the desktop is not even checked.
+        assert!(!super::capture_holds(false, || {
+            panic!("checked the desktop while not capturing")
+        }));
+    }
+
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
