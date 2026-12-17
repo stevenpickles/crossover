@@ -37,6 +37,9 @@ pub mod edid;
 pub mod file_blob;
 #[cfg(windows)]
 pub mod image_convert;
+// Pure routing of injected input between the worker and the injector
+// (ADR 0024), not Windows-gated.
+pub mod injection_route;
 // Pure injector supervision (ADR 0024), not Windows-gated, like
 // `worker_supervisor`.
 pub mod injector_supervisor;
