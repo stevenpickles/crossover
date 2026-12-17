@@ -58,6 +58,10 @@ const EXIT_SETUP: i32 = 3;
 
 /// Run the injector; returns the process exit code.
 pub fn main() -> i32 {
+    // Before anything reads or sets a coordinate: unaware, Windows scales
+    // the cursor positions this process places by the display's scale, so
+    // a crossing at height y would land at about y times the scale.
+    crossover_platform_windows::set_process_dpi_awareness();
     let _log_guard = logging::init();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse_args(&arguments) {
@@ -390,5 +394,16 @@ impl Reporter<'_> {
             self.last_cursor = Some(position);
             self.send(FromInjector::Cursor(to_pipe_point(position)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The call `main` makes first leaves the process per-monitor aware, so
+    /// cursor positions are real pixels, as they are in the worker.
+    #[test]
+    fn the_injector_places_the_cursor_in_real_pixels() {
+        crossover_platform_windows::set_process_dpi_awareness();
+        assert!(crossover_platform_windows::process_is_per_monitor_dpi_aware());
     }
 }
