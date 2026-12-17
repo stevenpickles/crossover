@@ -40,8 +40,8 @@ pub use input::{
 };
 pub use link::{LinkState, LinkStateProbe, UnknownLinkStateProbe};
 pub use power::{
-    NoResumeSource, NoResumeSubscription, ResumeListener, ResumeSubscribeError, ResumeSubscription,
-    SystemResumeSource,
+    DisplayListener, DisplayPower, NoResumeSource, NoResumeSubscription, ResumeListener,
+    ResumeSubscribeError, ResumeSubscription, SystemResumeSource,
 };
 pub use secure_storage::{
     MAX_STORAGE_KEY_BYTES, SecureStorage, SecureStorageError, validate_storage_key,

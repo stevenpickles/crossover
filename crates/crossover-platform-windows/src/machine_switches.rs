@@ -30,7 +30,7 @@
 
 use std::fmt;
 
-use crossover_desktop_pipe::Desktop;
+use crossover_desktop_pipe::{Desktop, RouteSet};
 
 /// The largest switches file this parser reads. The real file is under 1
 /// KiB; anything larger is not a file this code wrote.
@@ -251,11 +251,16 @@ impl Routes {
     /// cannot say, which allows neither.
     #[must_use]
     pub const fn allows(&self, desktop: Desktop, locked: Option<bool>) -> bool {
-        match (desktop, locked) {
-            (Desktop::User, _) => self.user_desktop,
-            (Desktop::Secure, Some(true)) => self.sign_in_screen,
-            (Desktop::Secure, Some(false)) => self.elevation_prompt,
-            (Desktop::Secure, None) => false,
+        self.route_set().allows(desktop, locked)
+    }
+
+    /// The routes as the injector reports them to the worker.
+    #[must_use]
+    pub const fn route_set(&self) -> RouteSet {
+        RouteSet {
+            user_desktop: self.user_desktop,
+            sign_in_screen: self.sign_in_screen,
+            elevation_prompt: self.elevation_prompt,
         }
     }
 
