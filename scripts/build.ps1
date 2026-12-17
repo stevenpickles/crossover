@@ -58,7 +58,7 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repoRoot 'dist' }
 $OutputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory)
 $releaseDirectory = Join-Path $repoRoot 'target\release'
-$binaries = @('crossover.exe', 'crossover-svc.exe', 'crossover-layout.exe')
+$binaries = @('crossover.exe', 'crossover-svc.exe', 'crossover-layout.exe', 'crossover-desktop-input.exe')
 $startedAt = Get-Date
 
 function Write-Step([string]$Message) {
@@ -169,7 +169,7 @@ if ($SkipChecks) {
     # The Windows clipboard tests open the real clipboard, and a running
     # worker holds it — they fail with "Access is denied" for a reason that
     # has nothing to do with the code. Say so before the failure, not after.
-    $running = @(Get-Process 'crossover', 'crossover-svc', 'crossover-layout' -ErrorAction SilentlyContinue)
+    $running = @(Get-Process 'crossover', 'crossover-svc', 'crossover-layout', 'crossover-desktop-input' -ErrorAction SilentlyContinue)
     if ($running.Count -gt 0) {
         Write-Warning ("Crossover is running (PID {0}). The Windows clipboard tests need an uncontended clipboard; stop the service first (Stop-Service Crossover) or pass -SkipChecks." -f ($running.Id -join ', '))
     }
@@ -265,6 +265,7 @@ $staged = @(
     @{ Source = Join-Path $releaseDirectory 'crossover.exe'; Name = 'crossover.exe' },
     @{ Source = Join-Path $releaseDirectory 'crossover-svc.exe'; Name = 'crossover-svc.exe' },
     @{ Source = Join-Path $releaseDirectory 'crossover-layout.exe'; Name = 'crossover-layout.exe' },
+    @{ Source = Join-Path $releaseDirectory 'crossover-desktop-input.exe'; Name = 'crossover-desktop-input.exe' },
     # The notice that third-party material embedded in the binaries requires to
     # travel with them (today: the editor's Go fonts, ADR 0019). Copied verbatim
     # from its one committed source, which the Chocolatey package copies too, so
