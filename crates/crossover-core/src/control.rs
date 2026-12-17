@@ -195,6 +195,10 @@ pub enum ControlEvent {
     /// drive this machine, so any grant it holds is given up rather than
     /// left wedged pretending to be driven (feature/87). Controlled side.
     InputDesktopUnavailable,
+    /// This machine's console display turned off. A peer controlling it is
+    /// given up, so it stops forwarding input here (feature/195). Controlled side only: this machine's own control of a
+    /// peer is untouched.
+    DisplayOff,
     /// The user produced genuine local input — mouse or keyboard — on this
     /// machine while a peer controls it. The user is *here*, so give up the
     /// peer's grant and come to rest in neutral: neither machine controls the
@@ -370,6 +374,9 @@ pub enum ControlNotice {
     /// to one it cannot inject into (a UAC/secure-desktop or lock prompt);
     /// its input was released locally (feature/87).
     PeerControlLostToDesktop,
+    /// A peer's control ended because this machine's console display turned
+    /// off; its input was released locally (feature/195).
+    PeerControlLostToDisplayOff,
     /// A peer's control of this machine ended because the user produced local
     /// input here — the machine came to rest in neutral and its input was
     /// released locally (ADR 0009).
@@ -522,6 +529,7 @@ impl ControlEngine {
             ControlEvent::Captured(events) => self.on_captured(&events),
             ControlEvent::CaptureLost => self.on_capture_lost(),
             ControlEvent::InputDesktopUnavailable => self.on_input_desktop_unavailable(),
+            ControlEvent::DisplayOff => self.on_display_off(),
             ControlEvent::LocalInputReclaim => self.on_local_input_reclaim(),
             ControlEvent::RequestTimeout {
                 session,
@@ -715,6 +723,16 @@ impl ControlEngine {
         self.relinquish_controlled(ControlNotice::PeerControlLostToDesktop)
     }
 
+    /// Give up a peer's control of this machine because its console display
+    /// turned off, whatever turned it off — an idle timeout included
+    /// (feature/195). The reason is a laptop whose sleep begins that way and
+    /// which was woken at once while its controller held a key. Anything the
+    /// peer left held is released immediately, and no-op if no peer holds
+    /// control.
+    fn on_display_off(&mut self) -> Vec<ControlAction> {
+        self.relinquish_controlled(ControlNotice::PeerControlLostToDisplayOff)
+    }
+
     /// Give up a peer's control of this machine because the user produced
     /// local input here: the user is at this machine, so come to rest in
     /// neutral — neither side controls the other until an edge is crossed
@@ -724,8 +742,8 @@ impl ControlEngine {
         self.relinquish_controlled(ControlNotice::PeerControlReclaimedLocally)
     }
 
-    /// Shared body of the machine-driven give-ups (secure desktop, local
-    /// input): drain what we hold locally so nothing sticks, tell the peer to
+    /// Shared body of the machine-driven give-ups (secure desktop, display
+    /// off, local input): drain what we hold locally so nothing sticks, tell the peer to
     /// release — it returns to local and un-hides its cursor — and report
     /// `notice` so a headless log says *why* control dropped. No-op if no peer
     /// holds control.
@@ -2291,6 +2309,55 @@ mod tests {
                 .handle(ControlEvent::InputDesktopUnavailable)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_display_turning_off_releases_the_peer_and_reports_distinctly() {
+        let mut engine = controlled_engine();
+        let _ = engine.handle(peer(InboundControl::Batch(InputBatch {
+            sequence: 1,
+            events: vec![WireInputEvent::Button {
+                button: WireButton::Left,
+                pressed: true,
+            }],
+        })));
+
+        let actions = engine.handle(ControlEvent::DisplayOff);
+        assert_eq!(
+            actions,
+            vec![
+                released(vec![PointerEvent::Button {
+                    button: PointerButton::Left,
+                    pressed: false,
+                }]),
+                send(OutboundControl::Release(ControlRelease { entry: None })),
+                ControlAction::Notify(ControlNotice::PeerControlLostToDisplayOff),
+            ]
+        );
+        assert!(!engine.is_controlled());
+
+        // Input in flight from before the peer saw the release is dropped,
+        // so even a release that is slow to arrive ends local injection.
+        assert!(
+            engine
+                .handle(peer(InboundControl::Batch(InputBatch {
+                    sequence: 2,
+                    events: vec![WireInputEvent::Button {
+                        button: WireButton::Left,
+                        pressed: true,
+                    }],
+                })))
+                .is_empty()
+        );
+        assert!(engine.handle(ControlEvent::DisplayOff).is_empty());
+    }
+
+    #[test]
+    fn a_display_turning_off_leaves_this_machines_own_control_alone() {
+        // The user may be working on the peer while this screen idles off.
+        let mut engine = controlling_engine();
+        assert!(engine.handle(ControlEvent::DisplayOff).is_empty());
+        assert!(engine.is_controlling());
     }
 
     #[test]

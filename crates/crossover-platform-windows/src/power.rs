@@ -1,5 +1,5 @@
-//! Windows [`SystemResumeSource`]: a suspend/resume notification delivered
-//! by callback (docs/ARCHITECTURE.md §4, §5.3).
+//! Windows [`SystemResumeSource`]: suspend, resume and display-power
+//! notifications delivered by callback (docs/ARCHITECTURE.md §4, §5.3).
 //!
 //! `RegisterSuspendResumeNotification` with `DEVICE_NOTIFY_CALLBACK` asks the
 //! power manager to call a function — on a thread it owns — at every
@@ -22,32 +22,47 @@
 //!   resume, and additionally sends `PBT_APMRESUMESUSPEND` when the wake was
 //!   user-initiated; reacting to both would report one wake twice.
 //! - **Suspend: `PBT_APMSUSPEND`** (feature/193). Sent once as the system
-//!   begins to sleep or hibernate, and — on Modern Standby machines — as it
-//!   enters the low-power phase in which desktop apps stop running, which is
-//!   the moment that matters here. The power manager gives callbacks very
+//!   begins to sleep or hibernate. It is not established that it can be
+//!   acted on when Modern Standby begins: on the one laptop checked (S0 Low
+//!   Power Idle only, 2026-12-02) it was logged only at wake, within 20 ms
+//!   of the resume and about 1.5 min after standby began; the process may
+//!   have been frozen in between. The display state below is meant as the
+//!   earlier signal; that it arrives before the freeze is unverified. The power manager gives callbacks very
 //!   little time (about two seconds in total, shared with every other
 //!   subscriber) and does not wait for work they start, so the callback only
 //!   signals; see `crossover_core::resume` for what is done with it and how
 //!   that is bounded.
 //!
 //! Two registrations rather than one callback demultiplexing both: each then
-//! carries its own listener and filter, and the trait's two subscriptions
-//! drop independently.
+//! carries its own listener and filter, and the trait's subscriptions drop
+//! independently.
+//!
+//! **Display power** (feature/195) is a third registration, of a different
+//! kind: `PowerSettingRegisterNotification` for `GUID_CONSOLE_DISPLAY_STATE`
+//! (the console's display as a whole: on, dimmed or off), in the same
+//! callback form, so again no window. On the one desktop measured
+//! (2026-12-02) Windows reported the current state within a millisecond of
+//! registering, from another thread; nothing here relies on that. This
+//! module forwards every state as it comes and leaves what counts as the
+//! display turning off to `crossover_core::resume`.
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, PoisonError};
 
 use crossover_platform::{
-    ResumeListener, ResumeSubscribeError, ResumeSubscription, SystemResumeSource,
+    DisplayListener, DisplayPower, ResumeListener, ResumeSubscribeError, ResumeSubscription,
+    SystemResumeSource,
 };
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::System::Power::{
-    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, RegisterSuspendResumeNotification,
-    UnregisterSuspendResumeNotification,
+    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, POWERBROADCAST_SETTING,
+    PowerSettingRegisterNotification, PowerSettingUnregisterNotification,
+    RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification,
 };
+use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
+    DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
 };
 
 /// Subscribes to the power manager's suspend/resume callback.
@@ -119,6 +134,158 @@ impl SystemResumeSource for WindowsResumeSource {
         listener: ResumeListener,
     ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
         register(PBT_APMSUSPEND, listener)
+    }
+
+    fn subscribe_display(
+        &self,
+        listener: DisplayListener,
+    ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
+        register_display(listener)
+    }
+}
+
+/// What the display-state callback reaches through its context pointer;
+/// [`CallbackContext`]'s counterpart, with the same lifetime rule.
+struct DisplayContext {
+    listener: Mutex<Option<DisplayListener>>,
+}
+
+/// A live display-state registration. Dropping it unregisters.
+struct DisplayRegistration {
+    handle: HPOWERNOTIFY,
+    /// Never freed, for the reason given in [`Registration`]'s `Drop`.
+    context: *const DisplayContext,
+}
+
+// SAFETY: as for `Registration`: an opaque handle valid from any thread, and
+// a pointer to a never-freed context whose only state is a `Mutex` over a
+// `Send + Sync` listener.
+unsafe impl Send for DisplayRegistration {}
+
+impl ResumeSubscription for DisplayRegistration {}
+
+impl Drop for DisplayRegistration {
+    fn drop(&mut self) {
+        // SAFETY: `handle` came from a successful
+        // PowerSettingRegisterNotification and is unregistered exactly once,
+        // here.
+        let status = unsafe { PowerSettingUnregisterNotification(self.handle) };
+        if status != ERROR_SUCCESS {
+            tracing::warn!(
+                error = %status.to_hresult().message(),
+                "could not unregister the display power notification"
+            );
+        }
+        // SAFETY: produced by `Box::into_raw` in `register_display` and never
+        // freed, so valid for the life of the process.
+        let context = unsafe { &*self.context };
+        *context
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        // Leaked like `Registration`'s context, and for the same reason.
+    }
+}
+
+/// Register `listener` to hear the console display's power state.
+fn register_display(
+    listener: DisplayListener,
+) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
+    let context: *const DisplayContext = Box::into_raw(Box::new(DisplayContext {
+        listener: Mutex::new(Some(listener)),
+    }));
+    let mut parameters = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+        Callback: Some(on_display_event),
+        Context: context.cast_mut().cast::<c_void>(),
+    };
+    let mut handle: *mut c_void = std::ptr::null_mut();
+    // SAFETY: with DEVICE_NOTIFY_CALLBACK the recipient is a pointer to a
+    // DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, live for the call, as is `handle`;
+    // `Context` points at a DisplayContext that outlives every callback.
+    let status = unsafe {
+        PowerSettingRegisterNotification(
+            std::ptr::from_ref(&GUID_CONSOLE_DISPLAY_STATE),
+            DEVICE_NOTIFY_CALLBACK,
+            HANDLE(std::ptr::from_mut(&mut parameters).cast::<c_void>()),
+            &raw mut handle,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        return Ok(Box::new(DisplayRegistration {
+            handle: HPOWERNOTIFY(handle as isize),
+            context,
+        }));
+    }
+    // SAFETY: registration failed, so the power manager holds no copy of
+    // `context`; this is its only owner and it is freed exactly once.
+    drop(unsafe { Box::from_raw(context.cast_mut()) });
+    Err(ResumeSubscribeError {
+        reason: status.to_hresult().message(),
+    })
+}
+
+/// The power manager's display-state callback: [`on_power_event`]'s
+/// counterpart, under the same rules (no blocking, no allocation, no
+/// unwinding).
+unsafe extern "system" fn on_display_event(
+    context: *const c_void,
+    event_type: u32,
+    setting: *const c_void,
+) -> u32 {
+    if context.is_null() || event_type != PBT_POWERSETTINGCHANGE {
+        return 0;
+    }
+    // SAFETY: for PBT_POWERSETTINGCHANGE, `setting` is null or a
+    // POWERBROADCAST_SETTING valid for the call.
+    let Some(power) = (unsafe { display_power(setting) }) else {
+        return 0;
+    };
+    // SAFETY: `context` is the never-freed DisplayContext `register_display`
+    // registered with this callback.
+    let context = unsafe { &*context.cast::<DisplayContext>() };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(listener) = context
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            listener(power);
+        }
+    }));
+    0
+}
+
+/// The display state a power setting carries, or `None` for anything that is
+/// not one: another setting, a payload too short to hold the state, or a
+/// value Windows does not document.
+///
+/// # Safety
+///
+/// `setting` must be null or point at a `POWERBROADCAST_SETTING` readable to
+/// the end of the `DataLength` bytes it declares.
+unsafe fn display_power(setting: *const c_void) -> Option<DisplayPower> {
+    if setting.is_null() {
+        return None;
+    }
+    let setting = setting.cast::<POWERBROADCAST_SETTING>();
+    // SAFETY: the caller guarantees the header is readable; unaligned reads
+    // assume nothing about where the OS placed it.
+    let (guid, length) = unsafe {
+        (
+            (&raw const (*setting).PowerSetting).read_unaligned(),
+            (&raw const (*setting).DataLength).read_unaligned(),
+        )
+    };
+    if guid != GUID_CONSOLE_DISPLAY_STATE || (length as usize) < size_of::<u32>() {
+        return None;
+    }
+    // SAFETY: the payload was just checked to hold a DWORD.
+    match unsafe { (&raw const (*setting).Data).cast::<u32>().read_unaligned() } {
+        0 => Some(DisplayPower::Off),
+        1 => Some(DisplayPower::On),
+        2 => Some(DisplayPower::Dimmed),
+        _ => None,
     }
 }
 
@@ -207,8 +374,14 @@ mod tests {
         PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
     };
 
-    use super::{CallbackContext, WindowsResumeSource, on_power_event};
-    use crossover_platform::SystemResumeSource;
+    use super::{
+        CallbackContext, DisplayContext, WindowsResumeSource, on_display_event, on_power_event,
+    };
+    use crossover_platform::{DisplayPower, SystemResumeSource};
+    use windows::Win32::System::SystemServices::{
+        GUID_CONSOLE_DISPLAY_STATE, GUID_SESSION_DISPLAY_STATUS,
+    };
+    use windows::core::GUID;
 
     /// The registrations are real on any Windows CI machine: subscribing
     /// to both succeeds and unsubscribing (the drops) returns.
@@ -220,8 +393,67 @@ mod tests {
         let suspend = WindowsResumeSource
             .subscribe_suspend(Box::new(|| {}))
             .expect("the power manager accepts a suspend callback registration");
+        let display = WindowsResumeSource
+            .subscribe_display(Box::new(|_| {}))
+            .expect("the power manager accepts a display callback registration");
         drop(resume);
         drop(suspend);
+        drop(display);
+    }
+
+    /// A `POWERBROADCAST_SETTING` as Windows lays one out, with the payload
+    /// in full.
+    #[repr(C)]
+    struct Setting {
+        guid: GUID,
+        length: u32,
+        value: u32,
+    }
+
+    /// What reaches the listener for one callback.
+    fn displayed(event: u32, guid: GUID, length: u32, value: u32) -> Vec<DisplayPower> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let context = DisplayContext {
+            listener: std::sync::Mutex::new(Some(Box::new(move |power| {
+                sink.lock().unwrap().push(power);
+            }))),
+        };
+        let setting = Setting {
+            guid,
+            length,
+            value,
+        };
+        let raw = std::ptr::from_ref(&context).cast::<std::ffi::c_void>();
+        // SAFETY: `context` and `setting` outlive the calls, and `setting`
+        // holds the four payload bytes the callback may read.
+        unsafe {
+            on_display_event(raw, event, std::ptr::from_ref(&setting).cast());
+            on_display_event(raw, event, std::ptr::null());
+            on_display_event(std::ptr::null(), event, std::ptr::from_ref(&setting).cast());
+        }
+        let seen = seen.lock().unwrap();
+        seen.clone()
+    }
+
+    #[test]
+    fn each_documented_display_state_is_forwarded() {
+        let state = |value| displayed(PBT_POWERSETTINGCHANGE, GUID_CONSOLE_DISPLAY_STATE, 4, value);
+        assert_eq!(state(0), [DisplayPower::Off]);
+        assert_eq!(state(1), [DisplayPower::On]);
+        assert_eq!(state(2), [DisplayPower::Dimmed]);
+    }
+
+    /// Anything that is not a well-formed console display state is dropped:
+    /// a wrong guess here would take control from the user.
+    #[test]
+    fn anything_but_a_display_state_is_ignored() {
+        let change = PBT_POWERSETTINGCHANGE;
+        let guid = GUID_CONSOLE_DISPLAY_STATE;
+        assert!(displayed(change, guid, 4, 7).is_empty());
+        assert!(displayed(change, guid, 3, 0).is_empty());
+        assert!(displayed(change, GUID_SESSION_DISPLAY_STATUS, 4, 0).is_empty());
+        assert!(displayed(PBT_APMSUSPEND, guid, 4, 0).is_empty());
     }
 
     /// Drive the callback with every event type of interest for a context
