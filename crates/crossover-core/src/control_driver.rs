@@ -912,6 +912,11 @@ impl InputControlDriver {
         // they run after the current list so the user sees events in
         // the order they truly happened (gained, then lost) and no
         // action of the triggering transition is skipped.
+        // The injector must know the controlling peer's secure-desktop
+        // grants before it carries out anything the transition asks for:
+        // placing the arriving cursor on the sign-in screen goes through
+        // the injector only once the permit is there (ADR 0024).
+        self.sync_secure_desktop_permit();
         let mut deferred: Vec<ControlAction> = Vec::new();
         for action in actions {
             match action {
@@ -2627,6 +2632,57 @@ mod tests {
         assert_eq!(
             rig.injector.permits(),
             vec![sign_in, SecureDesktopPermit::default()]
+        );
+    }
+
+    /// The injector holds the arriving peer's secure-desktop permit before
+    /// the entry cursor is placed: on the sign-in screen only the injector
+    /// can place it, and a placement made before the permit arrived failed,
+    /// leaving the cursor at the edge to bounce control back (ADR 0024).
+    #[tokio::test]
+    async fn the_permit_reaches_the_injector_before_the_entry_cursor_is_placed() {
+        use crossover_platform::SecureDesktopPermit;
+        let mut rig = rig();
+        rig.events
+            .send(InputControlEvent::InputGrant {
+                session: SESSION,
+                grant: crate::control::InputGrant {
+                    sign_in_screen: true,
+                    ..crate::control::InputGrant::FULL
+                },
+            })
+            .await
+            .unwrap();
+        rig.events
+            .send(InputControlEvent::SessionEstablished { session: SESSION })
+            .await
+            .unwrap();
+        rig.events
+            .send(frame(
+                MessageType::ControlRequest,
+                ControlRequest {
+                    request_id: 1,
+                    entry: Some(entry_point(EdgeFraction::new(0.5))),
+                }
+                .encode_payload()
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let _grant = next_command(&mut rig).await;
+        assert_eq!(next_notice(&mut rig).await, ControlNotice::PeerTookControl);
+        for _ in 0..200 {
+            if !rig.injector.placement_permits().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            rig.injector.placement_permits().first().copied(),
+            Some(SecureDesktopPermit {
+                sign_in_screen: true,
+                elevation_prompt: false,
+            })
         );
     }
 
