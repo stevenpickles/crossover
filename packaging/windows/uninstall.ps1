@@ -3,9 +3,10 @@
     Stop and remove the Crossover service and delete the installed binaries.
 
 .DESCRIPTION
-    The mirror of install.ps1: removes the service (which stops the daemon and
-    its worker), waits for the processes to exit so the files unlock, deletes
-    the install directory, and removes it from the machine PATH.
+    The mirror of install.ps1: removes the service (which stops the daemon, its
+    worker and the input injector), waits for the processes to exit so the
+    files unlock, deletes the install directory, and removes it from the
+    machine PATH.
 
 .PARAMETER InstallDir
     Where Crossover was installed. Default: %ProgramFiles%\Crossover.
@@ -46,13 +47,15 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 # --- so identical text is the shared form available to them).
 #
 # Anything still running out of the install directory holds a file there. The
-# service stop above is asynchronous, a layout editor the user opened answers
-# to nothing at all (ADR 0019), and a hand-started `crossover run` answers to
-# nobody either. Processes are selected by executable path rather than by name,
-# so a copy someone is developing out of target\release is left alone and any
-# future binary in this directory is covered without editing this block. Ask
-# first and insist second: the editor is the one Crossover process with a
-# person looking at it.
+# service stop above is asynchronous: the service ends its worker and the
+# input injector it runs beside it (ADR 0024) on the way out, but not
+# instantly. A layout editor the user opened answers to nothing at all
+# (ADR 0019), and a hand-started `crossover run` answers to nobody either.
+# Processes are selected by executable path rather than by name, so a copy
+# someone is developing out of target\release is left alone and any future
+# binary in this directory is covered without editing this block. Ask first
+# and insist second: the editor is the one Crossover process with a person
+# looking at it.
 $holders = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
         $path = $null
         try { $path = $_.Path } catch { }
