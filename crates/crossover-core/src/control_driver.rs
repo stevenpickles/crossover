@@ -102,6 +102,9 @@ pub enum InputControlEvent {
     RequestControl,
     /// The user asked to end whichever control relationship exists.
     ReleaseControl,
+    /// This machine's console display turned off: end a peer's control of
+    /// it, and nothing else (feature/195).
+    DisplayOff,
     /// The cursor crossed a span while controlling this machine: take
     /// control of the peer, carrying where the crossing lands on it
     /// (ADR 0009, ADR 0018).
@@ -458,6 +461,7 @@ impl InputControlDriver {
                     ControlEvent::UserRequestControl { session }
                 }
                 InputControlEvent::ReleaseControl => ControlEvent::UserRelease,
+                InputControlEvent::DisplayOff => ControlEvent::DisplayOff,
                 InputControlEvent::EdgeLeave {
                     crossing,
                     generation,
@@ -2543,6 +2547,113 @@ mod tests {
         assert_eq!(
             next_notice(&mut rig).await,
             ControlNotice::PeerControlLostToDesktop
+        );
+    }
+
+    /// feature/195: a peer giving this controller up with a bare release (no
+    /// entry point) leaves the cursor where capture froze it — on the
+    /// crossing column — and detection restarts there disarmed. Jitter inside
+    /// the re-arm margin must not cross back; travelling clear of it and
+    /// returning is a deliberate crossing and does.
+    #[tokio::test]
+    async fn a_bare_release_re_primes_the_controller_disarmed_where_it_rests() {
+        let mut rig = edge_detecting_rig();
+        make_controlling(&mut rig).await;
+        // Where an edge crossing leaves it; detection is idle meanwhile.
+        let resting = CursorPoint { x: 1919, y: 540 };
+        rig.display.set_cursor(resting);
+
+        rig.events
+            .send(frame(
+                MessageType::ControlRelease,
+                ControlRelease { entry: None }.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_notice(&mut rig).await,
+            ControlNotice::ControlEnded(crate::control::ControlEndReason::Revoked)
+        );
+        generation_at(&mut rig, EdgeMode::Leaving).await;
+        edge_polls(4).await;
+        assert_eq!(rig.display.cursor_position().unwrap(), resting);
+
+        // Jitter, up to the margin itself.
+        let margin = i32::try_from(REARM_MARGIN).unwrap();
+        for inset in [2, 10, margin] {
+            rig.display.set_cursor(CursorPoint {
+                x: resting.x - inset,
+                ..resting
+            });
+            edge_polls(4).await;
+            rig.display.set_cursor(resting);
+            edge_polls(4).await;
+        }
+        assert!(
+            timeout(Duration::from_millis(200), rig.commands.recv())
+                .await
+                .is_err(),
+            "jitter at the seam crossed back"
+        );
+
+        rig.display.set_cursor(CursorPoint {
+            x: resting.x - margin - 1,
+            ..resting
+        });
+        edge_polls(4).await;
+        rig.display.set_cursor(resting);
+        let SessionCommand::SendFrame { message_type, .. } = next_command(&mut rig).await else {
+            panic!("expected a deliberate crossing to request control");
+        };
+        assert_eq!(message_type, MessageType::ControlRequest.wire());
+    }
+
+    /// feature/195: a console display turning off gives a controlling peer up
+    /// through the driver, as its own notice.
+    #[tokio::test]
+    async fn a_display_turning_off_releases_the_controlling_peer() {
+        let mut rig = rig();
+        // A peer takes control of this machine.
+        // A paired peer holds both input kinds (ADR 0021), published
+        // before the session as the application does.
+        rig.events
+            .send(InputControlEvent::InputGrant {
+                session: SESSION,
+                grant: crate::control::InputGrant::FULL,
+            })
+            .await
+            .unwrap();
+        rig.events
+            .send(InputControlEvent::SessionEstablished { session: SESSION })
+            .await
+            .unwrap();
+        rig.events
+            .send(frame(
+                MessageType::ControlRequest,
+                ControlRequest {
+                    request_id: 1,
+                    entry: None,
+                }
+                .encode_payload()
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let _grant = next_command(&mut rig).await;
+        assert_eq!(next_notice(&mut rig).await, ControlNotice::PeerTookControl);
+
+        rig.events
+            .send(InputControlEvent::DisplayOff)
+            .await
+            .unwrap();
+
+        let SessionCommand::SendFrame { message_type, .. } = next_command(&mut rig).await else {
+            panic!("expected a ControlRelease after the display turned off");
+        };
+        assert_eq!(message_type, MessageType::ControlRelease.wire());
+        assert_eq!(
+            next_notice(&mut rig).await,
+            ControlNotice::PeerControlLostToDisplayOff
         );
     }
 
