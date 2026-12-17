@@ -65,6 +65,8 @@ pub mod monitor_identity;
 // not Windows-gated for `edid`'s reason: the keyboard hook's Win+L decision
 // is unit-tested on every CI OS, though only the Windows hook calls it.
 pub mod reserved_chord;
+#[cfg(windows)]
+pub mod routed_input;
 
 #[cfg(windows)]
 pub mod power;
@@ -121,6 +123,8 @@ pub use input::WindowsInputInjector;
 pub use link::WindowsLinkStateProbe;
 #[cfg(windows)]
 pub use power::WindowsResumeSource;
+#[cfg(windows)]
+pub use routed_input::RoutedInputInjector;
 #[cfg(windows)]
 pub use secure_storage::DpapiSecureStorage;
 #[cfg(windows)]

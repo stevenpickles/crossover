@@ -342,7 +342,9 @@ pub fn open_input() -> anyhow::Result<(
     use anyhow::Context;
     let capture =
         crossover_platform_windows::WindowsInputCapture::new().context("starting input capture")?;
-    let injector = crossover_platform_windows::WindowsInputInjector::new();
+    // Through the SYSTEM injector where it serves the desktop with input
+    // (ADR 0024), and SendInput everywhere else.
+    let injector = crossover_platform_windows::RoutedInputInjector::new();
     Ok((std::sync::Arc::new(capture), std::sync::Arc::new(injector)))
 }
 
