@@ -29,24 +29,31 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use crossover_desktop_pipe::Desktop;
 use crossover_platform::CursorPoint;
+
+use crate::machine_switches::{MAX_DESCRIPTOR_BYTES, Trustee, parse_descriptor};
 use windows::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, IsValidSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY, TokenLogonSid,
+    GetKernelObjectSecurity, GetTokenInformation, IsValidSid, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY,
+    TokenLogonSid,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
 };
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
@@ -56,8 +63,9 @@ use windows::Win32::System::StationsAndDesktops::{
     OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    CreateEventW, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows::core::{PCWSTR, PWSTR};
@@ -392,47 +400,275 @@ impl PipeServer {
         let _ = unsafe { CancelIoEx(raw(&self.handle), None) };
     }
 
-    /// Run one overlapped operation to completion on this thread.
     fn overlapped(
         &self,
         start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
     ) -> io::Result<u32> {
-        // SAFETY: CreateEventW has no preconditions; a manual-reset,
-        // initially unsignalled, unnamed event owned here alone.
-        let event = owned(unsafe { CreateEventW(None, true, false, None) }?);
-        let mut overlapped = OVERLAPPED {
-            hEvent: raw(&event),
-            ..Default::default()
-        };
-        match start(&raw mut overlapped) {
-            Ok(()) => {}
-            Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {}
-            Err(error) => return Err(io_from(&error)),
+        run_overlapped(&self.handle, start)
+    }
+}
+
+/// Why the worker would not use a pipe it found.
+#[derive(Debug)]
+pub enum ServerRefused {
+    /// The pipe's owner is not SYSTEM or Administrators: something other
+    /// than the service's injector created it.
+    Owner,
+    /// The process serving the pipe is not the injector installed beside
+    /// this worker.
+    Image {
+        /// The serving process's image, as Windows reports it.
+        found: std::path::PathBuf,
+    },
+    /// The checks themselves failed, which refuses as well.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for ServerRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owner => write!(f, "the pipe is not owned by SYSTEM or Administrators"),
+            Self::Image { found } => {
+                write!(
+                    f,
+                    "the pipe is served by {}, not the injector",
+                    found.display()
+                )
+            }
+            Self::Io(error) => write!(f, "checking the pipe's server failed: {error}"),
         }
-        let mut transferred = 0u32;
-        // SAFETY: `overlapped` is the structure the operation was started
-        // with and lives until this wait returns; waiting (bWait = true)
-        // means the kernel is done with it before it goes out of scope.
-        match unsafe {
-            GetOverlappedResult(
-                raw(&self.handle),
-                &raw const overlapped,
-                &raw mut transferred,
-                true,
+    }
+}
+
+/// The input pipe, worker side.
+#[derive(Debug)]
+pub struct PipeClient {
+    handle: OwnedHandle,
+}
+
+impl PipeClient {
+    /// Connect to this session's injector, if one is serving. `Ok(None)`
+    /// when no injector is listening, which is the normal state with every
+    /// route off.
+    ///
+    /// The connection asks for identification-level impersonation only, so
+    /// whatever serves the pipe can learn who the worker is but never act
+    /// as it.
+    ///
+    /// # Errors
+    ///
+    /// If the pipe exists but cannot be opened.
+    pub fn connect(session_id: u32) -> io::Result<Option<Self>> {
+        Self::connect_named(&pipe_name(session_id))
+    }
+
+    fn connect_named(name: &str) -> io::Result<Option<Self>> {
+        let name = wide_nul(name);
+        // SAFETY: the name is NUL-terminated and outlives the call.
+        let opened = unsafe {
+            CreateFileW(
+                PCWSTR(name.as_ptr()),
+                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                None,
             )
-        } {
-            Ok(()) => Ok(transferred),
-            Err(error) => {
-                let error = io_from(&error);
-                // ERROR_OPERATION_ABORTED: cancelled by `cancel`.
-                if error.raw_os_error() == Some(995) {
-                    Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "pipe operation cancelled",
-                    ))
-                } else {
-                    Err(error)
-                }
+        };
+        match opened {
+            Ok(handle) => Ok(Some(Self {
+                handle: owned(handle),
+            })),
+            Err(error)
+                if error.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                    || error.code() == ERROR_PIPE_BUSY.to_hresult() =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(io_from(&error)),
+        }
+    }
+
+    /// Check that the pipe is the real injector's before sending it input:
+    /// owned by SYSTEM or Administrators, and served by `expected_image`.
+    /// A process running as the user could create a pipe of the same name
+    /// when no injector is running; it fails the owner check, and anything
+    /// else fails the image check.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerRefused`] says which check failed.
+    pub fn verify_server(&self, expected_image: &std::path::Path) -> Result<(), ServerRefused> {
+        let owner = kernel_object_owner(&self.handle).map_err(ServerRefused::Io)?;
+        if !matches!(owner, Trustee::System | Trustee::Administrators) {
+            return Err(ServerRefused::Owner);
+        }
+        let mut server = 0u32;
+        // SAFETY: the pipe handle is live and connected; `server` is a local.
+        unsafe { GetNamedPipeServerProcessId(raw(&self.handle), &raw mut server) }
+            .map_err(|error| ServerRefused::Io(io_from(&error)))?;
+        let found = process_image(server).map_err(ServerRefused::Io)?;
+        if same_path(&found, expected_image) {
+            Ok(())
+        } else {
+            Err(ServerRefused::Image { found })
+        }
+    }
+
+    /// Read up to `buf.len()` bytes. `Ok(0)` when the injector closed the
+    /// pipe.
+    ///
+    /// # Errors
+    ///
+    /// If the read fails; [`io::ErrorKind::Interrupted`] if cancelled.
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = buf.len();
+        let result = run_overlapped(&self.handle, |overlapped| {
+            // SAFETY: `buf` outlives the operation, which `run_overlapped`
+            // waits for before returning.
+            unsafe { ReadFile(raw(&self.handle), Some(buf), None, Some(overlapped)) }
+        });
+        match result {
+            Ok(read) => Ok(usize::try_from(read).unwrap_or(len).min(len)),
+            Err(error) if error.raw_os_error() == Some(win32_code(ERROR_BROKEN_PIPE.0)) => Ok(0),
+            Err(error) if error.raw_os_error() == Some(win32_code(ERROR_MORE_DATA.0)) => Ok(len),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Write all of `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// If the write fails or the injector has gone.
+    pub fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let chunk = bytes;
+            let written = run_overlapped(&self.handle, |overlapped| {
+                // SAFETY: `chunk` outlives the operation, which
+                // `run_overlapped` waits for before returning.
+                unsafe { WriteFile(raw(&self.handle), Some(chunk), None, Some(overlapped)) }
+            })?;
+            let written = usize::try_from(written).unwrap_or(0);
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "pipe accepted nothing",
+                ));
+            }
+            bytes = &bytes[written.min(bytes.len())..];
+        }
+        Ok(())
+    }
+
+    /// Cancel every pending operation on the pipe, from any thread.
+    pub fn cancel(&self) {
+        // SAFETY: the pipe handle is live; None cancels all its I/O.
+        let _ = unsafe { CancelIoEx(raw(&self.handle), None) };
+    }
+}
+
+/// The owner of a kernel object, read into an owned buffer and parsed by
+/// the same pure parser the switches file uses.
+fn kernel_object_owner(handle: &OwnedHandle) -> io::Result<Trustee> {
+    let information = OWNER_SECURITY_INFORMATION.0;
+    let mut needed = 0u32;
+    // SAFETY: a size query with no buffer: Windows writes only `needed`.
+    let _ = unsafe { GetKernelObjectSecurity(raw(handle), information, None, 0, &raw mut needed) };
+    let len = usize::try_from(needed).unwrap_or(usize::MAX);
+    if len == 0 || len > MAX_DESCRIPTOR_BYTES {
+        return Err(io::Error::other(
+            "the pipe's security descriptor is unreadable",
+        ));
+    }
+    let mut buffer = vec![0u8; len];
+    // SAFETY: `buffer` is `needed` bytes long and outlives the call.
+    unsafe {
+        GetKernelObjectSecurity(
+            raw(handle),
+            information,
+            Some(PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast())),
+            needed,
+            &raw mut needed,
+        )
+    }
+    .map_err(|error| io_from(&error))?;
+    parse_descriptor(&buffer)
+        .map(|(owner, _)| owner)
+        .map_err(|_| io::Error::other("the pipe's security descriptor is malformed"))
+}
+
+/// The full Win32 path of process `pid`'s image.
+fn process_image(pid: u32) -> io::Result<std::path::PathBuf> {
+    // SAFETY: OpenProcess has no preconditions; the handle is owned below.
+    let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?);
+    let mut buffer = vec![0u16; 32_768];
+    let mut len = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+    // SAFETY: `buffer` holds `len` UTF-16 units; Windows writes at most that
+    // many and sets `len` to the count written.
+    unsafe {
+        QueryFullProcessImageNameW(
+            raw(&process),
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &raw mut len,
+        )
+    }?;
+    let len = usize::try_from(len).unwrap_or(0).min(buffer.len());
+    Ok(std::path::PathBuf::from(
+        <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&buffer[..len]),
+    ))
+}
+
+/// Whether two Win32 paths name the same file, compared as Windows
+/// compares names: case-insensitively.
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+}
+
+/// Run one overlapped operation on `handle` to completion on this thread.
+fn run_overlapped(
+    handle: &OwnedHandle,
+    start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
+) -> io::Result<u32> {
+    // SAFETY: CreateEventW has no preconditions; a manual-reset,
+    // initially unsignalled, unnamed event owned here alone.
+    let event = owned(unsafe { CreateEventW(None, true, false, None) }?);
+    let mut overlapped = OVERLAPPED {
+        hEvent: raw(&event),
+        ..Default::default()
+    };
+    match start(&raw mut overlapped) {
+        Ok(()) => {}
+        Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {}
+        Err(error) => return Err(io_from(&error)),
+    }
+    let mut transferred = 0u32;
+    // SAFETY: `overlapped` is the structure the operation was started
+    // with and lives until this wait returns; waiting (bWait = true)
+    // means the kernel is done with it before it goes out of scope.
+    match unsafe {
+        GetOverlappedResult(
+            raw(handle),
+            &raw const overlapped,
+            &raw mut transferred,
+            true,
+        )
+    } {
+        Ok(()) => Ok(transferred),
+        Err(error) => {
+            let error = io_from(&error);
+            // ERROR_OPERATION_ABORTED: cancelled by `cancel`.
+            if error.raw_os_error() == Some(995) {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "pipe operation cancelled",
+                ))
+            } else {
+                Err(error)
             }
         }
     }
@@ -631,8 +867,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        InputDesktop, PipeServer, WorkerProcess, current_session_id, desktop_kind, pipe_sddl,
-        session_lock_state,
+        InputDesktop, PipeClient, PipeServer, ServerRefused, WorkerProcess, current_session_id,
+        desktop_kind, pipe_sddl, session_lock_state,
     };
     use crossover_desktop_pipe::Desktop;
 
@@ -746,6 +982,88 @@ mod tests {
         // The client has gone: a read sees the close.
         assert_eq!(server.read(&mut buf).expect("closed"), 0);
         server.disconnect();
+    }
+
+    #[test]
+    fn with_no_injector_serving_there_is_nothing_to_connect_to() {
+        assert!(
+            PipeClient::connect(u32::MAX - 7)
+                .expect("connect")
+                .is_none()
+        );
+    }
+
+    /// A pipe this test process serves is what a squatter's would be: not
+    /// owned by SYSTEM or Administrators when the test runs unelevated, and
+    /// never served by the injector's image. The worker refuses it either
+    /// way, and the pipe still carries bytes both ways.
+    #[test]
+    fn a_pipe_not_served_by_the_injector_is_refused() {
+        let me = WorkerProcess::open(std::process::id()).expect("open self");
+        let Ok(sid) = me.logon_sid() else {
+            return;
+        };
+        let name = format!(
+            r"\\.\pipe\crossover-desktop-input-client-test-{}",
+            std::process::id()
+        );
+        let server = Arc::new(PipeServer::create(&name, &sid).expect("create"));
+        let accepting = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || {
+                let me = WorkerProcess::open(std::process::id()).expect("open self");
+                assert!(server.accept(&me).expect("accept"));
+                server.write_all(b"ok").expect("write");
+                server
+            })
+        };
+        let client = PipeClient::connect_named(&name)
+            .expect("connect")
+            .expect("a server is listening");
+
+        let injector =
+            std::path::Path::new(r"C:\Program Files\Crossover\crossover-desktop-input.exe");
+        match client.verify_server(injector) {
+            Err(ServerRefused::Owner) => {}
+            Err(ServerRefused::Image { found }) => {
+                // Elevated: the owner is Administrators, so the image check
+                // is what refuses; the server it found is this test.
+                let me = std::env::current_exe().expect("current exe");
+                assert!(super::same_path(&found, &me), "found {}", found.display());
+                assert!(client.verify_server(&me).is_ok());
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        let server = accepting.join().expect("server");
+        let mut buf = [0u8; 2];
+        let mut got = 0;
+        while got < 2 {
+            let read = client.read(&mut buf[got..]).expect("read");
+            assert!(read > 0);
+            got += read;
+        }
+        assert_eq!(&buf, b"ok");
+        client.write_all(b"hi").expect("write");
+        let mut back = [0u8; 2];
+        let mut got = 0;
+        while got < 2 {
+            got += server.read(&mut back[got..]).expect("read");
+        }
+        assert_eq!(&back, b"hi");
+    }
+
+    #[test]
+    fn paths_compare_as_windows_compares_names() {
+        use std::path::Path;
+        assert!(super::same_path(
+            Path::new(r"C:\Program Files\Crossover\crossover-desktop-input.exe"),
+            Path::new(r"c:\program files\crossover\CROSSOVER-DESKTOP-INPUT.EXE"),
+        ));
+        assert!(!super::same_path(
+            Path::new(r"C:\Program Files\Crossover\crossover-desktop-input.exe"),
+            Path::new(r"C:\Users\x\crossover-desktop-input.exe"),
+        ));
     }
 
     /// A client in the same logon session (so the DACL admits it) that is
