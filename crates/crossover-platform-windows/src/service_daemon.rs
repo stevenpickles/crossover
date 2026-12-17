@@ -399,7 +399,7 @@ fn reap_worker(child: &mut Option<Handle>, supervisor: &mut WorkerSupervisor, no
         return false;
     };
     *child = None;
-    let exit = WorkerExit::from_code(code);
+    let exit = supervisor.classify_exit(code, now_ms);
     let exit_code_hex = format!("{code:#010x}");
     // `crashed` stays in the record for the log readers that key on
     // it, now true only for an actual crash; `exit` says which of
@@ -970,10 +970,10 @@ impl Drop for EnvBlock {
 #[cfg(test)]
 mod tests {
     use super::{
-        InjectorLaunch, MAX_PENDING_SESSION_EVENTS, Pending, Routes, StopControl,
-        injector_arguments, session_event, wants_linked_token,
+        InjectorLaunch, MAX_PENDING_SESSION_EVENTS, Pending, Routes, STOP_WAIT_HINT_MS,
+        StopControl, TERMINATE_WAIT_MS, injector_arguments, session_event, wants_linked_token,
     };
-    use crate::worker_supervisor::SessionEvent;
+    use crate::worker_supervisor::{SessionEvent, WorkerSupervisorConfig};
     use windows::Win32::Security::{
         TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited,
     };
@@ -993,6 +993,14 @@ mod tests {
         );
         assert_eq!(session_event(WTS_CONSOLE_CONNECT, 3), None);
         assert_eq!(session_event(WTS_SESSION_LOCK, 3), None);
+    }
+
+    /// A worker that will not exit by itself (one waiting out a logoff) is
+    /// terminated, and the whole stop fits the hint given to the SCM.
+    #[test]
+    fn the_longest_worker_stop_fits_the_stop_wait_hint() {
+        let grace = WorkerSupervisorConfig::default().session_end_exit_grace_ms;
+        assert!(grace + u64::from(TERMINATE_WAIT_MS) < u64::from(STOP_WAIT_HINT_MS));
     }
 
     #[test]
