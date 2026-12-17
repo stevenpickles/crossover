@@ -67,10 +67,19 @@ crossover/
                                     #   edge.
         crossover/                  # the binary: CLI, config, wiring, worker
         crossover-svc/              # the service daemon (ADR 0011): a minimal
-                                    #   Windows LocalSystem launcher. Depends
+                                    #   Windows LocalSystem launcher of the
+                                    #   worker and, when a machine switch is
+                                    #   on, the input injector. Depends
                                     #   ONLY on crossover-platform-windows —
                                     #   never on core/protocol/security — so the
                                     #   privileged process links no network code.
+        crossover-desktop-input/    # the SYSTEM input injector (ADR 0024): fed
+                                    #   by the worker over one pipe, it injects
+                                    #   where the worker cannot (VM consoles,
+                                    #   the sign-in screen, UAC prompts). Held
+                                    #   to crossover-svc's rule — platform
+                                    #   crates and the pipe codec only — and a
+                                    #   test checks the resolved graph.
         crossover-layout/           # the display layout editor (ADR 0019): an
                                     #   egui/eframe window the user opens on
                                     #   demand. Depends on the GUI stack and
@@ -95,6 +104,9 @@ crossover/
                                     #   plus (behind the non-default `config`
                                     #   feature) the [layout] config writer and
                                     #   the worker→editor state-file schema
+        crossover-desktop-pipe/     # the worker↔SYSTEM-injector pipe codec
+                                    #   (ADR 0024): fixed, bounded messages,
+                                    #   NO dependencies at all, pure Rust
     tools/
         test-peer/                  # headless scriptable peer (see TESTING.md)
     tests/                          # cross-crate integration tests
@@ -1136,7 +1148,10 @@ ADR 0011) installs its own subscriber the same way in
 `apps/crossover-svc/src/logging.rs`, but to a different file location —
 `%ProgramData%\Crossover\logs` rather than `~/.crossover/logs` — because it
 runs as `LocalSystem`, not the console user, so `~` there is the SYSTEM
-profile (ADR 0011 addendum, 2026-08-19). Conventions:
+profile (ADR 0011 addendum, 2026-08-19). The SYSTEM input injector
+(`crossover-desktop-input`, ADR 0024) logs beside it, under the
+`crossover-desktop-input` prefix, for the same reason; it never logs a key
+usage, because on the sign-in screen that would be a password. Conventions:
 
 - **Metadata only.** Clipboard contents and private key material never
   appear in logs at any level (FR-7.4). Clipboard transactions log

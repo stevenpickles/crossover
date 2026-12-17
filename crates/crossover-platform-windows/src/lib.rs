@@ -17,6 +17,13 @@ pub mod clipboard;
 pub mod cursor;
 #[cfg(windows)]
 pub mod display;
+// The SYSTEM input injector's pipe, worker handle, and input-desktop
+// primitives (ADR 0024).
+#[cfg(windows)]
+pub mod desktop_input;
+// Conversions between the platform's input events and the desktop pipe's
+// (ADR 0024): pure and deliberately not Windows-gated, for `edid`'s reason.
+pub mod desktop_events;
 // Pure DIB header arithmetic, deliberately not Windows-gated so the fuzz
 // harness can build it on Linux: the one image computation that
 // peer-originated bytes reach (ADR 0016's 2026-09-28 amendment).
@@ -30,12 +37,22 @@ pub mod edid;
 pub mod file_blob;
 #[cfg(windows)]
 pub mod image_convert;
+// Pure injector supervision (ADR 0024), not Windows-gated, like
+// `worker_supervisor`.
+pub mod injector_supervisor;
 #[cfg(windows)]
 pub mod input;
 #[cfg(windows)]
 pub mod keymap;
 #[cfg(windows)]
 pub mod link;
+// The SYSTEM injector's machine switches (ADR 0024): the file format, the
+// route rule, and the trust rule are pure and deliberately not
+// Windows-gated, for `edid`'s reason; reading and writing the file is the
+// Windows-only half beside it.
+pub mod machine_switches;
+#[cfg(windows)]
+pub mod machine_switches_file;
 // Pure monitor-identity canonicalisation and its cache (ADR 0018),
 // deliberately not Windows-gated for `edid`'s reason: the string-in /
 // id-out half and the refresh rules are tested on every CI OS, though only

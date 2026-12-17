@@ -1,14 +1,16 @@
 //! The Windows service daemon: the privileged Win32 that `crossover-svc` runs
 //! as a `LocalSystem` service (ADR 0011). It launches and supervises the worker
-//! (`crossover.exe run`) inside the active user's console session.
+//! (`crossover.exe run`) inside the active user's console session, and, when
+//! a machine switch is on, the SYSTEM input injector beside it (ADR 0024).
 //!
-//! Decision-making lives in the pure [`WorkerSupervisor`]; this module is only
+//! Decision-making lives in the pure [`WorkerSupervisor`] and
+//! [`InjectorSupervisor`]; this module is only
 //! the glue — the SCM control dispatcher and handler, the
 //! WTS/token/`CreateProcessAsUser` launcher, and the event loop that turns OS
 //! events into supervisor calls and executes the actions it returns.
 //!
-//! Security invariant (ADR 0011): the daemon's only inputs are OS session state
-//! and its child's exit code. It never touches the network, clipboard, or peer
+//! Security invariant (ADR 0011): the daemon's only inputs are OS session state,
+//! its children's exit codes, and its own machine-scoped switches file. It never touches the network, clipboard, or peer
 //! data — and `crossover-svc` links no code that could.
 //!
 //! Untestable in CI (it needs `LocalSystem` privilege and a real logon session),
@@ -24,9 +26,9 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ALL_ACCESS,
-    TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TokenElevationType, TokenElevationTypeLimited,
-    TokenLinkedToken, TokenPrimary,
+    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, SetTokenInformation,
+    TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN,
+    TokenElevationType, TokenElevationTypeLimited, TokenLinkedToken, TokenPrimary, TokenSessionId,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::RemoteDesktop::{
@@ -41,13 +43,18 @@ use windows::Win32::System::Services::{
     StartServiceCtrlDispatcherW,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetExitCodeProcess,
-    INFINITE, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess,
+    GetExitCodeProcess, INFINITE, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW,
+    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{WTS_SESSION_LOGOFF, WTS_SESSION_LOGON};
 use windows::core::{PCWSTR, PWSTR, w};
 
+use crate::injector_supervisor::{
+    InjectorAction, InjectorExit, InjectorLaunch, InjectorSupervisor, InjectorSupervisorConfig,
+};
+use crate::machine_switches::{MachineSwitches, Routes};
+use crate::machine_switches_file;
 use crate::worker_supervisor::{
     SessionEvent, StopReason, WorkerAction, WorkerExit, WorkerSupervisor, WorkerSupervisorConfig,
 };
@@ -289,6 +296,7 @@ fn supervise() {
     let start = Instant::now();
     let now_ms = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut child: Option<Handle> = None;
+    let mut injector = Injector::new();
 
     tracing::info!(path = %worker_exe.display(), "supervision loop starting");
     supervisor.note_active_session(probe_active_session());
@@ -298,9 +306,14 @@ fn supervise() {
         loop {
             match supervisor.poll(now_ms()) {
                 WorkerAction::Launch(session) => match launch_worker(&worker_exe, session) {
-                    Ok(handle) => {
-                        tracing::info!(session, "launched worker in user session");
-                        child = Some(handle);
+                    Ok(launched) => {
+                        tracing::info!(
+                            session,
+                            pid = launched.pid,
+                            "launched worker in user session"
+                        );
+                        injector.worker_started(session, &launched);
+                        child = Some(launched.process);
                     }
                     Err(error) => {
                         tracing::warn!(%error, session, "failed to launch worker");
@@ -315,22 +328,31 @@ fn supervise() {
                         log_stopped_worker(reason, code);
                     }
                     supervisor.note_worker_exited(WorkerExit::Clean, now_ms());
+                    injector.supervisor.note_worker_stopped();
                 }
                 WorkerAction::Idle => break,
                 WorkerAction::Stopped => {
+                    injector.supervisor.note_worker_stopped();
+                    injector.drive(now_ms());
                     tracing::info!("supervision loop stopped");
                     return;
                 }
             }
         }
+        injector.drive(now_ms());
 
-        let timeout_ms = supervisor
-            .wake_deadline()
-            .map(|deadline| deadline.saturating_sub(now_ms()));
+        let timeout_ms = [
+            supervisor.wake_deadline(),
+            injector.supervisor.wake_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|deadline| deadline.saturating_sub(now_ms()));
         if let Some(delay_ms) = timeout_ms {
             tracing::debug!(delay_ms, "waiting for backoff before next relaunch attempt");
         }
-        wait_for_event(child.as_ref(), timeout_ms);
+        wait_for_event(&[child.as_ref(), injector.process.as_ref()], timeout_ms);
 
         // Process controls the handler recorded.
         let (stop, session_changed, session_events) = {
@@ -363,19 +385,114 @@ fn supervise() {
             supervisor.note_active_session(session);
         }
 
-        // Reap the child if it exited.
-        let exit_code = child.as_ref().and_then(child_exit_code);
-        if let Some(code) = exit_code {
-            child = None;
-            let exit = WorkerExit::from_code(code);
-            let exit_code_hex = format!("{code:#010x}");
-            // `crashed` stays in the record for the log readers that key on
-            // it, now true only for an actual crash; `exit` says which of
-            // the three it was.
-            let crashed = exit == WorkerExit::Crashed;
-            tracing::info!(exit_code = code, %exit_code_hex, ?exit, crashed, "worker exited");
-            supervisor.note_worker_exited(exit, now_ms());
+        if reap_worker(&mut child, &mut supervisor, now_ms()) {
+            injector.supervisor.note_worker_stopped();
         }
+        injector.reap(now_ms());
+    }
+}
+
+/// Reap the worker if it exited, telling the supervisor how it ended.
+/// Returns whether it had.
+fn reap_worker(child: &mut Option<Handle>, supervisor: &mut WorkerSupervisor, now_ms: u64) -> bool {
+    let Some(code) = child.as_ref().and_then(child_exit_code) else {
+        return false;
+    };
+    *child = None;
+    let exit = WorkerExit::from_code(code);
+    let exit_code_hex = format!("{code:#010x}");
+    // `crashed` stays in the record for the log readers that key on
+    // it, now true only for an actual crash; `exit` says which of
+    // the three it was.
+    let crashed = exit == WorkerExit::Crashed;
+    tracing::info!(exit_code = code, %exit_code_hex, ?exit, crashed, "worker exited");
+    supervisor.note_worker_exited(exit, now_ms);
+    true
+}
+
+/// The input injector child (ADR 0024): its supervisor, its process, and
+/// its executable, if installed.
+struct Injector {
+    supervisor: InjectorSupervisor,
+    process: Option<Handle>,
+    exe: Option<PathBuf>,
+}
+
+impl Injector {
+    fn new() -> Self {
+        Self {
+            supervisor: InjectorSupervisor::new(InjectorSupervisorConfig::default()),
+            process: None,
+            exe: injector_exe_path(),
+        }
+    }
+
+    /// A worker was launched: decide its routes, which are all off when the
+    /// injector is not installed.
+    fn worker_started(&mut self, session: u32, worker: &LaunchedWorker) {
+        let routes = if self.exe.is_some() {
+            injector_routes(worker.high_integrity)
+        } else {
+            Routes::default()
+        };
+        self.supervisor
+            .note_worker_started(session, worker.pid, routes);
+    }
+
+    /// Carry out every injector action that is ready.
+    fn drive(&mut self, now_ms: u64) {
+        loop {
+            match self.supervisor.poll(now_ms) {
+                InjectorAction::Launch(launch) => {
+                    // Routes are on only when the executable was found.
+                    let Some(exe) = self.exe.as_deref() else {
+                        self.supervisor.note_worker_stopped();
+                        continue;
+                    };
+                    match launch_injector(exe, launch) {
+                        Ok(handle) => {
+                            tracing::info!(
+                                session = launch.session,
+                                worker_pid = launch.worker_pid,
+                                routes = %launch.routes.to_arg(),
+                                "launched the input injector"
+                            );
+                            self.process = Some(handle);
+                            self.supervisor.note_launched(now_ms);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "failed to launch the input injector");
+                            self.supervisor.note_launch_failed(now_ms);
+                        }
+                    }
+                }
+                InjectorAction::Stop => {
+                    let grace_ms = self.supervisor.stop_grace_ms();
+                    let code = self
+                        .process
+                        .take()
+                        .and_then(|handle| stop_child(&handle, grace_ms));
+                    tracing::info!(exit_code = ?code, "stopped the input injector");
+                    self.supervisor.note_injector_exited(
+                        code.map_or(InjectorExit::Ended, InjectorExit::from_code),
+                        now_ms,
+                    );
+                }
+                InjectorAction::Idle => return,
+            }
+        }
+    }
+
+    /// Reap the injector if it exited by itself.
+    fn reap(&mut self, now_ms: u64) {
+        let Some(code) = self.process.as_ref().and_then(child_exit_code) else {
+            return;
+        };
+        self.process = None;
+        let exit = InjectorExit::from_code(code);
+        let exit_code_hex = format!("{code:#010x}");
+        tracing::info!(exit_code = code, %exit_code_hex, ?exit, "input injector exited");
+        self.supervisor.note_injector_exited(exit, now_ms);
     }
 }
 
@@ -384,6 +501,133 @@ fn supervise() {
 fn worker_exe_path() -> Option<PathBuf> {
     let service_exe = std::env::current_exe().ok()?;
     Some(service_exe.parent()?.join("crossover.exe"))
+}
+
+/// `crossover-desktop-input.exe` beside the service binary, if it is
+/// installed. Without it no injector is launched and every route stays off.
+fn injector_exe_path() -> Option<PathBuf> {
+    let path = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .join("crossover-desktop-input.exe");
+    if path.is_file() {
+        Some(path)
+    } else {
+        tracing::info!("the input injector is not installed; its routes stay off");
+        None
+    }
+}
+
+/// The routes a worker may use, from the machine switches and whether the
+/// worker runs at high integrity (ADR 0024). An unreadable or untrusted
+/// switches file reads as every switch off.
+fn injector_routes(worker_high_integrity: bool) -> Routes {
+    let switches = machine_switches_file::default_path()
+        .and_then(|path| machine_switches_file::read(&path))
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "machine switches unreadable; every route is off");
+            MachineSwitches::default()
+        });
+    let routes = switches.routes(worker_high_integrity);
+    tracing::info!(
+        routes = %routes.to_arg(),
+        worker_high_integrity,
+        "input injector routes for this worker"
+    );
+    routes
+}
+
+/// Launch the injector as SYSTEM in the worker's session, on its interactive
+/// desktop, serving the worker `launch` names (ADR 0024).
+fn launch_injector(injector_exe: &Path, launch: InjectorLaunch) -> windows::core::Result<Handle> {
+    let session = launch.session;
+    let mut own_token = HANDLE::default();
+    // SAFETY: the pseudo-handle needs no closing; `own_token` is a valid
+    // out-pointer to a token we then own.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &raw mut own_token) }?;
+    let own_token = Handle(own_token);
+
+    let mut primary_token = HANDLE::default();
+    // SAFETY: `own_token` is live with duplicate rights; `primary_token` is a
+    // valid out-pointer to a token we then own.
+    unsafe {
+        DuplicateTokenEx(
+            own_token.0,
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &raw mut primary_token,
+        )
+    }?;
+    let primary_token = Handle(primary_token);
+
+    // SAFETY: `primary_token` is live with all access; the buffer
+    // is a u32 of the stated size. Moving a token to another session needs
+    // SeTcbPrivilege, which LocalSystem holds.
+    unsafe {
+        SetTokenInformation(
+            primary_token.0,
+            TokenSessionId,
+            (&raw const session).cast(),
+            u32::try_from(size_of::<u32>()).unwrap_or(0),
+        )
+    }?;
+
+    let mut command_line = injector_command_line(injector_exe, launch);
+    let mut desktop = wide(r"winsta0\default");
+    let startup = STARTUPINFOW {
+        cb: u32::try_from(size_of::<STARTUPINFOW>()).unwrap_or(0),
+        lpDesktop: PWSTR(desktop.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+
+    // SAFETY: `primary_token` is a live primary token; `command_line`,
+    // `desktop`, `startup`, and `process` outlive the call. No environment
+    // block: the injector inherits the service's, which is all it reads
+    // (%ProgramData%).
+    unsafe {
+        CreateProcessAsUserW(
+            Some(primary_token.0),
+            PCWSTR::null(),
+            Some(PWSTR(command_line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &raw const startup,
+            &raw mut process,
+        )
+    }?;
+
+    let _thread = Handle(process.hThread);
+    Ok(Handle(process.hProcess))
+}
+
+/// `"C:\...\crossover-desktop-input.exe" --worker-pid N --routes R`,
+/// null-terminated, as a mutable wide buffer.
+fn injector_command_line(injector_exe: &Path, launch: InjectorLaunch) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let quote = u16::from(b'"');
+    let mut line: Vec<u16> = std::iter::once(quote)
+        .chain(injector_exe.as_os_str().encode_wide())
+        .chain(std::iter::once(quote))
+        .collect();
+    line.extend(injector_arguments(launch).encode_utf16());
+    line.push(0);
+    line
+}
+
+/// The injector's arguments after its path, with a leading space.
+fn injector_arguments(launch: InjectorLaunch) -> String {
+    format!(
+        " --worker-pid {} --routes {}",
+        launch.worker_pid,
+        launch.routes.to_arg()
+    )
 }
 
 /// The active console session, if a user is logged on to it. `None` at the
@@ -461,9 +705,17 @@ fn linked_elevated_token(user_token: &Handle) -> Option<Handle> {
     (!linked.LinkedToken.is_invalid()).then(|| Handle(linked.LinkedToken))
 }
 
+/// A worker the service launched.
+struct LaunchedWorker {
+    process: Handle,
+    pid: u32,
+    /// Whether it runs with the user's full (elevated) token (ADR 0012).
+    high_integrity: bool,
+}
+
 /// Launch `crossover.exe run` as the user of `session`, in their session and
-/// desktop, and return the process handle.
-fn launch_worker(worker_exe: &Path, session: u32) -> windows::core::Result<Handle> {
+/// desktop.
+fn launch_worker(worker_exe: &Path, session: u32) -> windows::core::Result<LaunchedWorker> {
     let mut user_token = HANDLE::default();
     // SAFETY: valid out-pointer; on success `user_token` is the session user's
     // token, which we own and free.
@@ -535,7 +787,11 @@ fn launch_worker(worker_exe: &Path, session: u32) -> windows::core::Result<Handl
     // We do not use the primary thread handle; close it. Keep the process
     // handle to wait on and terminate.
     let _thread = Handle(process.hThread);
-    Ok(Handle(process.hProcess))
+    Ok(LaunchedWorker {
+        process: Handle(process.hProcess),
+        pid: process.dwProcessId,
+        high_integrity: elevated.is_some(),
+    })
 }
 
 /// `"C:\...\crossover.exe" run`, null-terminated, as a mutable wide buffer
@@ -597,13 +853,11 @@ fn child_exit_code(child: &Handle) -> Option<u32> {
     (code != STILL_ACTIVE).then_some(code)
 }
 
-/// Block until the wake event fires, the child exits, or the timeout elapses.
-fn wait_for_event(child: Option<&Handle>, timeout_ms: Option<u64>) {
+/// Block until the wake event fires, a child exits, or the timeout elapses.
+fn wait_for_event(children: &[Option<&Handle>], timeout_ms: Option<u64>) {
     let wake = HANDLE(WAKE_EVENT.load(Ordering::SeqCst));
-    let mut handles: Vec<HANDLE> = Vec::with_capacity(2);
-    if let Some(handle) = child {
-        handles.push(handle.0);
-    }
+    let mut handles: Vec<HANDLE> = Vec::with_capacity(children.len() + 1);
+    handles.extend(children.iter().flatten().map(|handle| handle.0));
     handles.push(wake);
     let timeout = timeout_ms.map_or(INFINITE, |ms| u32::try_from(ms).unwrap_or(INFINITE));
     // SAFETY: every handle in the slice is live for the duration of the wait.
@@ -716,7 +970,8 @@ impl Drop for EnvBlock {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_PENDING_SESSION_EVENTS, Pending, StopControl, session_event, wants_linked_token,
+        InjectorLaunch, MAX_PENDING_SESSION_EVENTS, Pending, Routes, StopControl,
+        injector_arguments, session_event, wants_linked_token,
     };
     use crate::worker_supervisor::SessionEvent;
     use windows::Win32::Security::{
@@ -769,5 +1024,23 @@ mod tests {
         assert!(wants_linked_token(TokenElevationTypeLimited));
         assert!(!wants_linked_token(TokenElevationTypeDefault));
         assert!(!wants_linked_token(TokenElevationTypeFull));
+    }
+
+    #[test]
+    fn the_injector_is_told_its_worker_and_routes_in_the_form_it_accepts() {
+        let routes = Routes {
+            user_desktop: true,
+            sign_in_screen: false,
+            elevation_prompt: true,
+        };
+        let arguments = injector_arguments(InjectorLaunch {
+            session: 3,
+            worker_pid: 4242,
+            routes,
+        });
+        let words: Vec<&str> = arguments.split_whitespace().collect();
+        assert_eq!(words[..3], ["--worker-pid", "4242", "--routes"]);
+        assert_eq!(words.len(), 4);
+        assert_eq!(Routes::from_arg(words[3]), Ok(routes));
     }
 }

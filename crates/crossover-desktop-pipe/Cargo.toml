@@ -1,0 +1,24 @@
+[package]
+name = "crossover-desktop-pipe"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# ADR 0024: the codec for the pipe between the user worker and the SYSTEM
+# input injector. It is read by the SYSTEM process from a less-privileged
+# one, so it is held to the smallest possible graph: NO dependencies at all
+# — not even ours. The injector binary links this crate and
+# crossover-platform-windows and nothing else of ours; a reviewer checks
+# that by reading this manifest and `cargo tree`. Nothing is added here
+# without amending the ADR. Pure Rust, no OS APIs, no I/O: it compiles and
+# tests on all three OSes.
+[dependencies]
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true
