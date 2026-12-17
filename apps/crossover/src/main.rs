@@ -14,6 +14,7 @@ mod logging;
 mod logoff_wait;
 mod paths;
 mod storage;
+mod switches;
 mod topology_state;
 mod topology_sync;
 
@@ -94,11 +95,62 @@ enum Command {
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum ServiceAction {
     /// Install and register the background service (requires Administrator).
-    Install,
+    Install {
+        /// Also turn on a machine switch for the SYSTEM input injector
+        /// (ADR 0024); repeat for more than one. See `crossover service
+        /// enable --help` for what each confers.
+        #[arg(long = "enable", value_enum, value_name = "SWITCH")]
+        enable: Vec<SwitchArg>,
+    },
     /// Stop and remove the background service (requires Administrator).
     Uninstall,
     /// Report whether the background service is installed and running.
     Status,
+    /// Show the machine switches for the SYSTEM input injector (ADR 0024).
+    Switches,
+    /// Turn on a machine switch for the SYSTEM input injector (requires
+    /// Administrator; ADR 0024).
+    Enable {
+        /// The switch to turn on.
+        #[arg(value_enum)]
+        switch: SwitchArg,
+    },
+    /// Turn off a machine switch for the SYSTEM input injector (requires
+    /// Administrator; ADR 0024).
+    Disable {
+        /// The switch to turn off.
+        #[arg(value_enum)]
+        switch: SwitchArg,
+    },
+}
+
+/// A machine switch, as the command line names it (ADR 0024).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum SwitchArg {
+    /// Deliver a peer's input on your desktop through the SYSTEM injector,
+    /// so it reaches windows Crossover cannot otherwise reach, such as a
+    /// focused virtual machine console.
+    UserDesktop,
+    /// Let a peer with the sign-in-screen grant drive the lock and sign-in
+    /// screen.
+    SignInScreen,
+    /// Let a peer with the elevation-prompt grant drive UAC elevation
+    /// prompts.
+    ElevationPrompt,
+    /// Apply user-desktop to standard users' sessions too, letting the peer
+    /// drive elevated windows a standard user cannot.
+    UserDesktopStandardUsers,
+}
+
+impl From<SwitchArg> for crossover_platform_windows::machine_switches::Switch {
+    fn from(arg: SwitchArg) -> Self {
+        match arg {
+            SwitchArg::UserDesktop => Self::UserDesktop,
+            SwitchArg::SignInScreen => Self::SignInScreen,
+            SwitchArg::ElevationPrompt => Self::ElevationPrompt,
+            SwitchArg::UserDesktopStandardUsers => Self::UserDesktopStandardUsers,
+        }
+    }
 }
 
 // A CLI flag struct is naturally a bag of independent bools (clap maps each
@@ -508,9 +560,14 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Service { action } => match action {
-            ServiceAction::Install => commands::service_install(),
+            ServiceAction::Install { enable } => {
+                commands::service_install(&enable.into_iter().map(Into::into).collect::<Vec<_>>())
+            }
             ServiceAction::Uninstall => commands::service_uninstall(),
             ServiceAction::Status => commands::service_status(),
+            ServiceAction::Switches => switches::show(),
+            ServiceAction::Enable { switch } => switches::set(switch.into(), true),
+            ServiceAction::Disable { switch } => switches::set(switch.into(), false),
         },
         Command::Layout => commands::layout(),
     }
@@ -604,7 +661,7 @@ mod tests {
     use clap::Parser;
     use uuid::Uuid;
 
-    use super::{Cli, Command, PeersAction, ServiceAction, config};
+    use super::{Cli, Command, PeersAction, ServiceAction, SwitchArg, config};
 
     // Catches invalid clap derive configurations (conflicting flags,
     // ambiguous subcommands) at test time instead of first invocation.
@@ -826,7 +883,10 @@ mod tests {
     #[test]
     fn service_parses_its_three_subcommands() {
         for (args, expected) in [
-            (["crossover", "service", "install"], ServiceAction::Install),
+            (
+                ["crossover", "service", "install"],
+                ServiceAction::Install { enable: vec![] },
+            ),
             (
                 ["crossover", "service", "uninstall"],
                 ServiceAction::Uninstall,
@@ -841,6 +901,56 @@ mod tests {
         }
         // `service` with no subcommand is a usage error, not a default action.
         assert!(Cli::try_parse_from(["crossover", "service"]).is_err());
+    }
+
+    #[test]
+    fn service_parses_the_machine_switch_subcommands() {
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Command::Service { action } = cli.command else {
+                panic!("expected service command for {args:?}");
+            };
+            action
+        };
+        assert_eq!(
+            parse(&["crossover", "service", "switches"]),
+            ServiceAction::Switches
+        );
+        for (name, switch) in [
+            ("user-desktop", SwitchArg::UserDesktop),
+            ("sign-in-screen", SwitchArg::SignInScreen),
+            ("elevation-prompt", SwitchArg::ElevationPrompt),
+            (
+                "user-desktop-standard-users",
+                SwitchArg::UserDesktopStandardUsers,
+            ),
+        ] {
+            assert_eq!(
+                parse(&["crossover", "service", "enable", name]),
+                ServiceAction::Enable { switch }
+            );
+            assert_eq!(
+                parse(&["crossover", "service", "disable", name]),
+                ServiceAction::Disable { switch }
+            );
+        }
+        assert_eq!(
+            parse(&[
+                "crossover",
+                "service",
+                "install",
+                "--enable",
+                "user-desktop",
+                "--enable",
+                "elevation-prompt",
+            ]),
+            ServiceAction::Install {
+                enable: vec![SwitchArg::UserDesktop, SwitchArg::ElevationPrompt]
+            }
+        );
+        // No default switch, and no switch outside the four.
+        assert!(Cli::try_parse_from(["crossover", "service", "enable"]).is_err());
+        assert!(Cli::try_parse_from(["crossover", "service", "enable", "everything"]).is_err());
     }
 
     #[test]

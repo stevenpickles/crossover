@@ -65,13 +65,37 @@ impl WindowsInputInjector {
     }
 }
 
-impl InputInjector for WindowsInputInjector {
-    fn inject(&self, events: &[InputEvent]) -> Result<(), InputError> {
+impl WindowsInputInjector {
+    /// As [`InputInjector::inject`], but returning how many `INPUT`s Windows
+    /// accepted and how many were sent, so a caller that must report a short
+    /// injection (the SYSTEM injector, ADR 0024) has the counts rather than a
+    /// message.
+    ///
+    /// # Errors
+    ///
+    /// Only if the call itself cannot be made; a short count is `Ok`.
+    ///
+    /// One `SendInput` call for the whole batch: Windows guarantees the
+    /// events are not interleaved with other input, which keeps a press and
+    /// its motion, or a modifier and the key it guards, from being split by
+    /// an unrelated event. A key with no scan-code mapping (ADR 0008)
+    /// produces no INPUT and is skipped, so the built count, not the event
+    /// count, is what `SendInput` must accept.
+    pub fn inject_counted(&self, events: &[InputEvent]) -> Result<(usize, usize), InputError> {
         let inputs: Vec<INPUT> = events.iter().filter_map(build_input).collect();
-        send_inputs(&inputs)
+        Ok((send_raw(&inputs)?, inputs.len()))
     }
 
-    fn release_held(&self, events: &[InputEvent]) -> Result<(), InputError> {
+    /// As [`InputInjector::release_held`], with the counts of
+    /// [`Self::inject_counted`].
+    ///
+    /// # Errors
+    ///
+    /// Only if the call itself cannot be made; a short count is `Ok`.
+    pub fn release_held_counted(
+        &self,
+        events: &[InputEvent],
+    ) -> Result<(usize, usize), InputError> {
         // Releases ending control: a Win the peer was sent and is now let go
         // with nothing since its press would read as a tap and open the
         // Start menu here (ADR 0007, 2026-12-01). The mask key goes in just
@@ -82,10 +106,22 @@ impl InputInjector for WindowsInputInjector {
         if reserved_chord::mask_left_down(mask_down_at, accepted) {
             // Cut short between the mask's press and its release: release it
             // on its own, so the inert key is never left held. Best effort —
-            // the failure below is reported either way.
+            // the failure is reported by the counts either way.
             let _ = send_raw(&[mask_key_input(false)]);
         }
-        check_accepted(accepted, inputs.len())
+        Ok((accepted, inputs.len()))
+    }
+}
+
+impl InputInjector for WindowsInputInjector {
+    fn inject(&self, events: &[InputEvent]) -> Result<(), InputError> {
+        let (accepted, sent) = self.inject_counted(events)?;
+        check_accepted(accepted, sent)
+    }
+
+    fn release_held(&self, events: &[InputEvent]) -> Result<(), InputError> {
+        let (accepted, sent) = self.release_held_counted(events)?;
+        check_accepted(accepted, sent)
     }
 
     fn place_cursor(&self, position: CursorPoint) -> Result<(), InputError> {
@@ -151,19 +187,6 @@ pub(crate) fn mask_key_input(pressed: bool) -> INPUT {
 /// key is this same code). Used by the injector's synthesized releases and
 /// by capture's seeded-Win repair and teardown (ADR 0007).
 pub(crate) const VK_MENU_MASK: u16 = 0xE8;
-
-/// Hand `inputs` to `SendInput` as one batch.
-///
-/// One call for the whole batch: Windows guarantees the events are not
-/// interleaved with other input, which keeps a press and its motion — or a
-/// modifier and the key it guards — from being split by an unrelated event.
-/// A key with no scan-code mapping (ADR 0008) produces no INPUT and is
-/// skipped, so the built count, not the event count, is what `SendInput`
-/// must accept.
-fn send_inputs(inputs: &[INPUT]) -> Result<(), InputError> {
-    let accepted = send_raw(inputs)?;
-    check_accepted(accepted, inputs.len())
-}
 
 /// `SendInput` `inputs` as one batch, returning how many Windows accepted.
 fn send_raw(inputs: &[INPUT]) -> Result<usize, InputError> {
