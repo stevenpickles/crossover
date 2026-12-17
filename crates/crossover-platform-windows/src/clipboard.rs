@@ -230,6 +230,42 @@ impl Drop for WindowsClipboard {
     }
 }
 
+/// The clipboard is paused while the secure desktop has input (ADR 0024):
+/// a peer's clipboard must never be pasteable into a sign-in screen's
+/// password box, and nothing copied there is read. The clipboard is shared
+/// by every desktop of the window station, so the pause has to be applied
+/// here rather than left to the desktop switch.
+pub(crate) fn refuse_on_secure_desktop() -> Result<(), ClipboardError> {
+    if secure_desktop_has_input() {
+        Err(ClipboardError::Unavailable {
+            reason: "the secure desktop has input; the clipboard is paused until it closes"
+                .to_owned(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(test))]
+fn secure_desktop_has_input() -> bool {
+    !crate::input::input_desktop_is_injectable()
+}
+
+/// In tests, what the clipboard tests set while they hold
+/// [`crate::test_support::clipboard_lock`]: the user's desktop, so a test
+/// run on a locked machine still exercises the clipboard, or the secure
+/// desktop, to test the pause. Unset, the real check.
+#[cfg(test)]
+pub(crate) static TEST_SECURE_DESKTOP: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn secure_desktop_has_input() -> bool {
+    TEST_SECURE_DESKTOP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(|| !crate::input::input_desktop_is_injectable())
+}
+
 impl ClipboardProvider for WindowsClipboard {
     /// Reads `CF_UNICODETEXT`, else `CF_HDROP`, else `CF_DIB` (ADR 0014,
     /// ADR 0015).
@@ -269,6 +305,7 @@ impl ClipboardProvider for WindowsClipboard {
     /// All three probes happen inside one open, so the precedence above is
     /// decided from a single clipboard state ([`read_current`]).
     fn read(&self) -> Result<ClipboardRead, ClipboardError> {
+        refuse_on_secure_desktop()?;
         read_current(MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_FILE_ENTRIES)
     }
 
@@ -291,6 +328,7 @@ impl ClipboardProvider for WindowsClipboard {
     ///
     /// [`VirtualFileClipboard`]: crossover_platform::VirtualFileClipboard
     fn write(&self, content: &ClipboardContent) -> Result<(), ClipboardError> {
+        refuse_on_secure_desktop()?;
         match content {
             ClipboardContent::Text(text) => write_unicode_text(text),
             ClipboardContent::Image { format, bytes } => {
@@ -1434,6 +1472,26 @@ mod tests {
     /// The holder diagnostic's formatting, isolated from the Win32 lookups
     /// that populate it (feature/162) — deterministic, no live clipboard
     /// or window involved, covering every shape `format_holder` produces.
+    /// While the secure desktop has input, nothing is read from or written
+    /// to the clipboard, so a peer's clipboard cannot be pasted into a
+    /// sign-in screen (ADR 0024).
+    #[test]
+    fn the_clipboard_is_paused_while_the_secure_desktop_has_input() {
+        let _serial = crate::test_support::clipboard_lock();
+        let clipboard = WindowsClipboard::new().unwrap();
+        *super::TEST_SECURE_DESKTOP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(true);
+        let refused = |result: Result<(), ClipboardError>| {
+            matches!(result, Err(ClipboardError::Unavailable { .. }))
+        };
+        assert!(refused(clipboard.write_text("not on the sign-in screen")));
+        assert!(refused(clipboard.read().map(|_| ())));
+        *super::TEST_SECURE_DESKTOP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(false);
+    }
+
     #[test]
     fn format_holder_names_the_owner_or_says_unidentified() {
         use super::{ClipboardHolder, format_holder};
