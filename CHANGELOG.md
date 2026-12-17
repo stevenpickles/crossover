@@ -36,6 +36,15 @@ Builds that are not tagged releases identify themselves as such —
   the Start menu on the controlled machine. See ADR 0007's 2026-12-01
   addendum.
 
+- **A key held while crossing stays with the machine it was pressed on.**
+  A Windows key held on the controlling machine and released after crossing
+  opened the other machine's Start menu, and a Shift, Control or Alt held
+  across could stay held on the controlling machine afterwards. A key
+  already down when control starts is no longer sent to the other machine:
+  a held Shift gives a plain click there, a held Control then C a plain `c`.
+  Press a chord after crossing to use it there. The navigation and numeric
+  keypad keys are not covered. See ADR 0007's 2026-12-02 addendum.
+
 - **Reconnecting after a laptop wakes from sleep no longer takes 15–30 s.**
   The machine that dials out held its dead session until its keepalive gave
   up, and attempts made while its network was still coming back pushed the
