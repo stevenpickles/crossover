@@ -37,6 +37,9 @@ pub mod edid;
 pub mod file_blob;
 #[cfg(windows)]
 pub mod image_convert;
+// Pure routing of injected input between the worker and the injector
+// (ADR 0024), not Windows-gated.
+pub mod injection_route;
 // Pure injector supervision (ADR 0024), not Windows-gated, like
 // `worker_supervisor`.
 pub mod injector_supervisor;
@@ -62,6 +65,8 @@ pub mod monitor_identity;
 // not Windows-gated for `edid`'s reason: the keyboard hook's Win+L decision
 // is unit-tested on every CI OS, though only the Windows hook calls it.
 pub mod reserved_chord;
+#[cfg(windows)]
+pub mod routed_input;
 
 #[cfg(windows)]
 pub mod power;
@@ -119,6 +124,8 @@ pub use link::WindowsLinkStateProbe;
 #[cfg(windows)]
 pub use power::WindowsResumeSource;
 #[cfg(windows)]
+pub use routed_input::RoutedInputInjector;
+#[cfg(windows)]
 pub use secure_storage::DpapiSecureStorage;
 #[cfg(windows)]
 pub use service::WindowsServiceManager;
@@ -167,6 +174,21 @@ pub fn set_process_dpi_awareness() {
 /// No-op off Windows: DPI awareness is a Win32 concept.
 #[cfg(not(windows))]
 pub fn set_process_dpi_awareness() {}
+
+/// Whether this thread runs per-monitor DPI aware, as
+/// [`set_process_dpi_awareness`] makes a process. For tests that check a
+/// binary sets it.
+#[cfg(windows)]
+#[must_use]
+pub fn process_is_per_monitor_dpi_aware() -> bool {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext,
+        GetThreadDpiAwarenessContext,
+    };
+    // SAFETY: both calls only read the calling thread's DPI context.
+    let awareness = unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) };
+    awareness == DPI_AWARENESS_PER_MONITOR_AWARE
+}
 
 /// One-line statement of this crate's responsibility.
 pub const CRATE_PURPOSE: &str =

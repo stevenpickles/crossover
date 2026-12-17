@@ -109,6 +109,12 @@ fn every_injector_message_round_trips() {
             accepted: 0,
             sent: MAX_INPUTS_PER_BATCH,
         },
+        FromInjector::Routes(RouteSet::default()),
+        FromInjector::Routes(RouteSet {
+            user_desktop: true,
+            sign_in_screen: true,
+            elevation_prompt: true,
+        }),
     ];
     for message in messages {
         let bytes = encode_from(&message);
@@ -421,6 +427,47 @@ fn cursor_points_outside_the_desktop_range_are_rejected() {
 }
 
 #[test]
+fn routes_with_unknown_bits_are_rejected() {
+    for bits in [0b1000, 0x80, 0xFF] {
+        assert_eq!(
+            decode_from_injector(&[VERSION, 0x84, 0, 0, bits]),
+            Err(Error::Invalid(Invalid::Routes(bits)))
+        );
+    }
+    assert_eq!(
+        decode_from_injector(&[VERSION, 0x84, 0, 0, 0b101]),
+        Ok((
+            FromInjector::Routes(RouteSet {
+                user_desktop: true,
+                sign_in_screen: false,
+                elevation_prompt: true,
+            }),
+            5
+        ))
+    );
+}
+
+#[test]
+fn a_route_set_allows_only_its_own_desktops() {
+    let user_only = RouteSet {
+        user_desktop: true,
+        ..RouteSet::default()
+    };
+    assert!(user_only.allows(Desktop::User, None));
+    assert!(!user_only.allows(Desktop::Secure, Some(true)));
+    assert!(!user_only.allows(Desktop::Secure, Some(false)));
+    let secure = RouteSet {
+        user_desktop: false,
+        sign_in_screen: true,
+        elevation_prompt: true,
+    };
+    assert!(!secure.allows(Desktop::User, Some(false)));
+    assert!(secure.allows(Desktop::Secure, Some(true)));
+    assert!(secure.allows(Desktop::Secure, Some(false)));
+    assert!(!secure.allows(Desktop::Secure, None));
+}
+
+#[test]
 fn unknown_desktops_are_rejected() {
     assert_eq!(
         decode_from_injector(&[VERSION, 0x82, 0, 0, 2]),
@@ -540,6 +587,13 @@ fn any_from_injector() -> impl Strategy<Value = FromInjector> {
         (1..=MAX_INPUTS_PER_BATCH)
             .prop_flat_map(|sent| (0..sent, Just(sent)))
             .prop_map(|(accepted, sent)| FromInjector::InjectionShort { accepted, sent }),
+        (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
+            |(user_desktop, sign_in_screen, elevation_prompt)| FromInjector::Routes(RouteSet {
+                user_desktop,
+                sign_in_screen,
+                elevation_prompt,
+            })
+        ),
     ]
 }
 
