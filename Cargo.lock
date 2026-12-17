@@ -703,6 +703,7 @@ dependencies = [
 name = "crossover-platform-windows"
 version = "0.4.0"
 dependencies = [
+ "crossover-desktop-pipe",
  "crossover-platform",
  "crossover-topology",
  "sha2 0.11.0",

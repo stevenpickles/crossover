@@ -17,6 +17,9 @@ pub mod clipboard;
 pub mod cursor;
 #[cfg(windows)]
 pub mod display;
+// Conversions between the platform's input events and the desktop pipe's
+// (ADR 0024): pure and deliberately not Windows-gated, for `edid`'s reason.
+pub mod desktop_events;
 // Pure DIB header arithmetic, deliberately not Windows-gated so the fuzz
 // harness can build it on Linux: the one image computation that
 // peer-originated bytes reach (ADR 0016's 2026-09-28 amendment).
