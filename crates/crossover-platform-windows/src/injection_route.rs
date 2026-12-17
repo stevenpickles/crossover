@@ -153,19 +153,36 @@ impl Router {
     #[must_use]
     pub fn route(&self) -> Route {
         let served = self.connected
-            && match (self.routes, self.desktop) {
-                (Some(routes), Some(Desktop::User)) => routes.user_desktop,
-                (Some(routes), Some(Desktop::Secure)) => {
-                    let permitted = RouteSet {
-                        user_desktop: false,
-                        sign_in_screen: routes.sign_in_screen && self.permit.sign_in_screen,
-                        elevation_prompt: routes.elevation_prompt && self.permit.elevation_prompt,
-                    };
-                    permitted.allows(Desktop::Secure, self.locked)
-                }
-                _ => false,
+            && match self.desktop {
+                Some(Desktop::User) => self.routes.is_some_and(|routes| routes.user_desktop),
+                Some(Desktop::Secure) => self.secure_desktop_permitted(),
+                None => false,
             };
         if served { Route::Pipe } else { Route::Local }
+    }
+
+    /// Whether the secure desktop, if it has input now, is one the
+    /// injector may drive for this peer: the machine switch, the peer's
+    /// grant and the lock state all agree.
+    fn secure_desktop_permitted(&self) -> bool {
+        self.routes.is_some_and(|routes| {
+            RouteSet {
+                user_desktop: false,
+                sign_in_screen: routes.sign_in_screen && self.permit.sign_in_screen,
+                elevation_prompt: routes.elevation_prompt && self.permit.elevation_prompt,
+            }
+            .allows(Desktop::Secure, self.locked)
+        })
+    }
+
+    /// Whether the injector would drive the secure desktop for this peer,
+    /// for a caller that already knows the input desktop is not the user's
+    /// though the injector may not have reported the switch yet. Deciding
+    /// from the reported desktop alone raced the report and gave up grants
+    /// the injector was about to serve.
+    #[must_use]
+    pub fn would_serve_secure_desktop(&self) -> bool {
+        self.connected && self.secure_desktop_permitted()
     }
 
     /// Whether the injector drives the secure desktop for this peer now, so
@@ -357,6 +374,31 @@ mod tests {
         router.set_permit(BOTH);
         router.set_locked(Some(false));
         assert_eq!(router.route(), Route::Local);
+    }
+
+    /// The worker learns the secure desktop has input (its own injection
+    /// fails) before the injector reports the switch. The decision to keep
+    /// the grant must not wait for that report: it raced it on hardware and
+    /// gave up a grant the injector was about to serve.
+    #[test]
+    fn keeping_the_grant_does_not_wait_for_the_injectors_report() {
+        // Still reported as the user's desktop.
+        let mut router = serving(ALL, Desktop::User);
+        router.set_permit(SecureDesktopPermit {
+            sign_in_screen: true,
+            elevation_prompt: false,
+        });
+        router.set_locked(Some(true));
+        assert!(!router.serves_secure_desktop());
+        assert!(router.would_serve_secure_desktop());
+        // The same three agreements still hold: no grant for an elevation
+        // prompt, so an unlocked session is not served.
+        router.set_locked(Some(false));
+        assert!(!router.would_serve_secure_desktop());
+        // Nor without the injector.
+        router.set_locked(Some(true));
+        router.disconnected();
+        assert!(!router.would_serve_secure_desktop());
     }
 
     #[test]
