@@ -71,11 +71,15 @@ impl State {
     /// value. Input there is typing a password or a click, not a stream.
     fn refresh_lock_state(&mut self) {
         if self.router.desktop() == Some(Desktop::Secure) {
-            let locked = self
-                .session
-                .and_then(|session| session_lock_state(session).ok().flatten());
-            self.router.set_locked(locked);
+            self.read_lock_state();
         }
+    }
+
+    fn read_lock_state(&mut self) {
+        let locked = self
+            .session
+            .and_then(|session| session_lock_state(session).ok().flatten());
+        self.router.set_locked(locked);
     }
 }
 
@@ -243,10 +247,12 @@ impl InputInjector for RoutedInputInjector {
         }
         // The secure desktop: reachable only through the injector, for a
         // screen this peer may drive. Otherwise the grant is given up as
-        // before (feature/87).
+        // before (feature/87). Decided without waiting for the injector's
+        // report of the switch, which can arrive after this check; the
+        // injector still enforces its own routes on whatever it is sent.
         let mut state = lock(&self.shared);
-        state.refresh_lock_state();
-        state.router.serves_secure_desktop()
+        state.read_lock_state();
+        state.router.would_serve_secure_desktop()
     }
 
     fn permit_secure_desktop(&self, permit: SecureDesktopPermit) {
