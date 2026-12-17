@@ -12,7 +12,11 @@ Builds that are not tagged releases identify themselves as such —
 `0.4.0-dev.7.gabc1234` — and say where they came from. Run
 `crossover version` on any binary to see exactly what it is.
 
-## [Unreleased]
+## [0.4.1] — 2026-12-17
+
+A fix for 0.4.0, found on the two-machine pair right after it shipped: a
+UAC prompt on the machine you control *from* left you stranded on the
+other machine. Protocol version 7, unchanged; nothing else changes.
 
 ### Fixed
 
@@ -389,6 +393,7 @@ version ranges.
   Each is described in the
   [0.2.0 release notes](https://github.com/stevenpickles/crossover/releases/tag/v0.2.0).
 
+[0.4.1]: https://github.com/stevenpickles/crossover/releases/tag/v0.4.1
 [0.4.0]: https://github.com/stevenpickles/crossover/releases/tag/v0.4.0
 [0.3.0]: https://github.com/stevenpickles/crossover/releases/tag/v0.3.0
 

@@ -3,9 +3,10 @@
 > **Current phase: 9 — Cross-Platform Validation** (in progress; 9.0 done
 > 2026-09-28, 9.1 macOS started the same day.)
 >
-> **Released:** [v0.4.0](../CHANGELOG.md), 2026-12-17 — mid-phase, pulled
-> forward with ADR 0024's SYSTEM injector (virtual machine consoles, the
-> sign-in screen and UAC prompts), validated on the two-machine pair.
+> **Released:** [v0.4.1](../CHANGELOG.md), 2026-12-17 — v0.4.0 (mid-phase,
+> pulled forward with ADR 0024's SYSTEM injector: virtual machine consoles,
+> the sign-in screen and UAC prompts, validated on the two-machine pair)
+> plus a same-day fix for a UAC prompt on the controlling machine.
 > Before it, [v0.3.0](../CHANGELOG.md), 2026-10-02.
 >
 > **Last closed:** Phase 8 (Dynamic Display Topology), 2026-09-28 — the
