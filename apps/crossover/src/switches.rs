@@ -11,12 +11,13 @@
 use crossover_platform_windows::machine_switches::MachineSwitches;
 use crossover_platform_windows::machine_switches::Switch;
 
-/// Said whenever a switch is turned on, until the injector ships: the
-/// switch is recorded now, and acted on by a later build. Remove with the
-/// slice that routes the worker's input through the injector.
+/// Said whenever a switch is turned on, until the worker routes input
+/// through the injector: the service already starts it, but nothing reaches
+/// it yet. Remove with the slice that routes the worker's input through it.
 #[cfg(windows)]
-const NOT_YET_ACTIVE: &str = "This build records the switch. The SYSTEM input injector that acts \
-                              on it arrives in a later build (ADR 0024).";
+const NOT_YET_ACTIVE: &str = "This build starts the SYSTEM input injector for this switch, but \
+                              does not yet send input through it; that arrives in a later build \
+                              (ADR 0024).";
 
 // Used by the Windows commands only; kept on every OS so its tests run there.
 #[cfg_attr(not(windows), allow(dead_code))]
