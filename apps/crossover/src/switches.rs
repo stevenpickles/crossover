@@ -13,7 +13,7 @@ use crossover_platform_windows::machine_switches::Switch;
 
 /// Said whenever a switch is turned on, until the injector ships: the
 /// switch is recorded now, and acted on by a later build. Remove with the
-/// slice that launches the injector.
+/// slice that routes the worker's input through the injector.
 #[cfg(windows)]
 const NOT_YET_ACTIVE: &str = "This build records the switch. The SYSTEM input injector that acts \
                               on it arrives in a later build (ADR 0024).";
