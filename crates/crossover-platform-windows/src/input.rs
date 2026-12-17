@@ -203,7 +203,7 @@ fn send_raw(inputs: &[INPUT]) -> Result<usize, InputError> {
 }
 
 /// Turn an accepted count into the injection result.
-fn check_accepted(accepted: usize, sent: usize) -> Result<(), InputError> {
+pub(crate) fn check_accepted(accepted: usize, sent: usize) -> Result<(), InputError> {
     if accepted == sent {
         Ok(())
     } else {

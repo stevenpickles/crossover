@@ -875,7 +875,9 @@ Carried out of the phase, none of them blocking:
     Fixed in feature/187 (2026-12-01); awaiting hardware confirmation.
   - **The service relaunched the worker six seconds into a restart**, the
     restart counterpart of the logoff relaunch closed in feature/177.
-    Fixed in feature/187 (2026-12-01); awaiting hardware confirmation.
+    Fixed in feature/187 (2026-12-01). The 2026-12-02 check found a restart
+    slower than its settle window still relaunching; feature/196 makes the
+    relaunched worker wait out the logoff; awaiting hardware confirmation.
   - **Win+L on the controller leaks a bare `l` to the peer.** Windows
     consumes Win+L to lock the controller, but the hook still forwards the
     L press; Win itself is released, so nothing is held. Win+L cannot be
@@ -883,6 +885,12 @@ Carried out of the phase, none of them blocking:
     the desktop switch, or to document it.
     Fixed in feature/188 (2026-12-01); awaiting hardware confirmation.
     feature/194 (2026-12-01) masks Win releases so neither machine's Start menu opens on hand-back or crossing.
+    Its hardware check (2026-12-02) found a Win held on A across the crossing
+    and released on B opening B's Start menu. feature/197 (2026-12-02) keeps
+    a key held before capture on the machine where it was pressed, awaiting
+    hardware confirmation. It also closes the Shift/Control/Alt key-state
+    staleness across a capture start that feature/188 left as a follow-up in
+    ADR 0007; the navigation and keypad keys are excluded (same ADR).
   - **A misleading edge warning.** "none of this machine's live screens
     matches the drawn arrangement" (`crossover-core/src/edge_driver.rs`)
     fires whenever the derived map has no crossings, including when a

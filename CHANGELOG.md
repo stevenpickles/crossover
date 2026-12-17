@@ -46,6 +46,15 @@ Builds that are not tagged releases identify themselves as such —
   the Start menu on the controlled machine. See ADR 0007's 2026-12-01
   addendum.
 
+- **A key held while crossing stays with the machine it was pressed on.**
+  A Windows key held on the controlling machine and released after crossing
+  opened the other machine's Start menu, and a Shift, Control or Alt held
+  across could stay held on the controlling machine afterwards. A key
+  already down when control starts is no longer sent to the other machine:
+  a held Shift gives a plain click there, a held Control then C a plain `c`.
+  Press a chord after crossing to use it there. The navigation and numeric
+  keypad keys are not covered. See ADR 0007's 2026-12-02 addendum.
+
 - **Reconnecting after a laptop wakes from sleep no longer takes 15–30 s.**
   The machine that dials out held its dead session until its keepalive gave
   up, and attempts made while its network was still coming back pushed the
@@ -99,6 +108,14 @@ Builds that are not tagged releases identify themselves as such —
   is logging off as gone. Before this, it could relaunch the worker into
   a restart six seconds in. See the 2026-12-01 addenda to ADRs 0007 and
   0011.
+- **The worker waits before starting while Windows is logging off.** When
+  Windows took longer than five seconds to report the logoff during a
+  restart, the service started the worker again and it briefly reconnected
+  to the peer. `crossover run` now waits, with no network, while Windows
+  reports the session logging off, and starts when it no longer does (or
+  after 60 seconds regardless). Awaiting hardware confirmation that this
+  keeps it offline through a slow restart. See ADR 0011's 2026-12-02
+  addendum.
 
 - **The edge warning no longer blames screen identity when the screens
   are matched.** A machine whose only live screen is drawn but does not

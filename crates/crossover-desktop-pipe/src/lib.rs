@@ -118,6 +118,7 @@ const KIND_RELEASE_ALL: u8 = 0x04;
 const KIND_CURSOR: u8 = 0x81;
 const KIND_DESKTOP: u8 = 0x82;
 const KIND_INJECTION_SHORT: u8 = 0x83;
+const KIND_ROUTES: u8 = 0x84;
 
 const TAG_KEY: u8 = 1;
 const TAG_BUTTON: u8 = 2;
@@ -127,6 +128,12 @@ const TAG_SCROLL: u8 = 4;
 const POINT_BODY_BYTES: usize = 8;
 const DESKTOP_BODY_BYTES: usize = 1;
 const SHORT_BODY_BYTES: usize = 4;
+const ROUTES_BODY_BYTES: usize = 1;
+
+const ROUTE_USER_DESKTOP: u8 = 1 << 0;
+const ROUTE_SIGN_IN_SCREEN: u8 = 1 << 1;
+const ROUTE_ELEVATION_PROMPT: u8 = 1 << 2;
+const ROUTE_BITS: u8 = ROUTE_USER_DESKTOP | ROUTE_SIGN_IN_SCREEN | ROUTE_ELEVATION_PROMPT;
 
 /// A pointer button. The pipe's own enum, not `crossover_platform`'s, so
 /// this crate depends on nothing; the worker and the injector convert.
@@ -434,6 +441,64 @@ pub enum Desktop {
     Secure,
 }
 
+/// The routes the injector will inject on, as the service launched it.
+///
+/// Only the injector knows them: the service decides them from the machine
+/// switches and passes them on its command line. The injector refuses input
+/// for any other route, so the worker learns them to inject locally where
+/// the injector would refuse (ADR 0024).
+// One flag per independent route, as for the machine switches.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RouteSet {
+    /// Input on the user's own desktop.
+    pub user_desktop: bool,
+    /// The sign-in screen of a locked session.
+    pub sign_in_screen: bool,
+    /// An elevation prompt in an unlocked session.
+    pub elevation_prompt: bool,
+}
+
+impl RouteSet {
+    /// Whether the injector injects on `desktop` now. `locked` tells the
+    /// sign-in screen (locked) from an elevation prompt (unlocked) on the
+    /// secure desktop; `None`, unknown, allows neither.
+    #[must_use]
+    pub const fn allows(&self, desktop: Desktop, locked: Option<bool>) -> bool {
+        match (desktop, locked) {
+            (Desktop::User, _) => self.user_desktop,
+            (Desktop::Secure, Some(true)) => self.sign_in_screen,
+            (Desktop::Secure, Some(false)) => self.elevation_prompt,
+            (Desktop::Secure, None) => false,
+        }
+    }
+
+    const fn to_bits(self) -> u8 {
+        let mut bits = 0;
+        if self.user_desktop {
+            bits |= ROUTE_USER_DESKTOP;
+        }
+        if self.sign_in_screen {
+            bits |= ROUTE_SIGN_IN_SCREEN;
+        }
+        if self.elevation_prompt {
+            bits |= ROUTE_ELEVATION_PROMPT;
+        }
+        bits
+    }
+
+    const fn from_bits(bits: u8) -> Result<Self, Error> {
+        if bits & !ROUTE_BITS != 0 {
+            return Err(Error::Invalid(Invalid::Routes(bits)));
+        }
+        Ok(Self {
+            user_desktop: bits & ROUTE_USER_DESKTOP != 0,
+            sign_in_screen: bits & ROUTE_SIGN_IN_SCREEN != 0,
+            elevation_prompt: bits & ROUTE_ELEVATION_PROMPT != 0,
+        })
+    }
+}
+
 /// A message from the worker to the injector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToInjector {
@@ -471,6 +536,9 @@ pub enum FromInjector {
         /// `INPUT`s handed to `SendInput`.
         sent: u16,
     },
+    /// The routes this injector serves. Sent once, first, on every
+    /// connection, so the worker knows where its input will be refused.
+    Routes(RouteSet),
 }
 
 /// Why a frame could not be decoded or encoded.
@@ -525,6 +593,8 @@ pub enum Invalid {
     Desktop(u8),
     /// An [`FromInjector::InjectionShort`] whose counts are impossible.
     ShortCounts,
+    /// A [`FromInjector::Routes`] with a bit no route uses.
+    Routes(u8),
 }
 
 impl fmt::Display for Error {
@@ -592,6 +662,10 @@ impl FromInjector {
                 body[..2].copy_from_slice(&accepted.to_le_bytes());
                 body[2..4].copy_from_slice(&sent.to_le_bytes());
             }
+            Self::Routes(routes) => {
+                let body = start_frame(out, KIND_ROUTES, 0, ROUTES_BODY_BYTES);
+                body[0] = routes.to_bits();
+            }
         }
         Ok(out.len())
     }
@@ -635,6 +709,7 @@ pub fn decode_from_injector(buf: &[u8]) -> Result<(FromInjector, usize), Error> 
         KIND_CURSOR => fixed_body_len(count, POINT_BODY_BYTES)?,
         KIND_DESKTOP => fixed_body_len(count, DESKTOP_BODY_BYTES)?,
         KIND_INJECTION_SHORT => fixed_body_len(count, SHORT_BODY_BYTES)?,
+        KIND_ROUTES => fixed_body_len(count, ROUTES_BODY_BYTES)?,
         other => return Err(Error::Invalid(Invalid::Kind(other))),
     };
     let body = body(buf, body_len)?;
@@ -645,6 +720,7 @@ pub fn decode_from_injector(buf: &[u8]) -> Result<(FromInjector, usize), Error> 
             1 => Desktop::Secure,
             other => return Err(Error::Invalid(Invalid::Desktop(other))),
         }),
+        KIND_ROUTES => FromInjector::Routes(RouteSet::from_bits(body[0])?),
         _ => {
             let accepted = u16::from_le_bytes([body[0], body[1]]);
             let sent = u16::from_le_bytes([body[2], body[3]]);

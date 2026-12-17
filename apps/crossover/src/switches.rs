@@ -11,13 +11,14 @@
 use crossover_platform_windows::machine_switches::MachineSwitches;
 use crossover_platform_windows::machine_switches::Switch;
 
-/// Said whenever a switch is turned on, until the worker routes input
-/// through the injector: the service already starts it, but nothing reaches
-/// it yet. Remove with the slice that routes the worker's input through it.
+/// Said when a secure-desktop switch is turned on, until the per-peer
+/// grants that go with it exist: the worker still gives up control on the
+/// secure desktop. Remove with the slice that adds those grants.
 #[cfg(windows)]
-const NOT_YET_ACTIVE: &str = "This build starts the SYSTEM input injector for this switch, but \
-                              does not yet send input through it; that arrives in a later build \
-                              (ADR 0024).";
+const SECURE_DESKTOP_NOT_YET_ACTIVE: &str = "This build records the sign-in-screen and \
+                                             elevation-prompt switches, but does not yet drive \
+                                             the secure desktop; that arrives with the per-peer \
+                                             grants in a later build (ADR 0024).";
 
 // Used by the Windows commands only; kept on every OS so its tests run there.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -155,8 +156,18 @@ pub fn set_many(switches: &[Switch], on: bool) -> anyhow::Result<()> {
                  `crossover service enable user-desktop-standard-users` includes them."
             );
         }
-        if on {
-            println!("{NOT_YET_ACTIVE}");
+        if on
+            && switches
+                .iter()
+                .any(|switch| matches!(switch, Switch::SignInScreen | Switch::ElevationPrompt))
+        {
+            println!("{SECURE_DESKTOP_NOT_YET_ACTIVE}");
+        }
+        if on && switches.contains(&Switch::UserDesktop) {
+            println!(
+                "Takes effect the next time the service starts your worker: sign out and back \
+                 in, or restart the Crossover service."
+            );
         }
         println!();
         print_switches(current);
