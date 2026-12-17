@@ -10,7 +10,7 @@ larger workstation, without weakening the security boundary between them.
 
 **Move. Type. Copy. Paste.**
 
-> **Status: v0.4.0 — text, images, files and folders, a screen
+> **Status: v0.4.1 — text, images, files and folders, a screen
 > arrangement you draw, per-peer control of clipboard and input, and
 > control that holds in virtual machine consoles, on the sign-in screen
 > and at UAC prompts.** Two
