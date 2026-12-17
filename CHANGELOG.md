@@ -22,7 +22,9 @@ Builds that are not tagged releases identify themselves as such —
   *from*, its keyboard and mouse hooks stopped seeing input, the escape
   chord (both Control keys) included, while its cursor stayed hidden.
   Control now comes back to that machine as soon as its input desktop is a
-  secure one, and its cursor shows, so you can answer the prompt.
+  secure one, and its cursor shows, so you can answer the prompt. While
+  the prompt is up, moving to the edge no longer briefly takes control of
+  the other machine only for it to hand control straight back.
 
 ## [0.4.0] — 2026-12-17
 
