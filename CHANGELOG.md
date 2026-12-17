@@ -12,6 +12,24 @@ Builds that are not tagged releases identify themselves as such —
 `0.4.0-dev.7.gabc1234` — and say where they came from. Run
 `crossover version` on any binary to see exactly what it is.
 
+## [0.4.1] — 2026-12-17
+
+A fix for 0.4.0, found on the two-machine pair right after it shipped: a
+UAC prompt on the machine you control *from* left you stranded on the
+other machine. Protocol version 7, unchanged; nothing else changes.
+
+### Fixed
+
+- **A UAC prompt on the controlling machine no longer strands you on the
+  other one.** When a UAC prompt, or the sign-in screen when the machine
+  locked other than by Win+L, came up on the machine you were controlling
+  *from*, its keyboard and mouse hooks stopped seeing input, the escape
+  chord (both Control keys) included, while its cursor stayed hidden.
+  Control now comes back to that machine as soon as its input desktop is a
+  secure one, and its cursor shows, so you can answer the prompt. While
+  the prompt is up, moving to the edge no longer briefly takes control of
+  the other machine only for it to hand control straight back.
+
 ## [0.4.0] — 2026-12-17
 
 One machine now keeps hold of the other in the places Windows used to take
@@ -375,6 +393,7 @@ version ranges.
   Each is described in the
   [0.2.0 release notes](https://github.com/stevenpickles/crossover/releases/tag/v0.2.0).
 
+[0.4.1]: https://github.com/stevenpickles/crossover/releases/tag/v0.4.1
 [0.4.0]: https://github.com/stevenpickles/crossover/releases/tag/v0.4.0
 [0.3.0]: https://github.com/stevenpickles/crossover/releases/tag/v0.3.0
 
