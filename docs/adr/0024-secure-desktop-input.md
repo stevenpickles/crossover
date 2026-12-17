@@ -295,6 +295,27 @@ releases held input at once.
    a desktop whose route is off — so a compromised worker cannot turn the
    user-desktop route on either.
 
+**Refined in the switches (2026-12-16, feature/202,
+`crossover_platform_windows::machine_switches`).** The file is
+`%ProgramData%\Crossover\desktop-input.conf`, four `name = on|off` lines:
+`user_desktop`, `sign_in_screen`, `elevation_prompt`, and
+`user_desktop_standard_users` (question 7's separately named option). The
+service links no TOML or serde, so the parser is a small strict one: any
+line it does not fully understand, a duplicate, or a file over 4 KiB is
+an error, and **every error reads as every switch off**. `%ProgramData%`
+lets Users create files, so the file is trusted only if its owner is
+SYSTEM or Administrators and no allow entry grants anyone else a write
+right. That is checked on the handle the bytes are read from, and a
+reparse point is refused. Writes need an elevated console. The writer
+creates a fresh file with an admin-owned, protected DACL (SYSTEM and
+Administrators full, Users read, so `crossover service switches` works
+unelevated), renames it over the old one, and reads it back through the
+service's check. The commands are `crossover service switches`,
+`crossover service enable|disable <switch>`, and `crossover service
+install --enable <switch>`. Turning a switch on prints what it confers.
+The standard-user rule is applied per session, from whether the service
+launched that session's worker at high integrity (ADR 0012).
+
 ### Return of control and the escape
 
 - **The both-Control escape on A always works.** It is detected on A by
