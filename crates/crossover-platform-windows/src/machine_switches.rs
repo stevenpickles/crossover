@@ -30,6 +30,8 @@
 
 use std::fmt;
 
+use crossover_desktop_pipe::Desktop;
+
 /// The largest switches file this parser reads. The real file is under 1
 /// KiB; anything larger is not a file this code wrote.
 pub const MAX_FILE_BYTES: usize = 4096;
@@ -241,6 +243,67 @@ impl Routes {
     #[must_use]
     pub const fn any(&self) -> bool {
         self.user_desktop || self.sign_in_screen || self.elevation_prompt
+    }
+
+    /// Whether the injector may inject on `desktop` now. On the secure
+    /// desktop, a locked session means the sign-in screen and an unlocked
+    /// one an elevation prompt (ADR 0024); `locked` is `None` when Windows
+    /// cannot say, which allows neither.
+    #[must_use]
+    pub const fn allows(&self, desktop: Desktop, locked: Option<bool>) -> bool {
+        match (desktop, locked) {
+            (Desktop::User, _) => self.user_desktop,
+            (Desktop::Secure, Some(true)) => self.sign_in_screen,
+            (Desktop::Secure, Some(false)) => self.elevation_prompt,
+            (Desktop::Secure, None) => false,
+        }
+    }
+
+    /// The routes as the service passes them to the injector on its command
+    /// line: the enabled routes' switch names, comma-separated, or `none`.
+    #[must_use]
+    pub fn to_arg(&self) -> String {
+        let names: Vec<&str> = [
+            (self.user_desktop, Switch::UserDesktop),
+            (self.sign_in_screen, Switch::SignInScreen),
+            (self.elevation_prompt, Switch::ElevationPrompt),
+        ]
+        .into_iter()
+        .filter_map(|(on, switch)| on.then_some(switch.key()))
+        .collect();
+        if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(",")
+        }
+    }
+
+    /// Parse [`Self::to_arg`]'s form. Strict, like the file: an unknown or
+    /// repeated name, or the standard-user option (which is not a route), is
+    /// an error, so a launch the service did not mean cannot enable a route.
+    ///
+    /// # Errors
+    ///
+    /// A message naming what was not understood.
+    pub fn from_arg(arg: &str) -> Result<Self, String> {
+        let mut routes = Self::default();
+        if arg == "none" {
+            return Ok(routes);
+        }
+        for name in arg.split(',') {
+            let slot = match Switch::from_key(name) {
+                Some(Switch::UserDesktop) => &mut routes.user_desktop,
+                Some(Switch::SignInScreen) => &mut routes.sign_in_screen,
+                Some(Switch::ElevationPrompt) => &mut routes.elevation_prompt,
+                Some(Switch::UserDesktopStandardUsers) | None => {
+                    return Err(format!("`{name}` is not a route"));
+                }
+            };
+            if std::mem::replace(slot, true) {
+                return Err(format!("route `{name}` is named twice"));
+            }
+        }
+        Ok(routes)
     }
 }
 
@@ -552,6 +615,8 @@ fn parse_acl(bytes: &[u8], at: usize) -> Result<Vec<Ace>, DescriptorError> {
 
 #[cfg(test)]
 mod tests {
+    use crossover_desktop_pipe::Desktop;
+
     use super::{
         ADMINISTRATORS_SID, Ace, AceKind, DescriptorError, MAX_DESCRIPTOR_BYTES, MAX_FILE_BYTES,
         MachineSwitches, ParseError, Routes, SE_DACL_PRESENT, SE_SELF_RELATIVE, SYSTEM_SID, Switch,
@@ -739,6 +804,70 @@ mod tests {
                 elevation_prompt: true
             }
         );
+    }
+
+    #[test]
+    fn each_desktop_and_lock_state_needs_its_own_route() {
+        let only = |user_desktop, sign_in_screen, elevation_prompt| Routes {
+            user_desktop,
+            sign_in_screen,
+            elevation_prompt,
+        };
+        let cases = [
+            (Desktop::User, None, only(true, false, false)),
+            (Desktop::User, Some(true), only(true, false, false)),
+            (Desktop::Secure, Some(true), only(false, true, false)),
+            (Desktop::Secure, Some(false), only(false, false, true)),
+        ];
+        for (desktop, locked, needed) in cases {
+            assert!(needed.allows(desktop, locked), "{desktop:?} {locked:?}");
+            for other in [
+                only(true, false, false),
+                only(false, true, false),
+                only(false, false, true),
+            ] {
+                assert_eq!(
+                    other.allows(desktop, locked),
+                    other == needed,
+                    "{desktop:?} {locked:?} with {other:?}"
+                );
+            }
+        }
+        // An unknown lock state allows no secure-desktop route at all.
+        assert!(!only(true, true, true).allows(Desktop::Secure, None));
+    }
+
+    #[test]
+    fn routes_round_trip_through_the_launch_argument() {
+        for bits in 0u8..8 {
+            let routes = Routes {
+                user_desktop: bits & 1 != 0,
+                sign_in_screen: bits & 2 != 0,
+                elevation_prompt: bits & 4 != 0,
+            };
+            assert_eq!(
+                Routes::from_arg(&routes.to_arg()),
+                Ok(routes),
+                "{bits:#05b}"
+            );
+        }
+        assert_eq!(Routes::default().to_arg(), "none");
+    }
+
+    #[test]
+    fn a_launch_argument_not_exactly_understood_is_refused() {
+        for arg in [
+            "",
+            "all",
+            "user_desktop,",
+            "user_desktop,user_desktop",
+            "user_desktop_standard_users",
+            "User_Desktop",
+            "none,user_desktop",
+            "user_desktop none",
+        ] {
+            assert!(Routes::from_arg(arg).is_err(), "{arg:?}");
+        }
     }
 
     fn allow(trustee: Trustee, mask: u32) -> Ace {
