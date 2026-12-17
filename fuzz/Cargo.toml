@@ -17,6 +17,11 @@ libfuzzer-sys = "0.4"
 [dependencies.crossover-protocol]
 path = "../crates/crossover-protocol"
 
+# The SYSTEM injector's pipe codec (ADR 0024): parsed across a privilege
+# boundary, so fuzzed like the network parsers.
+[dependencies.crossover-desktop-pipe]
+path = "../crates/crossover-desktop-pipe"
+
 # Only for its `dib` module, which is deliberately not Windows-gated: on
 # Linux the rest of the crate is an empty shell, so this adds no Win32.
 [dependencies.crossover-platform-windows]
@@ -115,3 +120,10 @@ bench = false
 
 [profile.release]
 debug = 1
+
+[[bin]]
+name = "desktop_pipe"
+path = "fuzz_targets/desktop_pipe.rs"
+test = false
+doc = false
+bench = false
