@@ -12,6 +12,20 @@ Builds that are not tagged releases identify themselves as such —
 `0.4.0-dev.7.gabc1234` — and say where they came from. Run
 `crossover version` on any binary to see exactly what it is.
 
+## [Unreleased]
+
+### Fixed
+
+- **A UAC prompt on the controlling machine no longer strands you on the
+  other one.** When a UAC prompt, or the sign-in screen when the machine
+  locked other than by Win+L, came up on the machine you were controlling
+  *from*, its keyboard and mouse hooks stopped seeing input, the escape
+  chord (both Control keys) included, while its cursor stayed hidden.
+  Control now comes back to that machine as soon as its input desktop is a
+  secure one, and its cursor shows, so you can answer the prompt. While
+  the prompt is up, moving to the edge no longer briefly takes control of
+  the other machine only for it to hand control straight back.
+
 ## [0.4.0] — 2026-12-17
 
 One machine now keeps hold of the other in the places Windows used to take

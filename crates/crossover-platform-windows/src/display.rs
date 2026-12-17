@@ -271,8 +271,18 @@ impl DisplayInfo for WindowsDisplayInfo {
         // While the SYSTEM injector drives the secure desktop, this process
         // cannot read the cursor there; the injector's report stands in
         // (ADR 0024).
-        if let Some(position) = crate::secure_cursor::get() {
-            return Ok(position);
+        match cursor_source(crate::secure_cursor::get(), || {
+            crate::input::input_desktop_is_injectable()
+        }) {
+            CursorSource::StandIn(position) => return Ok(position),
+            CursorSource::Unavailable => {
+                return Err(DisplayError::Unavailable {
+                    reason: "the input desktop is a secure one (a UAC prompt or the sign-in \
+                             screen)"
+                        .to_owned(),
+                });
+            }
+            CursorSource::Own => {}
         }
         let mut point = POINT::default();
         // SAFETY: GetCursorPos writes the cursor position into the local
@@ -1255,8 +1265,46 @@ pub fn desktop_origin() -> (i32, i32) {
     virtual_origin()
 }
 
+/// Where the cursor position comes from.
+#[derive(Debug, PartialEq, Eq)]
+enum CursorSource {
+    /// The SYSTEM injector's report, while it drives the secure desktop.
+    StandIn(CursorPoint),
+    /// This process's own reading of the user's desktop.
+    Own,
+    /// A secure desktop this process cannot see: no reading at all, so
+    /// edge detection on a controlling machine whose own UAC prompt is up
+    /// starts no crossing it could not capture input for.
+    Unavailable,
+}
+
+fn cursor_source(
+    stand_in: Option<CursorPoint>,
+    desktop_is_ours: impl FnOnce() -> bool,
+) -> CursorSource {
+    match stand_in {
+        Some(position) => CursorSource::StandIn(position),
+        None if desktop_is_ours() => CursorSource::Own,
+        None => CursorSource::Unavailable,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_cursor_is_unreadable_on_a_secure_desktop_nobody_stands_in_for() {
+        use super::{CursorSource, cursor_source};
+        use crossover_platform::CursorPoint;
+        let p = CursorPoint { x: 10, y: 20 };
+        assert_eq!(cursor_source(Some(p), || false), CursorSource::StandIn(p));
+        assert_eq!(
+            cursor_source(Some(p), || panic!("checked the desktop despite a stand-in")),
+            CursorSource::StandIn(p)
+        );
+        assert_eq!(cursor_source(None, || true), CursorSource::Own);
+        assert_eq!(cursor_source(None, || false), CursorSource::Unavailable);
+    }
+
     use crossover_platform::DisplayInfo;
     use crossover_topology::{MAX_MONITOR_ID_BYTES, validate_monitor_id};
 
