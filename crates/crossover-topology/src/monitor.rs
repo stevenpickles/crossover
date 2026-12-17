@@ -1,14 +1,21 @@
-//! Monitor identity: the platform's device string, validated (ADR 0018).
+//! Monitor identity: the platform's name for a physical display
+//! connection, validated (ADR 0018).
 //!
-//! A drawn layout has to survive a reboot, an unplugged screen, and a
-//! re-enumeration, which is why a monitor is addressed by the
-//! platform-supplied device string — `GetMonitorInfoW`'s `szDevice` on
-//! Windows, `\\.\DISPLAY1` and friends — rather than by its position in an
-//! enumeration. An index is positional: unplug a monitor and index 1
-//! silently becomes a different screen, so a saved layout would be wrong in
-//! the way that is hardest to see. A device string that changes leaves the
-//! monitor simply *unknown*, which the editor can show and a diagnostic can
-//! name.
+//! A drawn layout has to survive a reboot, an unplugged screen, a lid
+//! close, and a dock, which is why the rule is: **the id names the physical
+//! display connection, never an enumeration-order name; a monitor the
+//! platform cannot resolve has no id.** On Windows that is the canonicalised
+//! monitor device interface path (`DELA1C3#5&1A2B3C4D&0&UID4353`, or a
+//! `HASH:`-prefixed canonical form of one). An enumeration-order name —
+//! an index, or Windows' GDI `\\.\DISPLAYn`, which it renumbers on exactly
+//! those lid and dock changes — is positional: the name stays and the
+//! screen behind it changes, so a saved layout would be wrong in the way
+//! that is hardest to see, down to a return edge that silently vanishes.
+//! An id that changes instead leaves the monitor simply *unknown*, which
+//! the editor can show and a diagnostic can name. A layout saved before
+//! ids followed this rule still carries `\\.\DISPLAYn` names; it is not
+//! migrated (which new id an old name meant is the positional guess this
+//! rule exists to stop making), and [`crate::health`] says to redraw it.
 //!
 //! Two things follow from where this value comes from. It reaches this
 //! machine over the wire inside `MonitorTopology` and `LayoutSync`, so it
@@ -28,9 +35,9 @@
 //! **not unique**, and never a key. Nothing about layout matching, the
 //! config `[layout]` section, `EntryPoint`, or crossing derivation ever
 //! consults it — see ADR 0018's 2026-08-21 amendment. It exists because
-//! `\\.\DISPLAY1` is the right identity and the wrong caption: a user
-//! arranging three screens cannot tell which rectangle is which from a
-//! device string, and the platform already knows the name they read on the
+//! `DELA1C3#5&1A2B3C4D&0&UID4353` is the right identity and the wrong
+//! caption: a user arranging three screens cannot tell which rectangle is
+//! which from a device path, and the platform already knows the name they read on the
 //! bezel.
 //!
 //! Being display-only relaxes the charset (a product name is legitimately
@@ -61,9 +68,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Maximum encoded length of a monitor id (ADR 0018).
 ///
-/// Twice Windows' `CCHDEVICENAME` (32), so the longest `szDevice` fits with
-/// headroom for the macOS and Linux device strings a later port will supply
-/// (docs/platform-risks-linux.md).
+/// The wire and config bound, not a platform's natural length: a platform
+/// whose name for a display connection could run longer is responsible for
+/// canonicalising it into a form that fits, rather than having it refused
+/// here. Left at
+/// its original 64 so ids already on the wire and in saved layouts stay
+/// valid, with room for the macOS and Linux strings a later port will
+/// supply (docs/platform-risks-linux.md).
 pub const MAX_MONITOR_ID_BYTES: usize = 64;
 
 /// A monitor's platform-supplied identity, validated on construction.

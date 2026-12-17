@@ -10,8 +10,10 @@ larger workstation, without weakening the security boundary between them.
 
 **Move. Type. Copy. Paste.**
 
-> **Status: v0.3.0 — text, images, files and folders, a screen
-> arrangement you draw, and per-peer control of clipboard and input.** Two
+> **Status: v0.4.0 — text, images, files and folders, a screen
+> arrangement you draw, per-peer control of clipboard and input, and
+> control that holds in virtual machine consoles, on the sign-in screen
+> and at UAC prompts.** Two
 > Windows machines pair with a typed one-time code, hold a mutually authenticated TLS 1.3 session with automatic
 > reconnection, share one keyboard and mouse across screen edges derived
 > from an arrangement drawn in `crossover layout`, run unattended as a
@@ -66,8 +68,9 @@ Target today: two Windows machines on a LAN. Implementation language: Rust.
 ```
 
 One command: runs the CI gate (format, lint, tests, dependency audit), builds
-all three executables — `crossover`, the background service `crossover-svc`,
-and the layout editor `crossover-layout` — and writes every deliverable —
+all four executables — `crossover`, the background service `crossover-svc`,
+the layout editor `crossover-layout`, and the input injector the service runs
+as SYSTEM, `crossover-desktop-input` — and writes every deliverable —
 portable archive, checksum, Chocolatey package, and an `artifacts.json`
 manifest — into `dist\`. Use
 `-SkipChecks` for a fast iteration build and `-SkipChocolatey` to stop at the
@@ -82,7 +85,7 @@ crossover version --json   # the same, for scripts
 crossover -V               # just the version string
 ```
 
-A build that is not a tagged release says so — `0.3.0-dev.7.gabc1234.dirty`
+A build that is not a tagged release says so — `0.4.0-dev.7.gabc1234.dirty`
 names the commit it came from and admits to uncommitted edits.
 
 ## Arranging your screens
@@ -131,6 +134,17 @@ narrow that too, even while it is in control:
 crossover peers deny-input <id>                  # it may not drive this machine
 crossover peers deny-input <id> --keyboard       # it may point but not type
 crossover peers allow-input <id>                 # restore; takes the same flags
+```
+
+Driving this machine's lock and sign-in screen, or its UAC elevation prompts,
+is **off for every peer** and takes its own grant, per peer. It also needs an
+administrator to turn on the matching machine switch (`crossover service
+enable sign-in-screen` / `elevation-prompt`):
+
+```powershell
+crossover peers allow-sign-in-screen <id>    # may type a password at sign-in
+crossover peers allow-elevation-prompt <id>  # may approve UAC prompts as you would
+crossover peers deny-sign-in-screen <id>     # deny-elevation-prompt likewise
 ```
 
 ## Documentation

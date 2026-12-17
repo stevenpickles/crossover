@@ -516,6 +516,11 @@ as the mouse — one `c` takes both.
   character as the known limitation, not a defect.
 - Dead keys, IME composition, and global OS hotkeys the shell claims
   before the hook (e.g. `Ctrl+Alt+Del`) are out of scope for this phase.
+- **Win+L on A locks A, not B** — Windows takes the chord beneath the
+  hook, so it cannot be redirected. Since feature/188 the L is not
+  forwarded and control is handed back to A (ADR 0007's 2026-12-01
+  addendum), so nothing is typed on B; B may briefly open its Start menu
+  when the hand-back releases the Win key, which is the accepted cost.
 - **Apps with their own key handling interpret forwarded keys their own
   way.** A native editor or IDE that binds Home/End itself (smart-home to
   first non-whitespace, custom selection widgets like Scintilla) may
@@ -1385,6 +1390,68 @@ dock-attached NIC flaps*, above). Next: run the pair through a switch. If
 drops continue there, collect both machines' logs around a drop and read
 which side ended the session and why before calling it environmental.
 
+### Check 2.6 on hardware (feature/185, 2026-12-01): passed
+
+Build `0.4.0-dev.732.gf09730243` on both machines, installed with
+`install.ps1`, layout redrawn once (revision 2). Ids read from
+`~/.crossover/state/topology.json`. Baseline on B: U2720Q
+`DEL41B7#4&DA1E7F2&0&UID20549`, laptop panel
+`SDC4196#4&DA1E7F2&0&UID8388688`, U3225QE `DEL436E#4&DA1E7F2&0&UID36934`;
+A: `DEL436E#5&2E987C96&0&UID41217`. The shared `4&DA1E7F2` belongs to B's
+graphics adapter (the panel carries it too), not to the dock.
+
+| Step | Result |
+|---|---|
+| Lid open, closed, reopened | Ids unchanged; crossing works in every state, including the way back with the lid closed (the original defect) |
+| Sleep and wake | Ids unchanged; cursor returned to A on sleep; reconnect slow (follow-up) |
+| Reboot B | Ids unchanged; crossing works. A was **not** rebooted (on its own stability soak) |
+| Undock and re-dock, same ports | Ids unchanged; crossing works |
+| Lock B (Win+L on B, and Start → Lock from A) | Control returned to A at the sign-in prompt (feature/87 release); crossing works after unlock |
+| Win+L pressed on A while controlling B | Locks **A** (Windows consumes Win+L before any hook); Win not held on B, but a bare `l` reached B (follow-up) |
+| Dock's Thunderbolt cable moved to another laptop port | **Inconclusive, not repeated.** The dock did not come up on that port (`aqnic650`: "CalDigit Thunderbolt 10G Ethernet: Hardware failure"), so no id could change; with only the panel live B matched it and crossed nothing — the fail-closed path. A restart then hung **after** the Event Log service stopped (event 6006), i.e. after user-mode shutdown, and needed a forced power-off (event 41): a driver-level hang, not Crossover. Back on the original port, the baseline ids returned unchanged |
+
+The follow-ups this found are in ROADMAP.md, Phase 8's follow-ups.
+
+### Check: no false hand-back (feature/198)
+
+A controls B. Run with `RUST_LOG=crossover_core=debug` on B so the absorb
+lines are kept. Read B's log for `controlled: local input detected;
+reclaiming the grant` (fields `tick`, `baseline`, `ms_since_last_injection`)
+and `controlled: grant ended; local-input ticks attributed to our own
+injection` (fields `absorbed`, `max_delta_ms`).
+
+| # | Step | Expected |
+|---|---|---|
+| R1 | Drive B from A for 10 minutes, mouse and keyboard on A only. Click a lot: windows, B's tray icons, flyouts that open and close (volume, network, clock), clicks that move focus between windows | No `PeerControlReclaimedLocally` on B. Note `absorbed` and `max_delta_ms` from any grant-end line |
+| R2 | Leave A idle; move B's own mouse | Control returns to neutral at once (the reclaim line, `ms_since_last_injection` large or absent) |
+| R3 | Leave A idle; press a key on B's own keyboard | As R2 |
+| R4 | If R1 still hands back | Record `ms_since_last_injection` from the reclaim line: just over 500 means the window is narrow; a large value means other input, not our injection's late tick; below -50 means an older injection's tick in a burst landed after the latest stamp (only possible if `dwTime` is not processing time), so the lead needs widening or the previous stamp keeping |
+
+### Check: keys held across a crossing (feature/194, feature/197)
+
+A controls B. 5b to 5e ran on 2026-12-02 on the feature/194 build: 5b, 5d
+and 5e passed, 5c failed. All of them, and the rest, need a feature/197
+build. After every step, type a few characters on both machines: **no key
+may be left held on either** (release-blocking).
+
+| # | Step | Expected |
+|---|---|---|
+| 5b | Hold Win while on B, cross back to A, release on A | No Start menu on either machine |
+| 5c | Hold Win on A, cross onto B, release on B | No Start menu on either machine |
+| 5d | Tap Win while controlling B | B's Start menu opens |
+| 5e | Press Win+E while controlling B | Explorer opens on B |
+| 5f | Hold Win on A, cross onto B, press E, release both | A plain `e` on B; no Explorer, no Start menu on either |
+| 5g | Hold Shift on A, cross onto B, click in text on B, release Shift on B | A plain click, no selection; Shift is up on A after crossing back |
+| 5h | Hold Control on A, cross onto B, press C, release both | A plain `c` on B; Control is up on A after crossing back |
+| 5i | Hold Alt on A, cross onto B, release on B | No menu activates on A or B; Alt is up on A after crossing back |
+| 5j | As 5h without the C, with "show location of pointer when I press CTRL" on in A's mouse settings | Unverified: record whether A's pointer locator shows |
+| 5k | As 5g, then press Shift again while on B and type a letter | A capital on B: a fresh press is B's |
+| 5l | Hold left Control on A (still repeating), cross onto B, press right Control | Control returns to A (the escape); no Control left on B |
+| 5m | Hold left Control on A, tap another key so it stops repeating, cross onto B, press right Control | As 5l |
+| 5n | Hold AltGr on A (a layout that has it, such as German), cross onto B, release on B | Nothing on B; no menu on A or B; neither Alt nor Control is held on A after crossing back |
+| 5o | Hold Win on A, cross onto B, press L | A locks, control returns to A; no `l` on B and no Win held on either machine after unlocking |
+| 5p | Hold Win while on B, cross to A and back onto B within 5 s still holding, press L | As 5o (the lock on A and the hand-back are unverified: record what happens) |
+
 ### Setup
 
 The standing pair from Phase 6/7, now on a different subnet and with a
@@ -1403,8 +1470,10 @@ Two consequences of that desk for the checks below. Wherever a check says
 "A's two monitors", read it as any adjacent pair of A's three. And the
 arrangement saved on both machines before this session (revision 12,
 drawn on B) places only **two** of A's screens — the third was added
-afterwards and is `unplaced` in the editor — so `edge: none of this
-machine's live screens matches the drawn arrangement` appears
+afterwards and is `unplaced` in the editor — so an `edge: …` warning
+(`none of this machine's live screens is placed in the drawn
+arrangement`, or `… places this machine's live screens, but none of
+them touches the peer's`) appears
 transiently at every dock, sleep, and wake on A. That is check 2.5's
 diagnosed behaviour, not a finding; **redraw the arrangement for the
 three-screen desk in Pass 1 before reading anything else**, and only then
@@ -1423,11 +1492,23 @@ skipped:
    `crossover.exe`: `crossover layout` resolves the editor as a sibling of
    the running executable and never consults `PATH` (ADR 0019). A missing
    editor is a clear error naming the path it looked at.
-3. **Write down which physical screen is which device string**, on both
-   machines. Every diagnostic in this section names `\\.\DISPLAY1` and
-   friends, never "the left one", because the device string is what the
-   layout is keyed on (ADR 0018). `crossover layout`'s canvas labels each
-   rectangle with it; note them against the monitors on the desk.
+3. **Write down which physical screen is which monitor id**, on both
+   machines. Every diagnostic in this section names a monitor id, never
+   "the left one", because the id is what the layout is keyed on (ADR
+   0018). Since its 2026-12-01 amendment an id names the display's
+   physical *connection* (for example `DELA1C3#5&1A2B3C4D&0&UID4353`),
+   not an enumeration-order name like `\\.\DISPLAY1`, which hardware
+   showed can reshuffle across a lid or display-set change and silently
+   point a drawn edge at the wrong panel. `crossover layout`'s canvas
+   labels each rectangle with its caption; read the ids from
+   `~/.crossover/state/topology.json`, which the running worker keeps
+   current — `self.monitors[]` is this machine and `peer.monitors[]` the
+   other, each entry with its `id`, its `rect`, and (where the platform
+   can read one) its EDID `label` — and note them against the monitors on
+   the desk. The log does not print healthy ids. **A layout drawn before that
+   amendment is not migrated: redraw it once with `crossover layout`**,
+   and expect a "redraw" warning naming any legacy `\\.\DISPLAY` id until
+   you do.
 4. **NTP-sync both machines.** Carried forward from the files session: a
    ~0.9 s skew made cross-machine log correlation manual arithmetic, and
    this section correlates two logs constantly.
@@ -1715,6 +1796,8 @@ screen carries spans rather than the desktop carrying one edge.
 | 2.3 | **Monitor power-off instead of unplug.** Power the monitor off, wait a minute, power it on | Record what *this* hardware does, per link type: over DisplayPort the monitor usually leaves the layout (same as unplug); over HDMI Windows often keeps it, in which case the desktop genuinely still extends there and the spans staying put is correct. The Phase 6 residual, now re-measured against a drawn layout |
 | 2.4 | **The editor reflects it live.** Leave `crossover layout` open on A throughout 2.1 | The new screen appears within a second or two, and an unplugged one disappears the same way — **alongside** an unsaved drag, not instead of it (E-6c, here against a real second machine) |
 | 2.5 | **A partially unmatched arrangement.** Power off or unplug the monitor a drawn span depends on, and leave it off | The drawn-but-absent monitor **keeps its place** on the canvas but loses its native-resolution line from the label — the mirror of the ghosted `(unplaced)` treatment a *live* monitor the drawing does not place would get. The worker logs the degradation rather than going quiet. Crossings through that screen's spans stop; every other span keeps working. Nothing is *rejected* — an arrangement legitimately names screens that are not attached right now (ADR 0018's 2026-08-21 amendment), which is what lets a drawing survive an undock |
+| 2.6 | **Monitor identity is stable across everything that is not a port move** (feature/185; found on machine B, 2026-12-01). On machine B (PicklesWorkDell: laptop panel, DELL U2720Q, DELL U3225QE, the U3225QE abutting A), with the arrangement drawn once after upgrading both machines, record B's monitor ids from `~/.crossover/state/topology.json` on B (`self.monitors[]`, each with its `id` and `label`; setup step 3), then **close and open the lid**, **sleep and wake**, **reboot**, and **undock and re-dock on the same connectors**, re-reading the ids from the same file after each. Then, with the cursor on A and the session up, **lock B's screen** (Win+L) and unlock it, **trigger a UAC prompt** on B and dismiss it, and, if available, **open and close an RDP session** to B, re-reading the file after each. Finally, **with the cursor on B**, lock B (Win+L) and trigger a UAC prompt on B, then unlock / dismiss and cross back to A | Every monitor id is **identical** before and after each step, whatever order the OS lists the screens in afterwards (compare against the ids in the first reading, not against `DISPLAYn`), and **the drawn layout survives with no redraw**: the crossing onto the U3225QE still lands on the U3225QE, never on the laptop panel, and the way back from it still works with the lid closed. Then **move one monitor's cable (or the dock) to a different port**: that one id **changes**, the monitor reads as *unknown* (inert, with the unmatched-arrangement warning from 2.5), and nothing crosses onto a different screen — the safe failure. Also record two things the amendment marks as unverified: whether the ids really survive sleep and reboot, and what the log says for any monitor whose identity could not be resolved (it must be omitted and logged, never given an enumeration name). Across the lock, UAC, and RDP steps the monitor report **must not empty** — `self.monitors[]` on B and `peer.monitors[]` on A keep B's screens under the same ids (an RDP session may add or swap a virtual display while it is open, but B's ids are back unchanged once it closes) — and **no false no-way-back warning** appears on A. With the cursor on B when it locks or raises UAC, control **returns to A** (the feature/87 secure-desktop release), and after unlocking the drawn way back from B to A works again within a couple of seconds. If a drawn crossing gives no span *back* from the peer, a **no-way-back** warning appears at adoption or on change |
+| 2.7 | **Display off while controlled** (feature/195; B needs only Modern Standby). Control B from A. (a) Click Start → Power → Sleep on B. (b) Wake B, take control again and repeat **holding Shift on A** through the click until B's screen is dark, then for ten seconds more. (c) After each release, without crossing deliberately, jitter A's mouse a few pixels at the shared edge. (d) Start Crossover on B with B's display off, then turn the display on and take control. (e) Control B from A with **A's** display timeout at 1 minute, and work on B for two minutes. (f) Set **B's** display timeout to 1 minute, control B from A and move the mouse continuously for two. (g) Take control of B by the console (`c`; there is no global hotkey) instead of crossing; sleep B, then jitter A's mouse where it rests. (h) After (a), slide A's cursor along the shared edge past the end of that monitor's edge (onto a neighbouring monitor if there is one) and back. | (a)(b) B's log has `console display turned off; ending any control a peer has of this machine` and the notice `PeerControlLostToDisplayOff` (not `PeerControlRevoked` or `PeerControlLostToDesktop`: those are other paths), and A logs its control ended within about 1 s of Kernel-Power 506 on B. B **stays asleep**: no Kernel-Power 507 until it is woken on purpose. Record any 507 and its reason: in (b) the release itself injects Shift's key-up on B as the screen goes dark, and whether that wakes it is unverified. The release frame races B's freeze; if A gets none, its control ends at the keepalive (15 s), and B must still have stopped injecting. After B wakes, no key is held on either machine. (c) A does not cross back and B stays asleep: the cursor rests on the crossing column, disarmed for less than 24 px of travel. Moving further in and back to the edge is a real crossing and does wake B. (d) At startup B logs `console display: first state reported`; if that state was Off, also one `console display turned off` line with nothing to release (no notice). Control is granted and kept. (e) A keeps control of B throughout, whether or not A's screen goes dark. (f) **A drop mid-work is a fail**: B's display must not idle off, and no release be logged, while it is being driven. (g) Record where A's cursor rests and whether jitter there crosses: only a cursor resting within the margin of an edge is disarmed. (h) Record whether the return to the edge crosses: travel past the end of the edge re-arms it by design, so it is expected to |
 
 *A failure in this pass:* a transfer firing by itself on a layout change
 (the detector re-derived but did not re-prime — a moved edge must never be
@@ -1729,9 +1812,12 @@ The lines Pass 2 is anchored to, all from the worker log:
 
 ```
 display topology changed; the crossing spans follow the new layout   monitors=[…] crossings=…
-edge: none of this machine's live screens matches the drawn arrangement; crossing by
-  cursor is off until one does (local input, the console, and the escape gesture still
-  end a grant)                                                revision=… publication=… monitors=…
+edge: none of this machine's live screens is placed in the drawn arrangement (their ids
+  do not match it); crossing by cursor is off until one is (local input, the console, and
+  the escape gesture still end a grant)                       revision=… publication=… monitors=…
+edge: the drawn arrangement places this machine's live screens, but none of them touches
+  the peer's, so there is no crossing from this machine right now (local input, the
+  console, and the escape gesture still end a grant)          revision=… publication=… monitors=… placed=…
 edge: the display stopped reporting its monitors; seamless detection is suspended
   until it answers again
 edge: the display is answering again; seamless detection resumes
@@ -1997,7 +2083,7 @@ whatever else the session showed.
 |---|---|
 | A layout drawn in the editor produces crossings that match it, **including a seam between two monitors of the same machine** and **a corner where three monitors meet** | 1.1–1.4 (the loop closes), **1.6** (the same-machine seam), **1.7** (the three-way corner), 1.9 (span boundaries), 1.10 (an inert edge portion). Baseline contrast: 0.3 |
 | Mixed DPI and mixed resolution behave: a pointer leaving a 4K monitor at 40 % of its edge arrives at 40 % of the adjacent edge, whatever the scaling | **1.8** (measured with a ruler, both directions). Single-machine companion: docs/TESTING.md §3.2 E-2 |
-| A display added, removed, or rearranged at runtime updates the layout **without a restart and without a stuck cursor** | **2.1** (cursor local), **2.2** (mid-control — the stuck-cursor half), 2.3 (power-off vs. unplug), 2.4 (editor live), 2.5 (partially unmatched). Baseline: 0.6 |
+| A display added, removed, or rearranged at runtime updates the layout **without a restart and without a stuck cursor** | **2.1** (cursor local), **2.2** (mid-control — the stuck-cursor half), 2.3 (power-off vs. unplug), 2.4 (editor live), 2.5 (partially unmatched), **2.6** (monitor ids survive lid, sleep, reboot and dock re-plug, so the layout needs no redraw). Baseline: 0.6 |
 | The arrangement **survives restart**, and two machines that disagree **resolve observably** rather than silently mis-crossing | **3.1** (disagreement, both diagnostics), **3.2** (restart), 3.3 (revision numbering), 1.5 (persisted and upgraded), 4.1 (a config that cannot be trusted degrades rather than mis-crossing) |
 | No regression in seamless transfer's existing guarantees: control returns at the reverse edge, no stuck keys, no cursor left hidden | **All of Pass 0** (0.1–0.6), plus 2.2 (mid-control change), 1.9 (no bounce), 4.2 (the editor stays diagnosable when the worker's report goes away), 4.3 (worker death mid-edit). Clipboard sync must also keep working throughout — copy across at points in every pass |
 

@@ -445,6 +445,11 @@ impl SessionListener {
     /// Accept one inbound connection and establish it fully (TLS with
     /// mandatory client auth, Hello, negotiation) before returning.
     ///
+    /// `local.trust` was read before the wait for a connection began, which
+    /// can be long; a caller that must judge the connection against the
+    /// store as it stands when the connection *arrives* uses
+    /// [`Self::accept_connection`] and reads the store in between.
+    ///
     /// # Errors
     ///
     /// Any [`SessionError`]: untrusted or misbehaving peers fail here and
@@ -454,10 +459,56 @@ impl SessionListener {
         local: &LocalNode<'_>,
         options: &SessionOptions,
     ) -> Result<EstablishedSession, SessionError> {
+        self.accept_connection()
+            .await?
+            .establish(local, options)
+            .await
+    }
+
+    /// Accept one inbound TCP connection and nothing more.
+    ///
+    /// What comes back is a [`PendingInbound`]: a connection with no
+    /// identity, no send or receive surface, and no way to become a session
+    /// except [`PendingInbound::establish`] (threat T8). Splitting the wait
+    /// from the handshake lets the caller read the trust store *after* the
+    /// connection arrives, so a revocation made while the listener sat idle
+    /// already applies to it (SECURITY.md §4, T6).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Io`] if the accept itself fails.
+    pub async fn accept_connection(&self) -> Result<PendingInbound, SessionError> {
         let (tcp, remote) = self.tcp.accept().await?;
         let session_id = Uuid::new_v4();
         tracing::debug!(session_id = %session_id, remote = %remote, "inbound connection");
+        Ok(PendingInbound { tcp, session_id })
+    }
+}
 
+/// An accepted TCP connection that has not authenticated: `CONNECTING`, on
+/// the listening side. Deliberately inert — it carries no peer identity and
+/// cannot send or receive application frames; the only thing to do with it
+/// is [`Self::establish`] it, or drop it.
+pub struct PendingInbound {
+    tcp: TcpStream,
+    session_id: Uuid,
+}
+
+impl PendingInbound {
+    /// Run TLS with mandatory client auth against `local.trust`, then the
+    /// `Hello` exchange and negotiation, bounded as a whole by
+    /// [`SessionOptions::establish_timeout`].
+    ///
+    /// # Errors
+    ///
+    /// Any [`SessionError`]: untrusted or misbehaving peers fail here and
+    /// never reach the caller as a session.
+    pub async fn establish(
+        self,
+        local: &LocalNode<'_>,
+        options: &SessionOptions,
+    ) -> Result<EstablishedSession, SessionError> {
+        let Self { tcp, session_id } = self;
         let result = tokio::time::timeout(options.establish_timeout, async {
             tcp.set_nodelay(true)?;
             let acceptor = TlsAcceptor::from(std::sync::Arc::new(server_tls_config(

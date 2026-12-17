@@ -124,6 +124,7 @@ async fn connected_pair_with(
             &events_tx,
             &mut outbound_rx,
             &mut shutdown_rx,
+            &mut crossover_core::ResumeWatch::never(),
             &keepalive,
         )
         .await

@@ -254,7 +254,9 @@ pub trait InputCapture: Send + Sync {
 
     /// Whether the user asked to release control via the platform escape
     /// gesture since the last poll — both Control keys, on Windows
-    /// (ADR 0008). Read-and-clear: a caller polling this true releases
+    /// (ADR 0008) — or did something that leaves this machine and so ends
+    /// control the same way: Win+L, which locks it (ADR 0007's 2026-12-01
+    /// addendum). Read-and-clear: a caller polling this true releases
     /// control. It exists because, once the keyboard is captured, every
     /// ordinary key goes to the peer, so the usual console command cannot
     /// reach the user; the escape is caught in the hook and never
@@ -268,14 +270,41 @@ pub trait InputCapture: Send + Sync {
     ///
     /// This is a **system-wide** query, independent of whether capture is
     /// active — it reports physical local input as well as injected input.
-    /// The control driver uses it as the cursor fail-safe (ADR 0009): while
-    /// the cursor is hidden and this machine is *not* driving the peer,
-    /// fresh local input means the user is here, so the cursor is shown
-    /// again. Platforms without the query keep the default and simply do
-    /// not offer the fail-safe.
+    /// The control driver uses it twice (ADR 0009): as the cursor fail-safe
+    /// (while the cursor is hidden and this machine is *not* driving the
+    /// peer, fresh local input means the user is here, so the cursor is
+    /// shown again), and as the controlled-side reclaim (while a peer drives
+    /// this machine, fresh input that is not our own injection means the user
+    /// is here, so the grant is given up). Platforms without the query keep
+    /// the default and simply offer neither.
     fn last_input_tick(&self) -> Option<u32> {
         None
     }
+
+    /// The current tick on the **same clock** as
+    /// [`last_input_tick`](Self::last_input_tick) (milliseconds since boot,
+    /// wrapping, on Windows), or `None` if unavailable.
+    ///
+    /// The control driver stamps each injection it makes with this, so a
+    /// last-input tick that lands just after an injection can be attributed
+    /// to that injection rather than to the user (ADR 0009's 2026-12-04
+    /// amendment). Platforms without it keep the default, and the reclaim
+    /// then treats every changed tick as the user's.
+    fn current_tick(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// Which secure-desktop screens the peer now controlling this machine may
+/// drive (ADR 0024): its per-peer grants, as the control engine knows them.
+/// The default, nothing, is what applies whenever no peer controls this
+/// machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SecureDesktopPermit {
+    /// The lock and sign-in screen of a locked session.
+    pub sign_in_screen: bool,
+    /// An elevation prompt in an unlocked session.
+    pub elevation_prompt: bool,
 }
 
 /// Injects pointer and keyboard input on this machine.
@@ -293,6 +322,25 @@ pub trait InputInjector: Send + Sync {
     /// events. Success does **not** guarantee the destination window
     /// received them (UIPI, R-1).
     fn inject(&self, events: &[InputEvent]) -> Result<(), InputError>;
+
+    /// Replay `events` — releases this machine *synthesizes* because
+    /// control is ending or narrowing (`ReleaseAllInput`, FR-4.4), not
+    /// input the controller forwarded.
+    ///
+    /// The distinction matters where releasing a key with nothing since its
+    /// press is itself a gesture: on Windows, a Windows key pressed and
+    /// released alone opens the Start menu, so a release-all that lets go
+    /// of a forwarded Win would open it on a machine where the user tapped
+    /// nothing (ADR 0007, 2026-12-01). Implementations may add what keeps
+    /// such releases inert; forwarded input goes through [`Self::inject`]
+    /// untouched, so a real tap still acts. The default is [`Self::inject`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::inject`].
+    fn release_held(&self, events: &[InputEvent]) -> Result<(), InputError> {
+        self.inject(events)
+    }
 
     /// Place the pointer at an absolute `position` on the primary display
     /// (top-left origin, the same pixel space [`DisplayInfo`] reports).
@@ -315,5 +363,14 @@ pub trait InputInjector: Send + Sync {
     /// (feature/87). Defaults to `true` for platforms without the concept.
     fn can_inject(&self) -> bool {
         true
+    }
+
+    /// Say which secure-desktop screens the controlling peer may drive
+    /// (ADR 0024). The control engine calls it whenever a grant starts,
+    /// changes, or ends. A platform that can inject on the secure desktop
+    /// only does so for a screen `permit` covers, and reports
+    /// [`Self::can_inject`] accordingly. Others ignore it.
+    fn permit_secure_desktop(&self, permit: SecureDesktopPermit) {
+        let _ = permit;
     }
 }

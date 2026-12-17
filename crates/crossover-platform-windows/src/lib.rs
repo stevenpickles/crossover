@@ -17,6 +17,13 @@ pub mod clipboard;
 pub mod cursor;
 #[cfg(windows)]
 pub mod display;
+// The SYSTEM input injector's pipe, worker handle, and input-desktop
+// primitives (ADR 0024).
+#[cfg(windows)]
+pub mod desktop_input;
+// Conversions between the platform's input events and the desktop pipe's
+// (ADR 0024): pure and deliberately not Windows-gated, for `edid`'s reason.
+pub mod desktop_events;
 // Pure DIB header arithmetic, deliberately not Windows-gated so the fuzz
 // harness can build it on Linux: the one image computation that
 // peer-originated bytes reach (ADR 0016's 2026-09-28 amendment).
@@ -30,13 +37,41 @@ pub mod edid;
 pub mod file_blob;
 #[cfg(windows)]
 pub mod image_convert;
+// Pure routing of injected input between the worker and the injector
+// (ADR 0024), not Windows-gated.
+pub mod injection_route;
+// Pure injector supervision (ADR 0024), not Windows-gated, like
+// `worker_supervisor`.
+pub mod injector_supervisor;
 #[cfg(windows)]
 pub mod input;
 #[cfg(windows)]
 pub mod keymap;
 #[cfg(windows)]
 pub mod link;
+// The SYSTEM injector's machine switches (ADR 0024): the file format, the
+// route rule, and the trust rule are pure and deliberately not
+// Windows-gated, for `edid`'s reason; reading and writing the file is the
+// Windows-only half beside it.
+pub mod machine_switches;
+#[cfg(windows)]
+pub mod machine_switches_file;
+// Pure monitor-identity canonicalisation and its cache (ADR 0018),
+// deliberately not Windows-gated for `edid`'s reason: the string-in /
+// id-out half and the refresh rules are tested on every CI OS, though only
+// the Windows backend can fetch the device paths they consume.
+pub mod monitor_identity;
+// Pure reserved-chord rule (ADR 0007's 2026-12-01 addendum), deliberately
+// not Windows-gated for `edid`'s reason: the keyboard hook's Win+L decision
+// is unit-tested on every CI OS, though only the Windows hook calls it.
+pub mod reserved_chord;
+#[cfg(windows)]
+pub mod routed_input;
+#[cfg(windows)]
+mod secure_cursor;
 
+#[cfg(windows)]
+pub mod power;
 /// Bounded shutdown for the Win32 message-pump threads (see the module).
 /// Windows-gated with its callers: it logs through `tracing`, which is a
 /// dependency only on Windows.
@@ -48,6 +83,15 @@ pub mod secure_storage;
 pub mod service;
 #[cfg(windows)]
 pub mod service_daemon;
+// Keys held when capture starts (ADR 0007, feature/197). Pure, deliberately
+// not Windows-gated for `edid`'s reason: unit-tested on every CI OS, though
+// only the Windows hook calls it.
+pub mod seeded_keys;
+// End-of-session coordination between the capture window and the
+// application (feature/187). Plain `std`, deliberately not Windows-gated, so
+// it is unit-tested on every CI OS and the application can register its
+// listener unconditionally; only the Windows capture window ever fires it.
+pub mod session_end;
 #[cfg(windows)]
 pub mod spool;
 #[cfg(windows)]
@@ -84,6 +128,10 @@ pub use input::WindowsInputInjector;
 #[cfg(windows)]
 pub use link::WindowsLinkStateProbe;
 #[cfg(windows)]
+pub use power::WindowsResumeSource;
+#[cfg(windows)]
+pub use routed_input::RoutedInputInjector;
+#[cfg(windows)]
 pub use secure_storage::DpapiSecureStorage;
 #[cfg(windows)]
 pub use service::WindowsServiceManager;
@@ -95,7 +143,9 @@ pub use spool::WindowsSpoolStorage;
 pub use stdio::ensure_standard_streams;
 #[cfg(windows)]
 pub use virtual_file::WindowsVirtualFiles;
-pub use worker_supervisor::{SessionId, WorkerAction, WorkerSupervisor, WorkerSupervisorConfig};
+pub use worker_supervisor::{
+    SessionEvent, SessionId, WorkerAction, WorkerExit, WorkerSupervisor, WorkerSupervisorConfig,
+};
 
 /// Repoint invalid standard streams so output never panics in a console-less
 /// session — a no-op off Windows, where a service-launched process still has
@@ -130,6 +180,21 @@ pub fn set_process_dpi_awareness() {
 /// No-op off Windows: DPI awareness is a Win32 concept.
 #[cfg(not(windows))]
 pub fn set_process_dpi_awareness() {}
+
+/// Whether this thread runs per-monitor DPI aware, as
+/// [`set_process_dpi_awareness`] makes a process. For tests that check a
+/// binary sets it.
+#[cfg(windows)]
+#[must_use]
+pub fn process_is_per_monitor_dpi_aware() -> bool {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext,
+        GetThreadDpiAwarenessContext,
+    };
+    // SAFETY: both calls only read the calling thread's DPI context.
+    let awareness = unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) };
+    awareness == DPI_AWARENESS_PER_MONITOR_AWARE
+}
 
 /// One-line statement of this crate's responsibility.
 pub const CRATE_PURPOSE: &str =

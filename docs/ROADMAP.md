@@ -3,9 +3,10 @@
 > **Current phase: 9 — Cross-Platform Validation** (in progress; 9.0 done
 > 2026-09-28, 9.1 macOS started the same day.)
 >
-> **Released:** [v0.3.0](../CHANGELOG.md), 2026-10-02 — mid-phase, so the
-> pair can be tested on hardware with Phase 9.0 and the Windows half of ADR
-> 0016 in place.
+> **Released:** [v0.4.0](../CHANGELOG.md), 2026-12-17 — mid-phase, pulled
+> forward with ADR 0024's SYSTEM injector (virtual machine consoles, the
+> sign-in screen and UAC prompts), validated on the two-machine pair.
+> Before it, [v0.3.0](../CHANGELOG.md), 2026-10-02.
 >
 > **Last closed:** Phase 8 (Dynamic Display Topology), 2026-09-28 — the
 > drawn layout, shipped in [v0.2.0](../CHANGELOG.md) on 2026-09-01, passed
@@ -25,6 +26,13 @@
 > slices. A deliberate deviation from "each validated
 > before the next", recorded rather than drifted into.
 >
+>
+> **Pulled forward, Windows** (maintainer, 2026-12-16): the SYSTEM input
+> injector of [ADR 0024](adr/0024-secure-desktop-input.md) — driving a
+> focused VM console, the lock screen, and UAC prompts on the controlled
+> machine from its peer. A Phase 10 item built now because it blocks daily
+> use and needs no Mac; recorded under *Sequencing decisions*.
+>
 > **Next, in order** (Phase 9's milestones, detailed below):
 >
 > 1. **9.1 — macOS**, to full parity with Windows.
@@ -36,6 +44,12 @@
 > (being re-tested through a switch), and Phase 7's one remaining
 > follow-up, a ~72 ms tail in the interactive lane — both listed under the
 > phases that found them.
+>
+> **Open, being fixed:** monitor ids on Windows reshuffled under a lid
+> change and mis-mapped a drawn layout (found 2026-12-01, feature/185,
+> verified on hardware the same day). Its hardware check also found five
+> small follow-ups in other code, none blocking — all under Phase 8's
+> follow-ups.
 >
 > Keep this marker short: what the current phase is, what is next, what is
 > open. The history of how a phase was built and closed belongs in that
@@ -817,6 +831,80 @@ Carried out of the phase, none of them blocking:
 - **Phase 7's follow-ups** (the ~72 ms interactive-lane tail, the logoff
   relaunch, `0x40010004` labelled `crashed=true`) remain open, listed under
   Phase 7.
+- **A defect in the drawn topology's monitor identity, found on hardware
+  2026-12-01 and being fixed in feature/185.** The layout keyed monitors on
+  Windows' `szDevice` (`\\.\DISPLAYn`), an enumeration-order name. On
+  machine B, after a lid or display-set change, the three names permuted
+  (DISPLAY1/2/3 = internal/U2720Q/U3225QE became U2720Q/U3225QE/internal);
+  every id still existed, so the layout silently mapped A's edge onto the
+  laptop panel, and with the lid closed the return edge could vanish. This
+  is a defect in what the soak above signed off: the soak never changed the
+  display set under a *drawn* layout in a way that reordered names. The fix
+  is [ADR 0018](adr/0018-drawn-display-topology.md)'s 2026-12-01 amendment —
+  an id names the physical display connection — with a stable-id check in
+  [SOAK.md](SOAK.md) (2.6) to close it on hardware. A layout is redrawn
+  once after upgrading, and both machines must be upgraded together (no
+  protocol bump). Open follow-up: whether derivation should suppress spans
+  onto peer monitors the peer does not report; today only a warning marks a
+  crossing with no way back.
+  **Verified on hardware 2026-12-01** on the 0.4.0-dev.732 build (SOAK.md,
+  "Check 2.6 on hardware"): B's three ids held across lid, sleep and wake,
+  reboot, undock and re-dock, lock and UAC, and an unplanned dock failure.
+- **Found during that hardware check, outside feature/185's scope** (each
+  in code the branch does not touch; none left input stuck):
+  - **Slow reconnect after wake.** B (the dialer) took ~15–30 s to come
+    back: it learns its old session is dead only from the 15 s keepalive,
+    and attempts made while its network is still down grow the backoff
+    toward 30 s. Likely fix: on resume, drop the session and reset the
+    backoff. B's log around a wake would confirm which half dominates.
+    Fixed in feature/186 (2026-12-01); awaiting hardware confirmation,
+    which should also confirm one wake logs exactly one `system resumed`
+    line. A power callback landing after a fast post-wake reconnect may end
+    that fresh session once (one extra reconnect, not a loop).
+    feature/190 (2026-12-01) lets A replace the held session when the same
+    peer reconnects, closing the gap when only B slept. feature/193
+    (2026-12-01) ends the session cleanly at suspend so the controller gets
+    its cursor back at once. feature/195 (2026-12-02) ends a peer's control
+    when the controlled machine's display turns off, whatever turned it off;
+    awaiting hardware confirmation
+    (SOAK.md check 2.7).
+  - **The input-capture window briefly blocks Windows shutdown.** The
+    hidden `crossover-input-capture` window
+    (`crossover-platform-windows/src/capture.rs`) handles no
+    end-of-session message, so Windows waits on the worker. Handle it:
+    release all input, then exit promptly.
+    Fixed in feature/187 (2026-12-01); awaiting hardware confirmation.
+  - **The service relaunched the worker six seconds into a restart**, the
+    restart counterpart of the logoff relaunch closed in feature/177.
+    Fixed in feature/187 (2026-12-01). The 2026-12-02 check found a restart
+    slower than its settle window still relaunching; feature/196 makes the
+    relaunched worker wait out the logoff; awaiting hardware confirmation.
+  - **Win+L on the controller leaks a bare `l` to the peer.** Windows
+    consumes Win+L to lock the controller, but the hook still forwards the
+    L press; Win itself is released, so nothing is held. Win+L cannot be
+    suppressed by a hook, so the fix is to drop the key that coincides with
+    the desktop switch, or to document it.
+    Fixed in feature/188 (2026-12-01); awaiting hardware confirmation.
+    feature/194 (2026-12-01) masks Win releases so neither machine's Start menu opens on hand-back or crossing.
+    Its hardware check (2026-12-02) found a Win held on A across the crossing
+    and released on B opening B's Start menu. feature/197 (2026-12-02) keeps
+    a key held before capture on the machine where it was pressed, awaiting
+    hardware confirmation. It also closes the Shift/Control/Alt key-state
+    staleness across a capture start that feature/188 left as a follow-up in
+    ADR 0007; the navigation and keypad keys are excluded (same ADR).
+  - **A misleading edge warning.** "none of this machine's live screens
+    matches the drawn arrangement" (`crossover-core/src/edge_driver.rs`)
+    fires whenever the derived map has no crossings, including when a
+    screen *is* matched but abuts nothing — say "no crossing" instead.
+    Fixed in feature/189 (2026-12-01).
+- **Found on hardware 2026-12-04, outside any open branch's scope:**
+  - **The controlled machine handed control back on its own.**
+    `PeerControlReclaimedLocally` ended 25 of 124 grants while only A was
+    used, mostly after clicks on B. Suspected: the tick of our own injection
+    lands after the reclaim's re-baseline. feature/198 (2026-12-04) treats
+    a changed tick within 500 ms of our last injection as ours and logs the
+    timings (ADR 0009's 2026-12-04 amendment); awaiting hardware
+    confirmation (SOAK.md, "Check: no false hand-back").
 
 ### How the phase was built
 
@@ -1053,10 +1141,29 @@ clipboard formats
 (e.g. HTML), drag-and-drop, software updates, diagnostics UI, optional
 secure WAN operation.
 
+Already pulled forward (see *Sequencing decisions*, 2026-12-16): the SYSTEM
+input injector of [ADR 0024](adr/0024-secure-desktop-input.md) — its
+user-desktop, sign-in-screen, and elevation-prompt routes, built together.
+Signing in before any user has (its Stage 2) stays here, after its own
+ADR.
+
 ## Sequencing decisions
 
 Why the phases are in the order they are. Newest first; accepted ADRs
 that name an older phase number are left as written.
+
+**SYSTEM input injector pulled forward (2026-12-16):** maintainer decision.
+On the maintainer's own pair, a focused VMware Workstation VM on the
+controlled machine drops every event the high-integrity worker injects,
+and accepts the same events injected as SYSTEM (measured; [ADR
+0024](adr/0024-secure-desktop-input.md) case 3). Working in those VMs from
+the other machine is daily use, so ADR 0024's injector — with its
+user-desktop, sign-in-screen, and elevation-prompt routes, built together
+— is built now, during Phase 9, rather than in Phase 10. It is
+Windows-only and needs no Mac, so it does not compete with the macOS
+slices waiting on hardware. Phase 9's exit criteria and the current-phase
+marker are unchanged. A deliberate deviation, recorded rather than drifted
+into, like the one for the unavailable Mac.
 
 **Phase 9 scope (2026-09-28):** maintainer decisions, taken when Phase 8
 closed. Phase 9 is finished only at **full comparable functionality** —

@@ -59,6 +59,25 @@ pub fn open_link_state_probe() -> std::sync::Arc<dyn crossover_platform::LinkSta
     }
 }
 
+/// Open the platform's system-resume source (docs/ARCHITECTURE.md §5.3).
+///
+/// Infallible here for the same reason as the link probe: a run that
+/// cannot hear the machine wake still works, it just reconnects after a
+/// wake at keepalive speed. Platforms with no implementation get the
+/// fallback that never reports a resume — exactly the behaviour before
+/// resume notification existed.
+#[must_use]
+pub fn open_resume_source() -> Box<dyn crossover_platform::SystemResumeSource> {
+    #[cfg(windows)]
+    {
+        Box::new(crossover_platform_windows::WindowsResumeSource)
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(crossover_platform::NoResumeSource)
+    }
+}
+
 /// Open the platform clipboard provider.
 ///
 /// # Errors
@@ -323,7 +342,9 @@ pub fn open_input() -> anyhow::Result<(
     use anyhow::Context;
     let capture =
         crossover_platform_windows::WindowsInputCapture::new().context("starting input capture")?;
-    let injector = crossover_platform_windows::WindowsInputInjector::new();
+    // Through the SYSTEM injector where it serves the desktop with input
+    // (ADR 0024), and SendInput everywhere else.
+    let injector = crossover_platform_windows::RoutedInputInjector::new();
     Ok((std::sync::Arc::new(capture), std::sync::Arc::new(injector)))
 }
 

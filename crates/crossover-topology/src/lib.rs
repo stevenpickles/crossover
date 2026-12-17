@@ -51,6 +51,7 @@
 
 pub mod bounded;
 pub mod device;
+pub mod health;
 pub mod layout;
 pub mod monitor;
 
@@ -66,6 +67,9 @@ pub mod state;
 
 pub use bounded::bounded_seq;
 pub use device::{DEVICE_ID_BYTES, DeviceId, DeviceIdParseError};
+pub use health::{
+    LEGACY_MONITOR_ID_PREFIX, is_legacy_monitor_id, stale_legacy_ids, unreturnable_bridges,
+};
 pub use layout::{
     DevicePair, Layout, LayoutError, LayoutRect, MAX_LAYOUT_COORDINATE, MAX_LAYOUT_MONITORS,
     MAX_MONITOR_EXTENT, MAX_MONITORS_PER_MACHINE, MAX_SCALE_PERCENT, MIN_SCALE_PERCENT, MonitorKey,

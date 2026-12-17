@@ -67,10 +67,19 @@ crossover/
                                     #   edge.
         crossover/                  # the binary: CLI, config, wiring, worker
         crossover-svc/              # the service daemon (ADR 0011): a minimal
-                                    #   Windows LocalSystem launcher. Depends
+                                    #   Windows LocalSystem launcher of the
+                                    #   worker and, when a machine switch is
+                                    #   on, the input injector. Depends
                                     #   ONLY on crossover-platform-windows —
                                     #   never on core/protocol/security — so the
                                     #   privileged process links no network code.
+        crossover-desktop-input/    # the SYSTEM input injector (ADR 0024): fed
+                                    #   by the worker over one pipe, it injects
+                                    #   where the worker cannot (VM consoles,
+                                    #   the sign-in screen, UAC prompts). Held
+                                    #   to crossover-svc's rule — platform
+                                    #   crates and the pipe codec only — and a
+                                    #   test checks the resolved graph.
         crossover-layout/           # the display layout editor (ADR 0019): an
                                     #   egui/eframe window the user opens on
                                     #   demand. Depends on the GUI stack and
@@ -95,6 +104,9 @@ crossover/
                                     #   plus (behind the non-default `config`
                                     #   feature) the [layout] config writer and
                                     #   the worker→editor state-file schema
+        crossover-desktop-pipe/     # the worker↔SYSTEM-injector pipe codec
+                                    #   (ADR 0024): fixed, bounded messages,
+                                    #   NO dependencies at all, pure Rust
     tools/
         test-peer/                  # headless scriptable peer (see TESTING.md)
     tests/                          # cross-crate integration tests
@@ -169,6 +181,7 @@ trait DisplayProvider     // enumerate displays, dimensions, positions, DPI
 trait CursorController    // query/set pointer position, hide/show
 trait SecureStorage       // protect private key material at rest
 trait LinkStateProbe      // is the local interface carrying this peer up?
+trait SystemResumeSource  // tell me when the machine wakes from sleep
 ```
 
 Guidelines:
@@ -196,8 +209,14 @@ Guidelines:
   - `monitor_layout()` — adds the per-monitor identity a drawn layout
     addresses (ADR 0018). **Also a hot query**: with a drawn arrangement
     in force this is what edge detection polls, because matching a live
-    screen to a drawn rectangle is a match on device string. It must stay
-    about as cheap as `monitors()`.
+    screen to a drawn rectangle is a match on its id. The id names the
+    physical display *connection*, never an enumeration-order name such as
+    Windows' `szDevice`, and a monitor whose identity cannot be resolved
+    has no id (ADR 0018, 2026-12-01 amendment). It must stay about as
+    cheap as `monitors()`, so a backend that resolves identity through a
+    slower API (Windows' `DISPLAYCONFIG`) caches it, refreshing on a
+    change of the live set and after a maximum age, and yields no id —
+    never a stale one — when a refresh fails.
   - `monitor_descriptions()` — adds what the platform *says about* a
     monitor rather than where it is: the human-readable name the editor
     captions with, and the panel's physical size in millimetres, which the
@@ -544,9 +563,197 @@ IDLE → CONNECTING → AUTHENTICATING → NEGOTIATING → ESTABLISHED
   transfer fallback above.
 - Every session captures a `LinkDiagnostics` at establishment — the peer
   socket address it actually uses, plus the platform's `LinkStateProbe` —
-  so the disconnect record can name the *local* link state (§10). It is read
-  only on the way to a log line: `RECONNECT_WAIT` and its backoff are
-  identical whatever it says.
+  so the disconnect record can name the *local* link state (§10). Beyond
+  that log field it has exactly one effect, in `RECONNECT_WAIT` (below): the
+  link *rising* cuts the wait short. Nothing it reports ever delays or
+  prevents an attempt.
+- **Reconnect after a wake** (hardware check 2026-12-01: the dialing laptop
+  took 15–30 s to come back). A session held across sleep carries no traffic
+  while the machine is away, so on wake it looks healthy until its own
+  keepalive times out — and attempts made while the network is still
+  returning (a dock's Ethernet takes seconds) fail with "network
+  unreachable" and grow the backoff toward its 30 s ceiling. So:
+  - The worker hears the wake itself, through `SystemResumeSource` (Windows:
+    `RegisterSuspendResumeNotification` with a callback, reporting only
+    `PBT_APMRESUMEAUTOMATIC` as a resume; suspend is a separate
+    registration, below; other platforms: a no-op until ported). It
+    runs in the user session (ADR 0011), so the service launcher stays out
+    of it. Core's `resume` module fans the one callback out over a bounded
+    `watch`, so resumes a busy holder missed coalesce into one. The callback
+    only bumps that watch; the line
+    `system resumed; ending the suspect session and reconnecting now` is
+    logged from a task on the runtime, never on the power manager's thread,
+    where a blocking log writer would stall the OS. Because it is written
+    from the runtime, it may appear *after* the lines that act on the same
+    wake — the supervisor's `abandoning a connect attempt…` or a session
+    ending on resume — so read the lines around a wake as a group, not by
+    order.
+  - Every backoff reset a rising link causes is logged
+    (`local link to the peer came up; retrying now`), whether it is seen
+    while waiting or in the reading taken before an attempt. The first
+    reading only seeds the link baseline — at startup, or when a peer named
+    by hostname first gets an address — and is never itself a rise.
+  - **Either role** ends a session it holds at the resume, as
+    `SystemResumed`, through the ordinary disconnect path — so control ends
+    and held input is released exactly as for any other loss. On the
+    listener that also frees the one-session accept loop for the dialer's
+    reconnect instead of holding it for a keepalive timeout on a dead
+    session. On the listener a watch is taken per session, after it is
+    established, so a session accepted just after a wake is never ended by
+    that wake. The dialer instead holds one watch for the supervisor's
+    life: a resume is consumed by whichever step is running — the session,
+    the connect attempt, or the backoff wait — so it acts exactly once and
+    never carries over to end a later session. A resume that was only a
+    brief blip costs one reconnect.
+  - The dialer retries **immediately**, with the backoff reset. A resume
+    also abandons a connect attempt in flight (its SYN went out before the
+    sleep) and cuts a backoff wait short.
+  - The supervisor samples `LinkStateProbe` before every attempt and polls
+    it every 500 ms while waiting (only when it can answer: a probe exists
+    and the peer address is known), and treats the link going from
+    down-or-unknown to **up** as the same reset: failures while the wire
+    was down said nothing about the peer. Sampling before the attempt means
+    a link that rises *during* an attempt still counts. Only the edge counts
+    — a link that is up throughout never shortcuts the backoff — and a rise
+    resets the backoff **at most once per `reset_after` (30 s)**, so a link
+    that oscillates (Wi-Fi roaming, a flaky dock) against a peer that is
+    genuinely gone cannot pin retries at the floor delay. A resume reopens
+    that window: the network's return after a wake always counts.
+  - Accepted edges, both bounded: tokio's clock on Windows counts through
+    sleep, so the keepalive may end the old session and a fast reconnect
+    may be up before the power callback lands; the resume then ends that
+    fresh session once — one extra reconnect, not a loop. And the
+    listener's accept is not abandoned on a resume: a handshake in flight
+    across the sleep fails on its own within the establishment timeout.
+- **End the session at suspend** (feature/193; hardware check 2026-12-01:
+  A controlled B, B was put to sleep, and A's cursor stayed parked on B's
+  dark screen until A's keepalive gave up 15 s later — B gave no notice).
+  The worker now hears the suspend coming and ends its sessions while the
+  network is still up, so the peer sees a clean close at once:
+  - `SystemResumeSource::subscribe_suspend` delivers it (Windows: a second
+    `RegisterSuspendResumeNotification` callback filtered to
+    `PBT_APMSUSPEND`; other platforms: the trait's no-op default). Whether
+    it can be acted on as Modern Standby begins is not established: on the
+    one laptop checked (S0 Low Power Idle only, 2026-12-02) the suspend was
+    logged only at wake, within 20 ms of the resume and about 1.5 min after
+    standby began; the process may have been frozen in between. The display
+    rule below is meant as the earlier signal; that it arrives before the
+    freeze awaits a hardware check. The callback only bumps a second generation
+    counter in core's `resume` module — no allocation, no log, no blocking
+    — because the power manager is waiting on it. A refused suspend
+    subscription is logged and leaves resume handling intact.
+  - On the signal the run issues `ReleaseControl`, the ordinary release
+    path: a controller sends `ReleaseAllInput` and `ControlRelease`, a
+    controlled machine releases what it injected and hands the cursor back.
+    One release ends one control axis (outbound first, as for the
+    console's release); should both be live, the session close ends the
+    other. Every session meanwhile keeps flushing its outbound queue for
+    `SUSPEND_RELEASE_FLUSH` (200 ms), so the release **normally** reaches
+    the peer before the close — it travels the suspend task → control
+    driver → mux → outbound queue, which nothing orders against the
+    flush timer — then closes TLS within the rest of `SUSPEND_BUDGET`
+    (500 ms) and reports `SystemSuspending` (counted as
+    `system_suspending`). The peer sees `PeerClosed` and ends control as
+    for any disconnect (`SessionLost`), which also covers a release that
+    missed the window.
+  - **The budget is a race, not a guarantee.** Windows gives power
+    callbacks about two seconds in total, shared with every subscriber,
+    and does not wait for work they merely start. If the machine sleeps
+    before the close is sent — or work was already in flight when the
+    suspend landed (a stalled write, or a `dispatch_frame` waiting to hand
+    an inbound frame to the application, each bounded only by its own
+    keepalive-derived timeout), which the budget does not cut short —
+    nothing is lost but speed: the peer's keepalive ends the session as it
+    did before.
+  - **The dialer does not redial while suspending.** A session ended at
+    suspend, or a connect attempt the suspend abandons, waits for the
+    resume (which reconnects at once, as above) and ignores the link
+    meanwhile, since a link falling as the machine sleeps is no reason to
+    dial. The wait is bounded by `SUSPEND_REDIAL_FALLBACK` (30 s) for a
+    suspend that was announced and then vetoed without a resume. When a
+    resume and a suspend are both unseen, the resume wins and the suspend
+    is discarded: a machine found already awake never ends a session for
+    the sleep before it. The same rule keeps the suspend's release from
+    firing after the wake, and the reconnect wait is biased toward the
+    resume so its deadline, ready at the same moment, cannot win.
+  - **The listener holds its accepts while suspending.** The awake peer
+    redials within a second of the close; accepted before the process
+    froze, that session would have taken its resume watch after the
+    suspend, never hear of it, and the machine would sleep holding it.
+    So once a session ends with a suspend pending — whatever ended it —
+    the listener accepts nothing, and closes a same-peer replacement it
+    adopted during the flush, until the resume (bounded by
+    `SUSPEND_REDIAL_FALLBACK`). Connections that arrive meanwhile wait in
+    the kernel's accept queue.
+- **End a peer's control when the console display turns off** (feature/195;
+  any controlled Windows machine, whatever turned the display off, an idle
+  timeout included; not limited to Modern Standby;
+  hardware check 2026-12-02: B entered Modern Standby while A controlled it
+  with Shift held. Control was not released, and B woke at once, the
+  Kernel-Power 507 event giving "Input Keyboard" as the reason).
+  - `SystemResumeSource::subscribe_display` reports the display's state
+    (Windows: `PowerSettingRegisterNotification` for
+    `GUID_CONSOLE_DISPLAY_STATE`, in callback form; other platforms: the
+    no-op default). The platform forwards states only. Core's `resume`
+    module decides what is a display *turning* off: the display is taken to
+    be on until reported otherwise, so a first `Off` always counts, whether
+    or not the platform announces the current state on registration;
+    dimming is not off; a repeat is not a second time; and a display back
+    on before anyone looked is discarded. A worker started with the display
+    already off releases once, to no effect: the run subscribes before it
+    dials or listens, so no peer holds control. On one desktop measured the
+    first report arrived within a millisecond of registering, from another
+    thread; that it precedes any control a peer could take afterwards rests
+    on that timing, not on an ordering in the code. The first state reported
+    is logged (`console display: first state reported`), from the runtime.
+  - The run then logs `console display turned off; ending any control a peer
+    has of this machine` and sends the control driver `DisplayOff`, which
+    gives up the **controlled** axis only, as a secure-desktop switch does:
+    release what the peer held here, tell it to release, and notify
+    `PeerControlLostToDisplayOff`, distinct from every other release so a
+    log says which path fired. It is not `ReleaseControl`: that ends this
+    machine's own control of a peer first, and a controller's screen may
+    idle off while its user works on the peer.
+  - **Sessions stay up.** A display turning off is often only an idle
+    timeout on a machine that keeps running, and it has no resume to end a
+    hold on reconnecting. Because no close follows to cover a lost release,
+    the task waits for room in a full control queue rather than dropping it.
+  - **The release frame races the process being frozen**, as at suspend. If
+    it loses, this machine has still stopped injecting (input from a peer
+    that no longer holds control is dropped); the peer returns to local at
+    its keepalive timeout, as before.
+  - **Coming back is allowed.** The peer may cross onto the dark machine.
+    Whether its input then wakes the display is unverified.
+- **The listener replaces a held session when its own peer reconnects**
+  (feature/190). The resume rule above frees the listener only when the
+  *listener* slept. In the common case only the dialer slept, or its cable
+  or dock dropped. The dialer then redials within seconds of waking, but the
+  listener still holds the half-open session and used to leave the new
+  connection queued until its own keepalive (15 s) gave up. Now the listener
+  keeps accepting beside the session it holds, still **one handshake at a
+  time** under the establishment timeout. The trust store is read when each
+  connection arrives and **read again at adoption**, so a peer revoked
+  while its handshake was in flight is closed, not adopted. Both reads run on
+  the blocking pool, off the task that also drives the held session, so a
+  LAN host completing TCP connects cannot inject storage latency into it. A
+  connection that completes the whole establishment as the **same pinned
+  SPKI fingerprint** as the held session ends that session through its kill
+  switch. The session loop sees the kill only between frames, so it gets
+  `REPLACE_TEARDOWN_BUDGET` (2 s) to stop; if it is still inside a write to
+  the dead socket it is dropped, which closes the socket. The ordinary
+  teardown runs in both cases (route retired, control ended, held input
+  released, clipboard state voided, reason `Replaced`), and only then is the
+  new session adopted and announced. Worst case from the reconnect
+  authenticating to the new session's announcement: 2 s plus the teardown
+  itself, instead of up to the keepalive timeout plus the close budget
+  (~16 s) a stuck write could otherwise cost. The listener logs `the peer reconnected; replacing its previous
+  session`. A failed handshake, an unknown or revoked identity, or a
+  different trusted peer never reaches the held session; a different trusted
+  peer is turned away. A session must have been held for 5 s
+  (`REPLACE_HOLDOFF`) before it can be replaced. Inside that window a
+  reconnect is not refused: it waits in the kernel's accept queue. If the
+  held session ends on its own first, a handshake in flight beside it is
+  abandoned and its dialer retries. Threat model: SECURITY.md T24.
 
 ### 5.4 Outbound send path: two priority classes
 
@@ -916,7 +1123,7 @@ origin = "8f8b1a2c-3d4e-5f60-7182-93a4b5c6d7e8"
 
 [[layout.monitor]]
 device = "8f8b1a2c-3d4e-5f60-7182-93a4b5c6d7e8"
-id = '\\.\DISPLAY1'
+id = 'DELA1C3#5&1A2B3C4D&0&UID4353'   # a display connection, not an enumeration name (ADR 0018)
 x = 0
 y = 0
 width = 1920
@@ -936,7 +1143,10 @@ explicit control intact — with a loud warning rather than a fatal error,
 because `crossover run` is what the background service relaunches on every
 crash (ADR 0011), and a fatal config error there is an infinite relaunch loop
 that loses all sharing, not just the drawn one. `crossover config` still
-surfaces the same invalidity loudly, as the check it exists to be. Deterministic
+surfaces the same invalidity loudly, as the check it exists to be. Before
+reading any of this, `crossover run` waits (at most 60 s, with no window and
+no network) while Windows reports its session logging off
+(`SM_SHUTTINGDOWN`; ADR 0011's 2026-12-02 addendum). Deterministic
 defaults; no private keys in this file (they live in `SecureStorage`).
 
 `schema_version = 1` — a bare `[seamless] side`, with no `[layout]` — still
@@ -984,7 +1194,10 @@ ADR 0011) installs its own subscriber the same way in
 `apps/crossover-svc/src/logging.rs`, but to a different file location —
 `%ProgramData%\Crossover\logs` rather than `~/.crossover/logs` — because it
 runs as `LocalSystem`, not the console user, so `~` there is the SYSTEM
-profile (ADR 0011 addendum, 2026-08-19). Conventions:
+profile (ADR 0011 addendum, 2026-08-19). The SYSTEM input injector
+(`crossover-desktop-input`, ADR 0024) logs beside it, under the
+`crossover-desktop-input` prefix, for the same reason; it never logs a key
+usage, because on the sign-in screen that would be a password. Conventions:
 
 - **Metadata only.** Clipboard contents and private key material never
   appear in logs at any level (FR-7.4). Clipboard transactions log

@@ -673,7 +673,10 @@ mod tests {
 
         let mut archive =
             zip::read::ZipArchive::new(std::io::Cursor::new(bytes)).expect("readable archive");
-        let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+        let names: Vec<String> = archive
+            .file_names()
+            .map(|name| name.expect("decodable entry name").into_owned())
+            .collect();
         assert!(names.contains(&"designs/a.txt".to_owned()), "{names:?}");
         assert!(
             names.contains(&"designs/nested/b.txt".to_owned()),

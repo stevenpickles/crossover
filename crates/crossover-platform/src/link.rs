@@ -20,8 +20,11 @@
 //! rather than "is any interface up", because a machine with a working Wi-Fi
 //! adapter and a dead dock still routes this session over the dead one.
 //!
-//! The answer is advisory. It never gates reconnection, never changes
-//! backoff, and never turns into an error — it is a field on a log line.
+//! The answer is advisory and never turns into an error. It is a field on a
+//! log line, and one thing more: while the outbound supervisor waits to
+//! reconnect, the link *coming up* cuts that wait short (attempts made while
+//! the wire was down say nothing about the peer). No answer ever delays or
+//! prevents an attempt, so a wrong one costs at most an early retry.
 
 use std::net::SocketAddr;
 

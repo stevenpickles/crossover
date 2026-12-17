@@ -12,9 +12,21 @@
 version = 2
 yanked = "deny"
 ignore = [
-    # No exceptions currently. Each entry added here must carry the
-    # advisory id, why it cannot be fixed, and what would let us remove
-    # the exception — never a bare id.
+    # Each entry added here must carry the advisory id, why it cannot be
+    # fixed, and what would let us remove the exception — never a bare id.
+
+    # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 scalar-multiplication bug),
+    # for the 4.1.3 copy only — the 5.x copy behind ed25519-dalek is on the
+    # fixed 5.1.0, so this id matches nothing else. 4.1.3 comes in through
+    # spake2 0.4 (the pairing PAKE, ADR 0002), whose only release on dalek
+    # 5 is the pre-release 0.5.0-pre.0; swapping the pairing crypto for a
+    # pre-release is a trust change that needs its own ADR. Not exploitable
+    # here: on 4.0.0–4.1.3 the AVX-512 backend is selected only when built
+    # with a *nightly* compiler, and every shipped binary is built on the
+    # stable toolchain pinned in rust-toolchain.toml (nightly runs only the
+    # CI fuzz job, which ships nothing). Remove when spake2 releases a
+    # stable version on curve25519-dalek >= 5.1.0.
+    { id = "RUSTSEC-2026-0620", reason = "4.1.3 via spake2 0.4; AVX-512 backend needs nightly, shipped builds are stable-pinned; remove when spake2 ships on dalek >= 5.1" },
 ]
 
 [licenses]

@@ -49,9 +49,11 @@ These hold at all times, in every phase:
    see F16.
 8. **Pairing is not permission.** A paired peer holds exactly the capabilities
    its trust-store record grants, and nothing more. Any capability that writes
-   to the local filesystem is **off by default**, requires an explicit per-peer
-   grant, and is never implicitly conferred by an existing pairing or by a
-   version upgrade (§4, §7).
+   to the local filesystem (`file_receive`), or that reaches the secure
+   desktop — the lock and sign-in screen (`sign_in_screen`) or UAC elevation
+   prompts (`elevation_prompt`) — is **off by default**, requires an explicit
+   per-peer grant, and is never implicitly conferred by an existing pairing or
+   by a version upgrade (§4, §7; [ADR 0024](adr/0024-secure-desktop-input.md)).
 9. **Received bytes never choose their own destination.** Nothing arriving over
    the wire may determine *where* the local filesystem is written. Peer-supplied
    names are data to be validated, never paths to be followed; received content
@@ -116,7 +118,9 @@ first-paired and last-connected timestamps, permissions, optional remembered
 addresses.
 
 - Permissions model: per-peer flags (`keyboard`, `mouse`, `clipboard_send`,
-  `clipboard_receive`, and — with Phase 7 file transfer — `file_receive`).
+  `clipboard_receive`, and — with Phase 7 file transfer — `file_receive`;
+  with [ADR 0024](adr/0024-secure-desktop-input.md), `sign_in_screen` and
+  `elevation_prompt`).
   Pairing defaults a peer to full capability for the *input and clipboard*
   flags, and the data model supports granular permissions so each can be
   enforced without migration. **The clipboard flags are enforced** (Phase 9.0):
@@ -140,7 +144,16 @@ addresses.
   **stops at the filesystem**: `file_receive` defaults to **off** for every
   peer, existing records included, and only an explicit user grant turns it on
   (invariant 8, §7). A trust store written before file transfer existed reads
-  back as `file_receive: false`; no migration may enable it.
+  back as `file_receive: false`; no migration may enable it. The two
+  secure-desktop grants are default-off the same way and for a stronger
+  reason: `sign_in_screen` lets the peer drive this machine's lock and
+  sign-in screen, typing a password there included, and `elevation_prompt`
+  lets it answer UAC prompts, approving elevation as the user would. Neither
+  is set by pairing or by an upgrade, each is granted only by its own
+  explicit command, and each is effective only if an administrator has also
+  turned on the matching machine switch (ADR 0024). `keyboard`/`mouse` still
+  apply on top. Both are published to the control engine per session with
+  the input flags, and re-read on every trust poll.
 - The at-rest blob is versioned, and the version selects the decoder *before*
   anything is decoded. `file_receive` arrived with format version 2; version 1
   keeps a frozen decoder of its own, whose upgrade sets the flag to a literal
@@ -149,18 +162,27 @@ addresses.
   record against the current record shifts every field after the fourth
   permission byte — the byte that would be read as `file_receive` is the
   remembered-address count. An appended field would therefore either lose the
-  store or grant a filesystem write nobody consented to.
-- `crossover peers` lists the store, including each peer's file permission;
+  store or grant a filesystem write nobody consented to. `sign_in_screen` and
+  `elevation_prompt` arrived with format version 3, and version 2 is frozen
+  the same way: its upgrade carries `file_receive` over and sets both new
+  flags to a literal `false`. A binary older than the store it finds refuses
+  the newer version rather than guessing (fail closed).
+- `crossover peers` lists the store, including every peer's permissions;
   `crossover peers remove <device-id>` revokes trust entirely, and
   `crossover peers allow-files <device-id>` / `deny-files <device-id>` grant and
-  withdraw `file_receive`; `crossover peers allow-input` / `deny-input
+  withdraw `file_receive`; `crossover peers allow-sign-in-screen` /
+  `deny-sign-in-screen <device-id>` and `allow-elevation-prompt` /
+  `deny-elevation-prompt <device-id>` grant and withdraw the two secure-desktop
+  flags, each by its own verb so no other command implies them;
+  `crossover peers allow-input` / `deny-input
   <device-id> [--keyboard] [--mouse]` grant and withdraw the input flags; and
   `crossover peers allow-clipboard` /
   `deny-clipboard <device-id> [--incoming] [--outgoing]` grant and withdraw
   `clipboard_receive` (incoming) and `clipboard_send` (outgoing), both when
   neither is named (a `show` subcommand can come later). Removal revokes
   authorization immediately (FR-1.4): future connections are rejected (the
-  store is re-read on every accept/attempt), and active sessions from that
+  store is re-read on every accept/attempt, on the listener after the
+  connection arrives rather than before the wait for it), and active sessions from that
   identity are terminated within the running process's trust-store poll
   ([ADR 0010](adr/0010-active-session-revocation.md)).
 - The store contains **no private keys** — only the local device's public
@@ -210,6 +232,9 @@ table:
 | T21 | Same-user, medium-integrity local process abuses the high-integrity worker's spool: replaces the root with a directory junction to obtain an arbitrary-file delete, or swaps a completed entry's bytes between verification and render | F15: explicit DACL plus High mandatory label (no write-up), root opened and verified as a non-reparse-point directory, every delete performed relative to that handle and never as a path-resolved recursive delete (§7) |
 | T22 | Peer-delivered content leaves the machine through the *destination's own* clipboard features — Windows Clipboard History (Win+V) or Cloud Clipboard sync to a Microsoft account | For the file item, F16: excluded from both, so a promise we cannot keep is never retained and file content never reaches an account. For text and images, **not defended and deliberately so** — they are the user's own OS features acting on their own clipboard, disclosed in invariant 7 and the README rather than silently overridden |
 | T23 | Peer-supplied display layout (`LayoutSync`) steers a local state transition: an arrangement that hides a crossing, invents one at a seam the user never drew, or churns adoption to destabilize the edge detector or grind the disk | [ADR 0018](adr/0018-drawn-display-topology.md): one arrangement describing both machines **is the design** — a trusted peer legitimately changes where this machine hands control away, and a hostile **trusted** peer stays out of scope per the carve-out below. Containment for everything short of that: the layout is network input and is treated as such (invariant 5) — counts, rectangle dimensions, and coordinates bounded by named constants and validated on encode *and* decode, before allocation, with all derivation in `i64` at bounds where overflow is impossible; a malformed layout terminates the session (fail closed, [PROTOCOL.md](PROTOCOL.md) §7); a well-formed-but-impossible one — naming a device that is not this session's pair, or overlapping rectangles — is rejected, logged, and charged as a violation, never adopted, and a peer that keeps sending them loses the session on [PROTOCOL.md](PROTOCOL.md) §7's graduated rule. **Amended 2026-08-21 (feature/152):** "a monitor neither peer reported" was listed here and is deliberately no longer a rejection reason — an arrangement may legitimately name a screen that is unplugged right now, which is what lets a drawing survive an undock, and such a layout derives *inert* (no crossing spans) rather than dangerous, so it cannot invent a crossing at all. The containment is the derivation plus a warning at adoption naming the drawn and the attached ids, not a refusal that would forget the desk. Adoption-driven persistence is rate-bounded (at most one config write per `LAYOUT_PERSIST_INTERVAL`, latest revision wins), so this network-driven filesystem write cannot run at wire speed. Revisions saturate rather than wrap. Every adoption and every supersession is logged (NFR-3): an arrangement never changes silently. Control correctness does not rest on any of it — an entry point the receiver cannot match degrades cursor *placement* only, never the grant. Two adjacent facts the ADR states: `MonitorTopology` discloses local display geometry, scale, device strings, (since the 2026-08-21 label amendment) monitor product names, and (since the 2026-08-22 physical-size amendment) each panel's dimensions in millimetres to the trusted peer — every one of them already written in clear to `~/.crossover/state/topology.json`, a file this design deliberately leaves unprotected because it holds nothing secret (ADR 0018), so the peer learns nothing that is not already readable by anything running as this user; and neither the label nor the size steers anything on the receiving side, because both are drawing inputs and never identities; and the config file gains a second, medium-integrity writer (the editor) feeding the high-integrity worker — T21's shape, contained as the config always was, by validation on load |
+| T24 | A connection arriving while the listener holds a session ends or disturbs that session: an unknown device, a failed handshake, or one trusted peer ending another's session; or a paired peer reconnecting in a loop to churn the listener's teardown | **A paired peer can end only its own session** (feature/190, [ARCHITECTURE.md](ARCHITECTURE.md) §5.3). The listener replaces a held session only with a connection that has completed the whole establishment — trust store read after the connection arrives, mutual TLS against it, `Hello` and negotiation, then the store **read again at adoption** so a peer revoked mid-handshake is closed rather than adopted — and whose TLS-authenticated SPKI fingerprint **equals** the held session's. Both reads run off the session's task, so pre-authentication connects cannot stall the held session on storage I/O. The self-reported device id and name are never compared, so no peer can claim another's. An unknown or revoked identity fails TLS and a stalled or malformed handshake fails or times out, exactly as with no session held; a different trusted peer is established and then turned away; none of them reaches the held session. This grants nothing new: a peer could always end its own session by closing it. The replaced session ends through the ordinary teardown (control ended, held input released, clipboard state voided) before the new one is announced; a replaced session stuck writing to its dead socket is dropped after 2 s, and the release still runs. Bounded as before: one handshake in flight, under the establishment timeout. Rate-bounded by a 5 s holdoff from each session's establishment, so a peer dialing in a loop, a buggy build, or two processes running as one identity cannot churn teardown faster than that. The dialer's backoff then slows it further, because replaced sessions die young and young sessions do not reset it. |
+| T25 | **Accepted ([ADR 0024](adr/0024-secure-desktop-input.md), 2026-12-16); implemented 2026-12-17 (feature/205–208).** A paired peer granted the secure-desktop capability attempts passwords or PINs on the controlled machine's lock/sign-in screen, or (with the separate elevation grant) answers its UAC prompts | This is the capability itself, so the defense is who holds it: a machine-level switch only an administrator can set, plus per-peer `sign_in_screen` / `elevation_prompt` grants on the controlled machine, all **off by default**, never set by pairing or upgrade (invariant 8, ADR 0021's controlled-machine-decides rule); `keyboard`/`mouse` still apply; Windows' own account-lockout policy bounds guessing; every secure-desktop grant and release is logged, never the keys typed. Clipboard is never available on the secure desktop |
+| T26 | **Accepted ([ADR 0024](adr/0024-secure-desktop-input.md), 2026-12-16), not yet implemented.** A compromised user worker — or another same-session process that reaches the injector's pipe — sends input to the secure desktop through the SYSTEM injector, crossing the user → SYSTEM boundary | The injector links no network, protocol, or security code (structural, as for `crossover-svc`, ADR 0011) and accepts only fixed-size, validated key/button/move/wheel/release-all records — it can type and click, nothing more; the pipe is first-instance, local-only, DACL-restricted to the session's logon SID, and checked against the worker PID the service launched; the machine switch and the lock-vs-elevation case come from the service's own session events, which the worker cannot alter. Any malformed record closes the pipe and releases all held input. Not defended: a worker attacker can type what a granted peer could — it learns no credential it did not already have. With ADR 0024's user-desktop route on (its own machine switch, default off), this extends to windows on the user's desktop the worker cannot otherwise reach, such as a VM console; for a standard user that is a UIPI bypass to elevated windows, so the switch refuses a non-high-integrity worker without an explicit administrator option. The switches file (`%ProgramData%\Crossover\desktop-input.conf`) is trusted only if owned by SYSTEM or Administrators with no write right granted to anyone else, checked on the handle its bytes are read from; a missing, untrusted, or malformed file reads as every switch off |
 
 Out of scope (documented, not defended): a fully compromised trusted peer
 machine — a peer you paired with and that is now malicious can do whatever

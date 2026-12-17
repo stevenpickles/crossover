@@ -103,24 +103,41 @@ struct Controlled {
 }
 
 /// What a peer may do to this machine's input (ADR 0021): the `keyboard`
-/// and `mouse` flags on this machine's record of that peer.
+/// and `mouse` flags on this machine's record of that peer, and the two
+/// secure-desktop grants (ADR 0024).
 ///
 /// Supplied per session by the application, which holds the trust store;
 /// absent means none, so a session nobody has said anything about cannot
 /// drive this machine.
+// Four named grants mirror the trust store's per-peer flags one for one;
+// a bitmask would hide which grant a check reads.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InputGrant {
     /// The peer may inject keystrokes here.
     pub keyboard: bool,
     /// The peer may move and click the pointer here.
     pub mouse: bool,
+    /// The peer may drive this machine's lock and sign-in screen (ADR
+    /// 0024). Gates *which desktop* input may reach, not which kinds:
+    /// `keyboard`/`mouse` still apply on top, so [`Self::permits`] does not
+    /// read it. Effective only if the `sign-in-screen` machine switch is
+    /// also on.
+    pub sign_in_screen: bool,
+    /// The peer may drive UAC elevation prompts here (ADR 0024). A desktop
+    /// gate like `sign_in_screen`; effective only with the
+    /// `elevation-prompt` machine switch on.
+    pub elevation_prompt: bool,
 }
 
 impl InputGrant {
-    /// Both kinds — what pairing grants.
+    /// Both kinds — what pairing grants. Neither secure-desktop grant:
+    /// pairing does not confer them (docs/SECURITY.md invariant 8).
     pub const FULL: Self = Self {
         keyboard: true,
         mouse: true,
+        sign_in_screen: false,
+        elevation_prompt: false,
     };
 
     /// Whether the grant permits anything at all.
@@ -195,6 +212,10 @@ pub enum ControlEvent {
     /// drive this machine, so any grant it holds is given up rather than
     /// left wedged pretending to be driven (feature/87). Controlled side.
     InputDesktopUnavailable,
+    /// This machine's console display turned off. A peer controlling it is
+    /// given up, so it stops forwarding input here (feature/195). Controlled side only: this machine's own control of a
+    /// peer is untouched.
+    DisplayOff,
     /// The user produced genuine local input — mouse or keyboard — on this
     /// machine while a peer controls it. The user is *here*, so give up the
     /// peer's grant and come to rest in neutral: neither machine controls the
@@ -370,6 +391,9 @@ pub enum ControlNotice {
     /// to one it cannot inject into (a UAC/secure-desktop or lock prompt);
     /// its input was released locally (feature/87).
     PeerControlLostToDesktop,
+    /// A peer's control ended because this machine's console display turned
+    /// off; its input was released locally (feature/195).
+    PeerControlLostToDisplayOff,
     /// A peer's control of this machine ended because the user produced local
     /// input here — the machine came to rest in neutral and its input was
     /// released locally (ADR 0009).
@@ -408,6 +432,13 @@ pub enum ControlAction {
     StopCapture,
     /// Inject these events into this machine, pointer and key interleaved.
     Inject(Vec<InputEvent>),
+    /// Inject these releases into this machine: every button and key the
+    /// peer left held, drained because control is ending or narrowing
+    /// (`ReleaseAllInput`, FR-4.4). Kept apart from [`Self::Inject`]
+    /// because a synthesized release is not the controller's input, and the
+    /// platform may need to keep it from reading as a gesture
+    /// (`InputInjector::release_held`).
+    ReleaseHeld(Vec<InputEvent>),
     /// Place this machine's cursor at the arriving entry point, as control
     /// arrives or returns here (ADR 0009, ADR 0018).
     ///
@@ -497,6 +528,23 @@ impl ControlEngine {
         self.controlled.is_some()
     }
 
+    /// Which secure-desktop screens the peer controlling this machine may
+    /// drive (ADR 0024): its per-peer grants while it controls, and nothing
+    /// otherwise. The platform injects on the secure desktop only for what
+    /// this covers.
+    #[must_use]
+    pub fn secure_desktop_permit(&self) -> crossover_platform::SecureDesktopPermit {
+        self.controlled
+            .as_ref()
+            .map_or_else(Default::default, |controlled| {
+                let grant = self.grant_for(controlled.session);
+                crossover_platform::SecureDesktopPermit {
+                    sign_in_screen: grant.sign_in_screen,
+                    elevation_prompt: grant.elevation_prompt,
+                }
+            })
+    }
+
     /// Process one event. The returned actions must be executed in
     /// order.
     pub fn handle(&mut self, event: ControlEvent) -> Vec<ControlAction> {
@@ -515,6 +563,7 @@ impl ControlEngine {
             ControlEvent::Captured(events) => self.on_captured(&events),
             ControlEvent::CaptureLost => self.on_capture_lost(),
             ControlEvent::InputDesktopUnavailable => self.on_input_desktop_unavailable(),
+            ControlEvent::DisplayOff => self.on_display_off(),
             ControlEvent::LocalInputReclaim => self.on_local_input_reclaim(),
             ControlEvent::RequestTimeout {
                 session,
@@ -573,7 +622,7 @@ impl ControlEngine {
         if releases.is_empty() {
             Vec::new()
         } else {
-            vec![ControlAction::Inject(releases)]
+            vec![ControlAction::ReleaseHeld(releases)]
         }
     }
 
@@ -680,7 +729,7 @@ impl ControlEngine {
                     let releases = drain_releases(&mut controlled.applied_state);
                     let mut actions = Vec::new();
                     if !releases.is_empty() {
-                        actions.push(ControlAction::Inject(releases));
+                        actions.push(ControlAction::ReleaseHeld(releases));
                     }
                     actions.push(ControlAction::Send {
                         session: controlled.session,
@@ -708,6 +757,16 @@ impl ControlEngine {
         self.relinquish_controlled(ControlNotice::PeerControlLostToDesktop)
     }
 
+    /// Give up a peer's control of this machine because its console display
+    /// turned off, whatever turned it off — an idle timeout included
+    /// (feature/195). The reason is a laptop whose sleep begins that way and
+    /// which was woken at once while its controller held a key. Anything the
+    /// peer left held is released immediately, and no-op if no peer holds
+    /// control.
+    fn on_display_off(&mut self) -> Vec<ControlAction> {
+        self.relinquish_controlled(ControlNotice::PeerControlLostToDisplayOff)
+    }
+
     /// Give up a peer's control of this machine because the user produced
     /// local input here: the user is at this machine, so come to rest in
     /// neutral — neither side controls the other until an edge is crossed
@@ -717,8 +776,8 @@ impl ControlEngine {
         self.relinquish_controlled(ControlNotice::PeerControlReclaimedLocally)
     }
 
-    /// Shared body of the machine-driven give-ups (secure desktop, local
-    /// input): drain what we hold locally so nothing sticks, tell the peer to
+    /// Shared body of the machine-driven give-ups (secure desktop, display
+    /// off, local input): drain what we hold locally so nothing sticks, tell the peer to
     /// release — it returns to local and un-hides its cursor — and report
     /// `notice` so a headless log says *why* control dropped. No-op if no peer
     /// holds control.
@@ -732,7 +791,7 @@ impl ControlEngine {
         let releases = drain_releases(&mut controlled.applied_state);
         let mut actions = Vec::new();
         if !releases.is_empty() {
-            actions.push(ControlAction::Inject(releases));
+            actions.push(ControlAction::ReleaseHeld(releases));
         }
         actions.push(ControlAction::Send {
             session: controlled.session,
@@ -783,7 +842,7 @@ impl ControlEngine {
             let mut controlled = self.controlled.take().expect("checked just above");
             let releases = drain_releases(&mut controlled.applied_state);
             if !releases.is_empty() {
-                actions.push(ControlAction::Inject(releases));
+                actions.push(ControlAction::ReleaseHeld(releases));
             }
             actions.push(ControlAction::Notify(
                 ControlNotice::PeerControlLostOnDisconnect,
@@ -958,7 +1017,7 @@ impl ControlEngine {
         let releases = drain_releases(&mut previous.applied_state);
         let mut actions = Vec::new();
         if !releases.is_empty() {
-            actions.push(ControlAction::Inject(releases));
+            actions.push(ControlAction::ReleaseHeld(releases));
         }
         actions.extend(self.grant(session, request));
         actions
@@ -1071,7 +1130,7 @@ impl ControlEngine {
             let releases = drain_releases(&mut controlled.applied_state);
             let mut actions = Vec::new();
             if !releases.is_empty() {
-                actions.push(ControlAction::Inject(releases));
+                actions.push(ControlAction::ReleaseHeld(releases));
             }
             actions.push(ControlAction::Notify(ControlNotice::PeerReleasedControl));
             return actions;
@@ -1171,7 +1230,7 @@ impl ControlEngine {
             if releases.is_empty() {
                 Vec::new()
             } else {
-                vec![ControlAction::Inject(releases)]
+                vec![ControlAction::ReleaseHeld(releases)]
             }
         } else {
             Vec::new()
@@ -1439,6 +1498,13 @@ mod tests {
     /// reason in pointer terms; the engine now injects the unified type.
     fn inject(events: Vec<PointerEvent>) -> ControlAction {
         ControlAction::Inject(events.into_iter().map(InputEvent::Pointer).collect())
+    }
+
+    /// A `ReleaseHeld` of pointer events: what the engine drains when
+    /// control ends or narrows, kept apart from forwarded input so the
+    /// platform can keep it from reading as a gesture.
+    fn released(events: Vec<PointerEvent>) -> ControlAction {
+        ControlAction::ReleaseHeld(events.into_iter().map(InputEvent::Pointer).collect())
     }
 
     /// A `Captured` of pointer events — same convenience for the capture
@@ -1711,7 +1777,7 @@ mod tests {
             "the grant holder's retry must refresh, not deny: {actions:?}"
         );
         assert!(
-            actions.contains(&inject(vec![PointerEvent::Button {
+            actions.contains(&released(vec![PointerEvent::Button {
                 button: PointerButton::Left,
                 pressed: false,
             }])),
@@ -1985,6 +2051,7 @@ mod tests {
         let mut engine = engine_granted(InputGrant {
             keyboard: true,
             mouse: false,
+            ..InputGrant::default()
         });
         assert!(granted(&engine.handle(request(1))));
 
@@ -2017,7 +2084,7 @@ mod tests {
         })));
         assert_eq!(
             released,
-            vec![ControlAction::Inject(vec![InputEvent::Key(
+            vec![ControlAction::ReleaseHeld(vec![InputEvent::Key(
                 KeyEvent::release(hid::LEFT_SHIFT)
             )])]
         );
@@ -2041,7 +2108,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                ControlAction::Inject(vec![
+                ControlAction::ReleaseHeld(vec![
                     InputEvent::Pointer(PointerEvent::Button {
                         button: PointerButton::Left,
                         pressed: false,
@@ -2070,11 +2137,12 @@ mod tests {
             grant: InputGrant {
                 keyboard: false,
                 mouse: true,
+                ..InputGrant::default()
             },
         });
         assert_eq!(
             actions,
-            vec![ControlAction::Inject(vec![InputEvent::Key(
+            vec![ControlAction::ReleaseHeld(vec![InputEvent::Key(
                 KeyEvent::release(hid::LEFT_SHIFT)
             )])]
         );
@@ -2172,7 +2240,7 @@ mod tests {
         })));
         assert_eq!(
             actions,
-            vec![inject(vec![
+            vec![released(vec![
                 PointerEvent::Button {
                     button: PointerButton::Left,
                     pressed: false,
@@ -2208,7 +2276,7 @@ mod tests {
         })));
 
         let actions = engine.handle(ControlEvent::SessionLost { session: SESSION });
-        assert!(actions.contains(&inject(vec![PointerEvent::Button {
+        assert!(actions.contains(&released(vec![PointerEvent::Button {
             button: PointerButton::Left,
             pressed: false,
         }])));
@@ -2230,7 +2298,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                inject(vec![PointerEvent::Button {
+                released(vec![PointerEvent::Button {
                     button: PointerButton::Middle,
                     pressed: false,
                 }]),
@@ -2261,7 +2329,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                inject(vec![PointerEvent::Button {
+                released(vec![PointerEvent::Button {
                     button: PointerButton::Left,
                     pressed: false,
                 }]),
@@ -2277,6 +2345,55 @@ mod tests {
                 .handle(ControlEvent::InputDesktopUnavailable)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_display_turning_off_releases_the_peer_and_reports_distinctly() {
+        let mut engine = controlled_engine();
+        let _ = engine.handle(peer(InboundControl::Batch(InputBatch {
+            sequence: 1,
+            events: vec![WireInputEvent::Button {
+                button: WireButton::Left,
+                pressed: true,
+            }],
+        })));
+
+        let actions = engine.handle(ControlEvent::DisplayOff);
+        assert_eq!(
+            actions,
+            vec![
+                released(vec![PointerEvent::Button {
+                    button: PointerButton::Left,
+                    pressed: false,
+                }]),
+                send(OutboundControl::Release(ControlRelease { entry: None })),
+                ControlAction::Notify(ControlNotice::PeerControlLostToDisplayOff),
+            ]
+        );
+        assert!(!engine.is_controlled());
+
+        // Input in flight from before the peer saw the release is dropped,
+        // so even a release that is slow to arrive ends local injection.
+        assert!(
+            engine
+                .handle(peer(InboundControl::Batch(InputBatch {
+                    sequence: 2,
+                    events: vec![WireInputEvent::Button {
+                        button: WireButton::Left,
+                        pressed: true,
+                    }],
+                })))
+                .is_empty()
+        );
+        assert!(engine.handle(ControlEvent::DisplayOff).is_empty());
+    }
+
+    #[test]
+    fn a_display_turning_off_leaves_this_machines_own_control_alone() {
+        // The user may be working on the peer while this screen idles off.
+        let mut engine = controlling_engine();
+        assert!(engine.handle(ControlEvent::DisplayOff).is_empty());
+        assert!(engine.is_controlling());
     }
 
     #[test]
@@ -2300,7 +2417,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                inject(vec![PointerEvent::Button {
+                released(vec![PointerEvent::Button {
                     button: PointerButton::Left,
                     pressed: false,
                 }]),
@@ -2357,7 +2474,7 @@ mod tests {
         // The session drops with both keys still held. The engine releases
         // them from its own record, in ascending usage order (NFR-2).
         let actions = engine.handle(ControlEvent::SessionLost { session: SESSION });
-        assert!(actions.contains(&ControlAction::Inject(vec![
+        assert!(actions.contains(&ControlAction::ReleaseHeld(vec![
             InputEvent::Key(KeyEvent::release(hid::A)), // 0x04
             InputEvent::Key(KeyEvent::release(hid::LEFT_CONTROL)), // 0xE0
         ])));
@@ -2972,7 +3089,9 @@ mod tests {
                 match action {
                     ControlAction::StartCapture => self.capture_active = true,
                     ControlAction::StopCapture => self.capture_active = false,
-                    ControlAction::Inject(events) => self.injected.apply_inputs(events),
+                    ControlAction::Inject(events) | ControlAction::ReleaseHeld(events) => {
+                        self.injected.apply_inputs(events);
+                    }
                     _ => {}
                 }
             }

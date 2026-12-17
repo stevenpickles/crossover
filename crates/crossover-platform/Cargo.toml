@@ -23,5 +23,13 @@ sha2 = { workspace = true, optional = true }
 # (docs/ARCHITECTURE.md §4). Enable via dev-dependencies only.
 fakes = ["dep:sha2"]
 
+# `fakes.rs` is compiled for this crate's own tests too
+# (`cfg(any(test, feature = "fakes"))`), but the `fakes` feature is off
+# there, so the optional sha2 above is absent. Without this, the crate's
+# tests only build when another crate's dev-dependency happens to unify the
+# feature on (i.e. in a workspace build, not `cargo test -p`).
+[dev-dependencies]
+sha2 = { workspace = true }
+
 [lints]
 workspace = true

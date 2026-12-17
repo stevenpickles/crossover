@@ -820,6 +820,7 @@ impl Drop for WindowsVirtualFiles {
 
 impl VirtualFileClipboard for WindowsVirtualFiles {
     fn offer(&self, file: &VirtualFile) -> Result<(), ClipboardError> {
+        crate::clipboard::refuse_on_secure_desktop()?;
         // Rejected here rather than inside the apartment: an entry name is
         // ours, so a malformed one is a defect, and it should not become a
         // clipboard error two thread hops away.

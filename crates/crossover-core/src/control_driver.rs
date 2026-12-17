@@ -68,6 +68,19 @@ const CAPTURE_HEALTH_PERIOD: Duration = Duration::from_millis(200);
 /// the loop (NFR-1).
 const MAX_DRAIN_BATCH: usize = 512;
 
+/// How long after one of our own injections, while a peer controls this
+/// machine, a changed local-input tick is still attributed to that injection
+/// rather than to the user (ADR 0009's 2026-12-04 amendment). The system
+/// stamps an injected event when it processes it, which under load can be
+/// after the re-baseline read that follows `SendInput`; the late tick then
+/// looked like the user's input and handed the grant back.
+const INJECTION_ABSORB_WINDOW_MS: i32 = 500;
+
+/// How far *before* our injection stamp a changed tick may land and still be
+/// attributed to it — tick granularity (~16 ms on Windows) and the moment
+/// between reading "now" and `SendInput` stamping the event.
+const INJECTION_ABSORB_LEAD_MS: i32 = 50;
+
 /// Capacity of the driver's event queue. Sized for bursts: at a 1 kHz
 /// mouse a full queue is a quarter second of undelivered motion, well
 /// past the point where dropping stale motion beats queueing it.
@@ -102,6 +115,9 @@ pub enum InputControlEvent {
     RequestControl,
     /// The user asked to end whichever control relationship exists.
     ReleaseControl,
+    /// This machine's console display turned off: end a peer's control of
+    /// it, and nothing else (feature/195).
+    DisplayOff,
     /// The cursor crossed a span while controlling this machine: take
     /// control of the peer, carrying where the crossing lands on it
     /// (ADR 0009, ADR 0018).
@@ -216,6 +232,18 @@ pub struct InputControlDriver {
     /// here — and control is relinquished to neutral. `None` while not
     /// controlled, or on a platform without the tick query (detection off).
     controlled_input_baseline: Option<u32>,
+    /// "Now" on the local-input clock, read just *before* the most recent
+    /// injection we made while controlled (ADR 0009's 2026-12-04 amendment).
+    /// A changed tick landing within the absorb window of it is our own
+    /// injection arriving late, not the user. `None` while not controlled,
+    /// before the grant's first injection, or on a platform without the
+    /// current-tick query — the reclaim then fires on any changed tick.
+    last_injection_tick: Option<u32>,
+    /// How many changed ticks this grant attributed to our own injection, and
+    /// the largest such delta in milliseconds — logged once when the grant
+    /// ends, so a soak can see how late injected ticks actually land.
+    absorbed_ticks: u32,
+    absorbed_max_delta_ms: i32,
     /// The cursor visibility a transition wants, held until *after* its actions
     /// run (ADR 0009). `update_cursor` records the desired state during the
     /// engine step; `execute` flushes it once `StartCapture`/`StopCapture` and
@@ -251,6 +279,9 @@ pub struct InputControlDriver {
     /// detector re-primes on the placed cursor, and any crossing still in
     /// flight from before the refresh no longer matches and is dropped.
     edge_reprime_due: bool,
+    /// The secure-desktop permit last given to the injector (ADR 0024), so
+    /// it is told only when the controlling peer or its grants change.
+    secure_desktop_permit: crossover_platform::SecureDesktopPermit,
     /// The monitor layout last seen on the health tick, for noticing a
     /// display change (dock, undock, a monitor powering off) while running.
     /// The seamless machinery re-reads geometry on every use, so nothing
@@ -308,6 +339,9 @@ pub fn input_control(
         cursor_hidden: false,
         cursor_wake_baseline: None,
         controlled_input_baseline: None,
+        last_injection_tick: None,
+        absorbed_ticks: 0,
+        absorbed_max_delta_ms: 0,
         pending_cursor: None,
         seamless,
         // Idle until a session establishes: emitting the initial mode is
@@ -315,6 +349,7 @@ pub fn input_control(
         last_edge_mode: EdgeMode::Idle,
         edge_mode_generation: 0,
         edge_reprime_due: false,
+        secure_desktop_permit: crossover_platform::SecureDesktopPermit::default(),
         seen_monitors: None,
         events_rx,
         events_tx: events_tx.clone(),
@@ -354,9 +389,12 @@ impl InputControlDriver {
                             }
                         } else if self.capture.escape_requested() {
                             // The user pressed the release escape gesture
-                            // (both Control keys); hand control back — the
-                            // only way out while the keyboard is captured
-                            // and the console is unreachable (ADR 0008).
+                            // (both Control keys), or did something that
+                            // leaves this machine (Win+L, which locks it);
+                            // hand control back — the only way out while
+                            // the keyboard is captured and the console is
+                            // unreachable (ADR 0008, ADR 0007's 2026-12-01
+                            // addendum).
                             let actions = self.dispatch(ControlEvent::UserRelease);
                             if !self.execute(actions).await {
                                 return;
@@ -393,13 +431,16 @@ impl InputControlDriver {
                             }
                         }
                     } else {
-                        self.controlled_input_baseline = None;
+                        self.reset_controlled_tracking();
                     }
                 }
             }
             // Any branch may have changed the control state; keep the edge
-            // detector's watching mode in step with it (ADR 0009).
+            // detector's watching mode in step with it (ADR 0009), and the
+            // injector's secure-desktop permit with the controlling peer's
+            // grants (ADR 0024).
             self.sync_edge_mode();
+            self.sync_secure_desktop_permit();
         }
         // Dropping the sender ends the applier, which restores the cursor —
         // so it is never left hidden when the driver stops mid-control.
@@ -455,6 +496,7 @@ impl InputControlDriver {
                     ControlEvent::UserRequestControl { session }
                 }
                 InputControlEvent::ReleaseControl => ControlEvent::UserRelease,
+                InputControlEvent::DisplayOff => ControlEvent::DisplayOff,
                 InputControlEvent::EdgeLeave {
                     crossing,
                     generation,
@@ -667,6 +709,18 @@ impl InputControlDriver {
     /// Non-blocking by construction (`watch`), so this cannot become the
     /// slow step in a loop that is also the only drainer of what the
     /// detector produces.
+    /// Tell the injector which secure-desktop screens the controlling peer
+    /// may drive, when that changed: a grant starting or ending, or the
+    /// controlling peer's grants changing. A permit withdrawn mid-control
+    /// takes the injector off the secure desktop at once.
+    fn sync_secure_desktop_permit(&mut self) {
+        let permit = self.engine.secure_desktop_permit();
+        if permit != self.secure_desktop_permit {
+            self.secure_desktop_permit = permit;
+            self.injector.permit_secure_desktop(permit);
+        }
+    }
+
     fn sync_edge_mode(&mut self) {
         let reprime = std::mem::take(&mut self.edge_reprime_due);
         let Some(seamless) = &self.seamless else {
@@ -787,7 +841,30 @@ impl InputControlDriver {
             );
         }
         self.update_cursor(was_controlling, was_controlled, is_edge_return);
+        if self.engine.is_controlled() != was_controlled {
+            // A grant began or ended: nothing observed under the previous
+            // state may carry over — above all a stale injection stamp,
+            // which could otherwise absorb the user's input in a new grant.
+            self.reset_controlled_tracking();
+        }
         actions
+    }
+
+    /// Drop the controlled-side reclaim state (baseline, injection stamp,
+    /// absorb counters) so detection re-arms cleanly on the next grant,
+    /// logging the grant's absorb summary first if anything was absorbed.
+    fn reset_controlled_tracking(&mut self) {
+        if self.absorbed_ticks > 0 {
+            tracing::info!(
+                absorbed = self.absorbed_ticks,
+                max_delta_ms = self.absorbed_max_delta_ms,
+                "controlled: grant ended; local-input ticks attributed to our own injection"
+            );
+        }
+        self.controlled_input_baseline = None;
+        self.last_injection_tick = None;
+        self.absorbed_ticks = 0;
+        self.absorbed_max_delta_ms = 0;
     }
 
     /// Publish the local cursor's desired visibility when — and only when —
@@ -865,22 +942,55 @@ impl InputControlDriver {
     /// The signal is the system input tick, re-baselined after every injection
     /// we make (see `execute`), so the peer's driving does not read as the
     /// user's. The first poll of a fresh grant only arms the baseline; a later
-    /// poll seeing a different tick fires. A platform without the tick query
-    /// keeps `None` and never fires, so the reclaim is simply unavailable
-    /// there. During simultaneous driving-and-touching the peer's next
-    /// injection can re-baseline past a local event; that contention is not
-    /// the reversal case, and it resolves the moment the peer pauses.
+    /// poll seeing a different tick fires — unless that tick lands within the
+    /// absorb window of our last injection's stamp (ADR 0009's 2026-12-04
+    /// amendment), in which case it is our own injection stamped late, so it
+    /// is re-baselined and counted instead. The *changed* tick is compared
+    /// with the stamp, never "now at poll time", so a user touching this
+    /// machine while the peer is idle still reclaims. A platform without the
+    /// tick query keeps `None` and never fires, so the reclaim is simply
+    /// unavailable there. During simultaneous driving-and-touching the
+    /// peer's injections absorb or re-baseline past a local event; that
+    /// contention is not the reversal case, and it resolves the moment the
+    /// peer pauses for longer than the window.
     fn local_input_reclaim_due(&mut self) -> bool {
         let Some(tick) = self.capture.last_input_tick() else {
             return false; // no query on this platform — detection off
         };
-        match self.controlled_input_baseline {
-            None => {
-                self.controlled_input_baseline = Some(tick);
-                false
-            }
-            Some(baseline) => tick != baseline,
+        let Some(baseline) = self.controlled_input_baseline else {
+            self.controlled_input_baseline = Some(tick);
+            return false;
+        };
+        if tick == baseline {
+            return false;
         }
+        // Signed, wrap-safe distance from our last injection's stamp to the
+        // changed tick: the clock wraps every ~49.7 days.
+        let since_injection = self
+            .last_injection_tick
+            .map(|stamp| tick.wrapping_sub(stamp).cast_signed());
+        if let Some(delta_ms) = since_injection
+            && (-INJECTION_ABSORB_LEAD_MS..=INJECTION_ABSORB_WINDOW_MS).contains(&delta_ms)
+        {
+            self.controlled_input_baseline = Some(tick);
+            if self.absorbed_ticks == 0 || delta_ms > self.absorbed_max_delta_ms {
+                self.absorbed_max_delta_ms = delta_ms;
+            }
+            self.absorbed_ticks = self.absorbed_ticks.saturating_add(1);
+            tracing::debug!(
+                delta_ms,
+                "controlled: local-input tick attributed to our own injection"
+            );
+            return false;
+        }
+        // Ticks and timings only — never what the input was.
+        tracing::info!(
+            tick,
+            baseline,
+            ms_since_last_injection = since_injection,
+            "controlled: local input detected; reclaiming the grant"
+        );
+        true
     }
 
     /// Execute engine actions in order. Returns `false` when the
@@ -890,6 +1000,11 @@ impl InputControlDriver {
         // they run after the current list so the user sees events in
         // the order they truly happened (gained, then lost) and no
         // action of the triggering transition is skipped.
+        // The injector must know the controlling peer's secure-desktop
+        // grants before it carries out anything the transition asks for:
+        // placing the arriving cursor on the sign-in screen goes through
+        // the injector only once the permit is there (ADR 0024).
+        self.sync_secure_desktop_permit();
         let mut deferred: Vec<ControlAction> = Vec::new();
         for action in actions {
             match action {
@@ -940,8 +1055,23 @@ impl InputControlDriver {
                     // Cursor visibility follows the control-state transition
                     // (see `update_cursor`), not this action.
                 }
-                ControlAction::Inject(events) => {
-                    if let Err(error) = self.injector.inject(&events) {
+                ControlAction::Inject(ref events) | ControlAction::ReleaseHeld(ref events) => {
+                    // Synthesized releases go their own way, so the platform
+                    // can keep them from reading as a gesture (a lone Win
+                    // release opening the Start menu, ADR 0007).
+                    // Stamp the injection *before* making it, so a slow
+                    // SendInput cannot eat into the absorb window its own
+                    // late-landing tick is judged against (ADR 0009's
+                    // 2026-12-04 amendment).
+                    if self.engine.is_controlled() {
+                        self.last_injection_tick = self.capture.current_tick();
+                    }
+                    let result = if matches!(action, ControlAction::ReleaseHeld(_)) {
+                        self.injector.release_held(events)
+                    } else {
+                        self.injector.inject(events)
+                    };
+                    if let Err(error) = result {
                         // Nothing to retry into (UIPI and friends, R-1);
                         // observable, not silent (NFR-3).
                         tracing::warn!(error = %error, "input injection failed");
@@ -1156,6 +1286,7 @@ fn action_label(action: &ControlAction) -> &'static str {
         ControlAction::StartCapture => "StartCapture",
         ControlAction::StopCapture => "StopCapture",
         ControlAction::Inject(_) => "Inject",
+        ControlAction::ReleaseHeld(_) => "ReleaseHeld",
         ControlAction::PlaceCursor(_) => "PlaceCursor",
         ControlAction::ScheduleRequestTimeout { .. } => "ScheduleRequestTimeout",
         ControlAction::Terminate { .. } => "Terminate",
@@ -1851,6 +1982,327 @@ mod tests {
         );
     }
 
+    /// Bring `rig` to "a peer controls this machine and has just injected one
+    /// motion": a paired session, a grant, and the
+    /// motion actually injected — which re-baselines the reclaim to the
+    /// fake's current last-input tick and stamps the injection with its
+    /// current tick, if one is set.
+    async fn controlled_after_one_injection(rig: &mut Rig) {
+        rig.events
+            .send(InputControlEvent::InputGrant {
+                session: SESSION,
+                grant: crate::control::InputGrant::FULL,
+            })
+            .await
+            .unwrap();
+        rig.events
+            .send(InputControlEvent::SessionEstablished { session: SESSION })
+            .await
+            .unwrap();
+        let take = ControlRequest {
+            request_id: 1,
+            entry: None,
+        };
+        rig.events
+            .send(frame(
+                MessageType::ControlRequest,
+                take.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let _grant = next_command(rig).await;
+        assert_eq!(next_notice(rig).await, ControlNotice::PeerTookControl);
+        let batch = InputBatch {
+            sequence: 1,
+            events: vec![WireInputEvent::Motion { dx: 10, dy: 0 }],
+        };
+        rig.events
+            .send(frame(
+                MessageType::InputBatch,
+                batch.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rig.injector.injected_pointers().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "peer motion never injected"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Several health polls pass and the grant is *not* reclaimed.
+    async fn assert_not_reclaimed(rig: &mut Rig) {
+        tokio::time::sleep(super::CAPTURE_HEALTH_PERIOD * 4).await;
+        assert!(
+            rig.notices.try_recv().is_err(),
+            "the grant was given up although only our own injection moved the tick"
+        );
+    }
+
+    /// The grant is reclaimed: the peer is told to release, and the notice
+    /// names the local reclaim.
+    async fn assert_reclaimed(rig: &mut Rig) {
+        let SessionCommand::SendFrame { message_type, .. } = next_command(rig).await else {
+            panic!("expected the Release frame to the peer");
+        };
+        assert_eq!(message_type, MessageType::ControlRelease.wire());
+        assert_eq!(
+            next_notice(rig).await,
+            ControlNotice::PeerControlReclaimedLocally
+        );
+    }
+
+    /// ADR 0009's 2026-12-04 amendment: the tick of our own injection can be
+    /// stamped after the re-baseline that follows it. A changed tick landing
+    /// within the absorb window of the injection's stamp is ours, not the
+    /// user's — but the user touching this machine long after the peer went
+    /// idle still reclaims, because the *changed* tick is what is judged.
+    #[tokio::test]
+    async fn a_late_landing_injected_tick_does_not_reclaim() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        // Our motion's tick lands 300 ms after its stamp, past the re-baseline.
+        rig.capture.set_last_input_tick(1300);
+        assert_not_reclaimed(&mut rig).await;
+
+        // The peer then sits idle; a minute later the user touches this
+        // machine. Detection is still armed, and that is the user.
+        rig.capture.set_last_input_tick(61_300);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// A changed tick just past the absorb window is the user's.
+    #[tokio::test]
+    async fn a_tick_beyond_the_absorb_window_reclaims() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        let past_window = 1000 + super::INJECTION_ABSORB_WINDOW_MS.cast_unsigned() + 1;
+        rig.capture.set_last_input_tick(past_window);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// A tick a little *before* the stamp (tick granularity) is still ours.
+    #[tokio::test]
+    async fn a_tick_just_before_the_injection_stamp_does_not_reclaim() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1100);
+        controlled_after_one_injection(&mut rig).await;
+
+        let just_before = 1100 - super::INJECTION_ABSORB_LEAD_MS.cast_unsigned() + 10;
+        rig.capture.set_last_input_tick(just_before);
+        assert_not_reclaimed(&mut rig).await;
+    }
+
+    /// The window's far edge is inclusive: exactly +500 ms is still ours.
+    #[tokio::test]
+    async fn a_tick_exactly_at_the_window_edge_does_not_reclaim() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        let at_edge = 1000 + super::INJECTION_ABSORB_WINDOW_MS.cast_unsigned();
+        rig.capture.set_last_input_tick(at_edge);
+        assert_not_reclaimed(&mut rig).await;
+    }
+
+    /// One millisecond further before the stamp than the lead allows is the
+    /// user's.
+    #[tokio::test]
+    async fn a_tick_just_beyond_the_lead_reclaims() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1100);
+        controlled_after_one_injection(&mut rig).await;
+
+        let beyond_lead = 1100 - super::INJECTION_ABSORB_LEAD_MS.cast_unsigned() - 1;
+        rig.capture.set_last_input_tick(beyond_lead);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// The tick clock wraps (~49.7 days on Windows); the window is measured
+    /// with wrapping arithmetic, so a late tick across the wrap is still ours
+    /// and a far one still reclaims.
+    #[tokio::test]
+    async fn the_absorb_window_survives_tick_wrap_around() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(u32::MAX - 200);
+        rig.capture.set_current_tick(u32::MAX - 100);
+        controlled_after_one_injection(&mut rig).await;
+
+        // 300 ms after the stamp, on the far side of the wrap.
+        rig.capture.set_last_input_tick(199);
+        assert_not_reclaimed(&mut rig).await;
+
+        rig.capture.set_last_input_tick(10_000);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// A stamp from a previous grant must never absorb input in a new one:
+    /// the new grant has made no injection, so any changed tick is the user.
+    #[tokio::test]
+    async fn a_stale_injection_stamp_does_not_absorb_in_a_new_grant() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        // The peer releases and at once takes control again — back to back,
+        // so no not-controlled health poll is likely to run in between.
+        // The test relies on that: both frames are queued before the driver
+        // runs on the current-thread test runtime, so one drain handles both;
+        // were a poll to run between them, its reset would pass this test
+        // without the grant-transition reset in `dispatch`.
+        rig.events
+            .send(frame(
+                MessageType::ControlRelease,
+                ControlRelease { entry: None }.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        rig.events
+            .send(frame(
+                MessageType::ControlRequest,
+                ControlRequest {
+                    request_id: 2,
+                    entry: None,
+                }
+                .encode_payload()
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_notice(&mut rig).await,
+            ControlNotice::PeerReleasedControl
+        );
+        let _grant = next_command(&mut rig).await;
+        assert_eq!(next_notice(&mut rig).await, ControlNotice::PeerTookControl);
+        // Let the new grant's first poll arm its baseline at 1000.
+        tokio::time::sleep(super::CAPTURE_HEALTH_PERIOD * 3).await;
+
+        // Within the window of the *old* stamp — but this grant never
+        // injected, so it is the user.
+        rig.capture.set_last_input_tick(1100);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// Without the current-tick query no injection is stamped, so the reclaim
+    /// behaves exactly as before the window existed: any changed tick fires.
+    #[tokio::test]
+    async fn without_a_current_tick_any_changed_tick_reclaims() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        rig.capture.set_last_input_tick(1100);
+        assert_reclaimed(&mut rig).await;
+    }
+
+    /// The false reclaim seen on hardware followed *clicks* on this machine,
+    /// so both injection paths a click takes are covered: a button press and
+    /// release through `inject`, and a held button drained through
+    /// `release_held` (the peer's release-all) while still controlled. Each
+    /// is stamped before it is made, so its own late tick is absorbed.
+    #[tokio::test]
+    async fn late_ticks_after_injected_and_drained_clicks_do_not_reclaim() {
+        let mut rig = rig();
+        rig.capture.set_last_input_tick(1000);
+        rig.capture.set_current_tick(1000);
+        controlled_after_one_injection(&mut rig).await;
+
+        // A click through `inject`: press and release, stamped at 2000.
+        rig.capture.set_current_tick(2000);
+        let injected_before = rig.injector.injected().len();
+        let click = InputBatch {
+            sequence: 2,
+            events: vec![
+                WireInputEvent::Button {
+                    button: WireButton::Left,
+                    pressed: true,
+                },
+                WireInputEvent::Button {
+                    button: WireButton::Left,
+                    pressed: false,
+                },
+            ],
+        };
+        rig.events
+            .send(frame(
+                MessageType::InputBatch,
+                click.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rig.injector.injected().len() < injected_before + 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "click never injected"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The click's tick lands 400 ms after its stamp.
+        rig.capture.set_last_input_tick(2400);
+        assert_not_reclaimed(&mut rig).await;
+
+        // A press left held, then drained by the peer's release-all through
+        // `release_held`, stamped at 5000 — far beyond the click's window, so
+        // only the drain's own stamp can absorb its late tick.
+        let press = InputBatch {
+            sequence: 3,
+            events: vec![WireInputEvent::Button {
+                button: WireButton::Left,
+                pressed: true,
+            }],
+        };
+        rig.events
+            .send(frame(
+                MessageType::InputBatch,
+                press.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rig.injector.injected().len() < injected_before + 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "press never injected"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        rig.capture.set_current_tick(5000);
+        rig.events
+            .send(frame(
+                MessageType::ReleaseAllInput,
+                ReleaseAllInput { after_sequence: 3 }
+                    .encode_payload()
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rig.injector.released().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "held press never drained"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        rig.capture.set_last_input_tick(5300);
+        assert_not_reclaimed(&mut rig).await;
+    }
+
     #[tokio::test]
     async fn granted_peer_input_is_injected_and_released_on_disconnect() {
         let mut rig = rig();
@@ -2150,6 +2602,16 @@ mod tests {
             })
             .count();
         assert_eq!(releases, 1, "exactly one release for one press");
+        // …and it went through `release_held`, the path the platform may
+        // mask (a lone Win release opening the Start menu, ADR 0007), while
+        // the forwarded press went through plain `inject`.
+        assert_eq!(
+            rig.injector.released(),
+            vec![InputEvent::Pointer(PointerEvent::Button {
+                button: PointerButton::X1,
+                pressed: false,
+            })]
+        );
     }
 
     /// End-to-end through the driver: while SESSION legitimately controls
@@ -2521,6 +2983,229 @@ mod tests {
         assert_eq!(
             next_notice(&mut rig).await,
             ControlNotice::PeerControlLostToDesktop
+        );
+    }
+
+    /// feature/195: a peer giving this controller up with a bare release (no
+    /// entry point) leaves the cursor where capture froze it — on the
+    /// crossing column — and detection restarts there disarmed. Jitter inside
+    /// the re-arm margin must not cross back; travelling clear of it and
+    /// returning is a deliberate crossing and does.
+    #[tokio::test]
+    async fn a_bare_release_re_primes_the_controller_disarmed_where_it_rests() {
+        let mut rig = edge_detecting_rig();
+        make_controlling(&mut rig).await;
+        // Where an edge crossing leaves it; detection is idle meanwhile.
+        let resting = CursorPoint { x: 1919, y: 540 };
+        rig.display.set_cursor(resting);
+
+        rig.events
+            .send(frame(
+                MessageType::ControlRelease,
+                ControlRelease { entry: None }.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_notice(&mut rig).await,
+            ControlNotice::ControlEnded(crate::control::ControlEndReason::Revoked)
+        );
+        generation_at(&mut rig, EdgeMode::Leaving).await;
+        edge_polls(4).await;
+        assert_eq!(rig.display.cursor_position().unwrap(), resting);
+
+        // Jitter, up to the margin itself.
+        let margin = i32::try_from(REARM_MARGIN).unwrap();
+        for inset in [2, 10, margin] {
+            rig.display.set_cursor(CursorPoint {
+                x: resting.x - inset,
+                ..resting
+            });
+            edge_polls(4).await;
+            rig.display.set_cursor(resting);
+            edge_polls(4).await;
+        }
+        assert!(
+            timeout(Duration::from_millis(200), rig.commands.recv())
+                .await
+                .is_err(),
+            "jitter at the seam crossed back"
+        );
+
+        rig.display.set_cursor(CursorPoint {
+            x: resting.x - margin - 1,
+            ..resting
+        });
+        edge_polls(4).await;
+        rig.display.set_cursor(resting);
+        let SessionCommand::SendFrame { message_type, .. } = next_command(&mut rig).await else {
+            panic!("expected a deliberate crossing to request control");
+        };
+        assert_eq!(message_type, MessageType::ControlRequest.wire());
+    }
+
+    /// feature/195: a console display turning off gives a controlling peer up
+    /// through the driver, as its own notice.
+    #[tokio::test]
+    async fn a_display_turning_off_releases_the_controlling_peer() {
+        let mut rig = rig();
+        // A peer takes control of this machine.
+        // A paired peer holds both input kinds (ADR 0021), published
+        // before the session as the application does.
+        rig.events
+            .send(InputControlEvent::InputGrant {
+                session: SESSION,
+                grant: crate::control::InputGrant::FULL,
+            })
+            .await
+            .unwrap();
+        rig.events
+            .send(InputControlEvent::SessionEstablished { session: SESSION })
+            .await
+            .unwrap();
+        rig.events
+            .send(frame(
+                MessageType::ControlRequest,
+                ControlRequest {
+                    request_id: 1,
+                    entry: None,
+                }
+                .encode_payload()
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let _grant = next_command(&mut rig).await;
+        assert_eq!(next_notice(&mut rig).await, ControlNotice::PeerTookControl);
+
+        rig.events
+            .send(InputControlEvent::DisplayOff)
+            .await
+            .unwrap();
+
+        let SessionCommand::SendFrame { message_type, .. } = next_command(&mut rig).await else {
+            panic!("expected a ControlRelease after the display turned off");
+        };
+        assert_eq!(message_type, MessageType::ControlRelease.wire());
+        assert_eq!(
+            next_notice(&mut rig).await,
+            ControlNotice::PeerControlLostToDisplayOff
+        );
+    }
+
+    /// The injector is told the controlling peer's secure-desktop grants
+    /// when it takes control, again when they change mid-control, and that
+    /// nothing is permitted once control ends (ADR 0024).
+    #[tokio::test]
+    async fn the_injector_follows_the_controlling_peers_secure_desktop_grants() {
+        use crossover_platform::SecureDesktopPermit;
+        let mut rig = rig();
+        let sign_in_only = crate::control::InputGrant {
+            sign_in_screen: true,
+            ..crate::control::InputGrant::FULL
+        };
+        rig.events
+            .send(InputControlEvent::InputGrant {
+                session: SESSION,
+                grant: sign_in_only,
+            })
+            .await
+            .unwrap();
+        rig.events
+            .send(InputControlEvent::SessionEstablished { session: SESSION })
+            .await
+            .unwrap();
+        // Not controlled yet: nothing to permit, nothing said.
+        assert!(rig.injector.permits().is_empty());
+
+        rig.events
+            .send(frame(
+                MessageType::ControlRequest,
+                ControlRequest {
+                    request_id: 1,
+                    entry: None,
+                }
+                .encode_payload()
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let _grant = next_command(&mut rig).await;
+        assert_eq!(next_notice(&mut rig).await, ControlNotice::PeerTookControl);
+        let sign_in = SecureDesktopPermit {
+            sign_in_screen: true,
+            elevation_prompt: false,
+        };
+        assert_eq!(rig.injector.permits(), vec![sign_in]);
+
+        // The grant is withdrawn mid-control: the injector hears at once.
+        rig.events
+            .send(InputControlEvent::InputGrant {
+                session: SESSION,
+                grant: crate::control::InputGrant::FULL,
+            })
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if rig.injector.permits().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            rig.injector.permits(),
+            vec![sign_in, SecureDesktopPermit::default()]
+        );
+    }
+
+    /// The injector holds the arriving peer's secure-desktop permit before
+    /// the entry cursor is placed: on the sign-in screen only the injector
+    /// can place it, and a placement made before the permit arrived failed,
+    /// leaving the cursor at the edge to bounce control back (ADR 0024).
+    #[tokio::test]
+    async fn the_permit_reaches_the_injector_before_the_entry_cursor_is_placed() {
+        use crossover_platform::SecureDesktopPermit;
+        let mut rig = rig();
+        rig.events
+            .send(InputControlEvent::InputGrant {
+                session: SESSION,
+                grant: crate::control::InputGrant {
+                    sign_in_screen: true,
+                    ..crate::control::InputGrant::FULL
+                },
+            })
+            .await
+            .unwrap();
+        rig.events
+            .send(InputControlEvent::SessionEstablished { session: SESSION })
+            .await
+            .unwrap();
+        rig.events
+            .send(frame(
+                MessageType::ControlRequest,
+                ControlRequest {
+                    request_id: 1,
+                    entry: Some(entry_point(EdgeFraction::new(0.5))),
+                }
+                .encode_payload()
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let _grant = next_command(&mut rig).await;
+        assert_eq!(next_notice(&mut rig).await, ControlNotice::PeerTookControl);
+        for _ in 0..200 {
+            if !rig.injector.placement_permits().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            rig.injector.placement_permits().first().copied(),
+            Some(SecureDesktopPermit {
+                sign_in_screen: true,
+                elevation_prompt: false,
+            })
         );
     }
 

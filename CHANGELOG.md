@@ -9,8 +9,236 @@ session and versioned separately (`PROTOCOL_VERSION` in
 `crossover-protocol`); a release note says so whenever that number moves.
 
 Builds that are not tagged releases identify themselves as such —
-`0.3.0-dev.7.gabc1234` — and say where they came from. Run
+`0.4.0-dev.7.gabc1234` — and say where they came from. Run
 `crossover version` on any binary to see exactly what it is.
+
+## [0.4.0] — 2026-12-17
+
+One machine now keeps hold of the other in the places Windows used to take
+it away: a focused virtual machine's console, the lock and sign-in screen,
+and UAC prompts. An administrator turns each on separately, and the
+secure-desktop ones also need a per-peer grant. All of it goes through a
+small SYSTEM input injector that the service runs beside your worker. The
+controlled machine also stops handing control back on its own, and a batch
+of fixes covers sleep, shutdown, reconnection and drawn layouts.
+
+**Protocol version 7, unchanged:** a 0.3.0 machine and a 0.4.0 machine
+still connect. Upgrade both anyway; see the upgrade notes.
+
+### Added
+
+- **A SYSTEM input injector, so control holds where Windows used to drop
+  it.** A focused VMware (or other virtual machine) console ignores input
+  from an ordinary elevated process; the input it does accept is input
+  injected as SYSTEM. The service now starts `crossover-desktop-input.exe`
+  as SYSTEM in your session, beside your worker, and the worker sends its
+  input through it, over a local pipe that only that injector can serve.
+  Which desktops it may drive are **machine switches** only an
+  administrator can set, in `%ProgramData%\Crossover\desktop-input.conf`:
+  `crossover service enable user-desktop` (virtual machine consoles and
+  other windows that refuse ordinary input, in an administrator's session),
+  `sign-in-screen` and `elevation-prompt`; all off until turned on. `crossover service
+  switches` shows them. With the injector missing or every switch off,
+  input works exactly as before. See
+  [ADR 0024](docs/adr/0024-secure-desktop-input.md).
+- **The lock and sign-in screen, and UAC prompts, from the controlling
+  machine.** With the matching switch on *and* the per-peer grant below,
+  locking the controlled machine no longer ends control: you can wake it,
+  type its PIN or password, and sign in from the other machine's keyboard,
+  or answer a UAC prompt with its mouse. The cursor still crosses back from
+  either screen. The clipboard is paused while one of them is up, so a
+  peer's clipboard can never be pasted into a password box; an item that
+  arrives meanwhile waits and is installed once the screen closes.
+
+- **Per-peer grants for the sign-in screen and UAC prompts.** On the
+  machine being controlled, `crossover peers allow-sign-in-screen
+  <device-id>` lets that peer drive the lock and sign-in screen, including
+  typing a password there, and `crossover peers allow-elevation-prompt
+  <device-id>` lets it drive UAC prompts, approving elevation as you would
+  (`deny-…` withdraws each). Both are off for every peer: pairing does not
+  grant them and upgrading does not turn them on. Each takes effect only if
+  an administrator has also turned on the matching machine switch
+  (`crossover service enable sign-in-screen` / `elevation-prompt`), and
+  `crossover peers` shows both for every peer. See ADR 0024.
+
+### Changed
+
+- **The installers now ship `crossover-desktop-input.exe`.** The portable
+  archive's `install.ps1` and the Chocolatey package deploy the SYSTEM
+  input injector (ADR 0024) beside `crossover-svc.exe` in
+  `%ProgramFiles%\Crossover`, the location only administrators can write,
+  because the service launches it as SYSTEM from its own folder. Upgrade
+  and uninstall remove the service first, which ends the injector with the
+  worker, so its file is released before it is replaced or deleted.
+
+### Fixed
+
+- **The controlled machine no longer hands control back on its own.**
+  While one machine drove the other, clicks on the controlled machine (a
+  tray icon, especially under load) could end control as though the user
+  had touched that machine, because Windows sometimes records the time of
+  Crossover's own injected input a moment late. A change in the last-input
+  time within 500 ms of Crossover's own injection is now treated as that
+  injection. Touching the controlled machine's own mouse or keyboard still
+  hands control back; a single touch in the same instant the other machine
+  is driving may be missed, and the next one counts. See ADR 0009's
+  2026-12-04 amendment.
+- **Win+L on the controlling machine no longer types an `l` on the other
+  one.** Windows locks the local machine on Win+L beneath Crossover's
+  keyboard hook, which cannot stop it, but the hook still saw the L and
+  forwarded it, so a stray `l` landed in whatever had focus on the peer.
+  That L is now dropped, with its release, while a Windows key is held,
+  and control is handed back to the locking machine, which releases Win
+  on the other one. Other Windows-key shortcuts are forwarded unchanged.
+  See ADR 0007's 2026-12-01 addendum.
+- **Ending control with a Windows key held no longer opens a Start menu.**
+  After Win+L, or when crossing back to the controlling machine while
+  holding Win, the controlled machine's Start menu opened as control was
+  handed back, and releasing Win afterwards opened the controlling
+  machine's too: each saw Win go down and up with nothing between, which
+  Windows reads as a tap. Releases made because control ended now press
+  and release an inert "mask" key first, and the controlling machine
+  swallows the release of a Win key still held when capture ends (for up
+  to 5 seconds), so it never reaches Windows as a tap. A Win tapped deliberately on the controller still opens
+  the Start menu on the controlled machine. See ADR 0007's 2026-12-01
+  addendum.
+
+- **A key held while crossing stays with the machine it was pressed on.**
+  A Windows key held on the controlling machine and released after crossing
+  opened the other machine's Start menu, and a Shift, Control or Alt held
+  across could stay held on the controlling machine afterwards. A key
+  already down when control starts is no longer sent to the other machine:
+  a held Shift gives a plain click there, a held Control then C a plain `c`.
+  Press a chord after crossing to use it there. The navigation and numeric
+  keypad keys are not covered. See ADR 0007's 2026-12-02 addendum.
+
+- **Reconnecting after a laptop wakes from sleep no longer takes 15–30 s.**
+  The machine that dials out held its dead session until its keepalive gave
+  up, and attempts made while its network was still coming back pushed the
+  retry delay toward 30 s. Now, on wake, either machine ends the session it
+  was holding (releasing any held input, as for any disconnect) and the
+  dialer reconnects at once; while it waits, its local network link coming
+  up also triggers an immediate retry. The log says `system resumed; ending
+  the suspect session and reconnecting now`. Windows only for now.
+- **Putting the controlled machine to sleep now gives the cursor back at
+  once.** A machine going to sleep gave its peer no notice, so the
+  controlling machine's cursor stayed on the sleeping screen for about
+  15 s, until its keepalive gave up (or the user pressed the escape keys).
+  Now, as the system suspends, Crossover releases input through the
+  ordinary path and closes its sessions cleanly, so the other machine
+  ends control immediately; the machine going to sleep neither redials nor
+  accepts a connection until it wakes. The log says `system suspending;
+  releasing input and ending sessions so the peer sees a clean close`. Best
+  effort: if the machine sleeps before the close goes out, the keepalive
+  still ends the session as before. Windows only for now.
+- **A controlled machine whose display turns off is meant to hand control
+  back** (awaiting hardware confirmation). A laptop put to sleep with a key
+  held on the machine controlling it woke again at once; the held key is
+  the suspected cause. The controlled machine now ends the other's control
+  when its own display turns off, releasing anything held. This applies to
+  any controlled Windows machine and whatever turned the display off, an
+  idle timeout included. Sessions stay connected, and crossing back is
+  allowed. The
+  log says `console display turned off`, and the notice is
+  `PeerControlLostToDisplayOff`. Windows only for now.
+- **The listening machine no longer keeps a reconnecting peer waiting
+  behind that peer's own dead session.** When only the dialing machine
+  slept, or its cable or dock dropped, the listener held the half-open
+  session until its keepalive gave up (15 s), and the redial sat queued
+  behind it. Now, once a new connection fully authenticates as that same
+  paired device, the listener ends the old session (releasing any held
+  input, as for any disconnect) and takes the new one within about two
+  seconds, even if the old connection is wedged. A connection
+  from any other device, or one that fails to authenticate, never touches
+  the held session. The log says `the peer reconnected; replacing its
+  previous session`.
+
+- **Shutting down or restarting Windows no longer waits on Crossover, and
+  the service no longer starts it again partway through.** The worker's
+  hidden input-capture window ignored the end-of-session messages, so
+  Windows briefly listed `crossover-input-capture` as preventing shutdown.
+  It now always allows the session to end. When the session ends, the
+  worker releases held input on both machines and exits with a dedicated
+  session-ended code. The service starts it again only if the session
+  continues (a cancelled shutdown). The
+  service now stops supervising at preshutdown and treats a session that
+  is logging off as gone. Before this, it could relaunch the worker into
+  a restart six seconds in. See the 2026-12-01 addenda to ADRs 0007 and
+  0011.
+- **The worker waits before starting while Windows is logging off.** When
+  Windows took longer than five seconds to report the logoff during a
+  restart, the service started the worker again and it briefly reconnected
+  to the peer. `crossover run` now waits, with no network, while Windows
+  reports the session logging off, and starts when it no longer does (or
+  after 60 seconds regardless). Awaiting hardware confirmation that this
+  keeps it offline through a slow restart. See ADR 0011's 2026-12-02
+  addendum.
+
+- **The edge warning no longer blames screen identity when the screens
+  are matched.** A machine whose only live screen is drawn but does not
+  touch the peer (a laptop with its lid open and its externals unplugged)
+  used to log that none of its screens "matches the drawn arrangement". It
+  now says the screens are placed but none touches the peer's, and keeps
+  the "not placed" wording for when no live screen is in the drawing.
+- **A drawn layout no longer mis-maps onto the wrong monitor when Windows
+  reorders its displays.** Monitors were identified by Windows' `\\.\DISPLAYn`
+  names, which are assigned in enumeration order. After a lid or
+  display-set change the names could permute (laptop panel, U2720Q, U3225QE
+  becoming U2720Q, U3225QE, laptop panel) while every drawn id still
+  existed, so the other machine's edge silently landed on the wrong
+  screen, and with the lid closed the way back could vanish. A monitor id
+  now names the physical display connection, so it survives lid, sleep and
+  reboot; a monitor whose identity cannot be resolved is left out and
+  logged instead of being given an enumeration name. A crossing into the
+  peer with no way back from the peer's reported monitors now logs a
+  warning. See ADR 0018's 2026-12-01 amendment.
+
+### Upgrade notes
+
+- **The trust store moves to format version 3** to hold the new
+  secure-desktop grants. An existing store upgrades on load with both
+  grants off. Once Crossover has saved it again, an older build refuses it
+  as a newer format rather than guessing.
+
+- **Redraw your arrangement once** with `crossover layout`. Existing
+  layouts name monitors the old way, and mapping them automatically would
+  be the same unreliable guess that caused the defect; Crossover warns when
+  it finds one. A monitor moved to a different port or dock connector also
+  needs redrawing, by design.
+- **Upgrade both machines, then redraw.** The protocol version is
+  unchanged (the id bytes are the same; their meaning changed), so the
+  handshake does not enforce this: a pair with one upgraded machine still
+  connects. Each machine matches only its *own* monitors against the
+  layout, so in a mixed pair the upgraded machine cannot leave through a
+  layout saved before the upgrade (and warns), while the other one still
+  can. A layout redrawn against the mixed pair crosses both ways, but the
+  not-yet-upgraded machine's screens are still named the old way and can
+  still be mis-mapped when Windows reorders them, and upgrading it later
+  makes its half stale again. Upgrade both first, then redraw once.
+
+### Known limitations
+
+- **The sign-in screen at boot is not covered.** Driving the sign-in screen
+  needs a signed-in session for the worker to run in, so the screen shown
+  after a restart, before anyone has signed in, stays local. A later ADR
+  covers it.
+- **A standard user's session gets no `user-desktop` route** unless an
+  administrator also turns on `user-desktop-standard-users`, because it
+  would let a peer drive windows that user cannot. Input there works as
+  before.
+- **macOS is a preview, and Linux has not started,** as in 0.3.0: a Mac
+  built from source pairs and shares text, clipboard-only, unchecked on Mac
+  hardware. Release packages are Windows only.
+- **Carried over from 0.3.0 and 0.2.0:** two different unreadable copies
+  across a disconnection can look unchanged; two machines only; binaries are
+  not code-signed (verify the published SHA-256); no automatic updates;
+  images are capped at 64 MiB and files at 256 MiB; a paste target that
+  cannot take an `IStream` cannot paste a received file; Windows Cloud
+  Clipboard sees what Crossover writes; and, with the `user-desktop` switch
+  off, injection into an elevated window may still be swallowed by UIPI.
+  See the [0.3.0](https://github.com/stevenpickles/crossover/releases/tag/v0.3.0)
+  and [0.2.0](https://github.com/stevenpickles/crossover/releases/tag/v0.2.0)
+  release notes.
 
 ## [0.3.0] — 2026-10-02
 
@@ -147,6 +375,7 @@ version ranges.
   Each is described in the
   [0.2.0 release notes](https://github.com/stevenpickles/crossover/releases/tag/v0.2.0).
 
+[0.4.0]: https://github.com/stevenpickles/crossover/releases/tag/v0.4.0
 [0.3.0]: https://github.com/stevenpickles/crossover/releases/tag/v0.3.0
 
 ## [0.2.0] — 2026-09-01

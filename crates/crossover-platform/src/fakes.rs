@@ -22,6 +22,10 @@ use crate::input::{
     InputCapture, InputError, InputEvent, InputInjector, InputSink, KeyEvent, PointerEvent,
 };
 use crate::link::{LinkState, LinkStateProbe};
+use crate::power::{
+    DisplayListener, DisplayPower, ResumeListener, ResumeSubscribeError, ResumeSubscription,
+    SystemResumeSource,
+};
 use crate::secure_storage::{SecureStorage, SecureStorageError};
 use crate::service::{ServiceError, ServiceManager, ServiceStatus};
 use crate::virtual_file::{VirtualFile, VirtualFileClipboard};
@@ -342,11 +346,15 @@ pub struct FakeInputCapture {
     silently_lost: Mutex<bool>,
     fail_next_start: Mutex<Option<String>>,
     /// Simulates the user pressing the release escape gesture (both
-    /// Control keys on Windows); read-and-cleared by `escape_requested`.
+    /// Control keys on Windows) or a hand-back gesture such as Win+L;
+    /// read-and-cleared by `escape_requested`.
     escape: Mutex<bool>,
     /// Scriptable last-local-input tick for the cursor fail-safe; `None`
     /// (the default) reports no query available.
     last_input: Mutex<Option<u32>>,
+    /// Scriptable "now" on the same clock as `last_input`; `None` (the
+    /// default) reports no current-tick query available.
+    current: Mutex<Option<u32>>,
 }
 
 impl FakeInputCapture {
@@ -405,6 +413,12 @@ impl FakeInputCapture {
     pub fn set_last_input_tick(&self, tick: u32) {
         *lock(&self.last_input) = Some(tick);
     }
+
+    /// Set the tick `current_tick` reports — "now" on the last-input clock,
+    /// which the control driver stamps its injections with.
+    pub fn set_current_tick(&self, tick: u32) {
+        *lock(&self.current) = Some(tick);
+    }
 }
 
 impl InputCapture for FakeInputCapture {
@@ -437,12 +451,19 @@ impl InputCapture for FakeInputCapture {
     fn last_input_tick(&self) -> Option<u32> {
         *lock(&self.last_input)
     }
+
+    fn current_tick(&self) -> Option<u32> {
+        *lock(&self.current)
+    }
 }
 
 /// In-memory [`InputInjector`] that records what it was asked to replay.
 #[derive(Default)]
 pub struct FakeInputInjector {
     injected: Mutex<Vec<InputEvent>>,
+    /// The subset of `injected` that arrived through
+    /// [`InputInjector::release_held`], in order.
+    released: Mutex<Vec<InputEvent>>,
     placements: Mutex<Vec<CursorPoint>>,
     fail_next: Mutex<Option<String>>,
     /// Scripts [`InputInjector::can_inject`]: `true` (default) = injectable;
@@ -453,6 +474,10 @@ pub struct FakeInputInjector {
     /// is linked (see [`FakeInputInjector::follow`]). Unlinked by default,
     /// so placements are only recorded.
     display: Mutex<Option<Arc<FakeDisplay>>>,
+    /// Every [`InputInjector::permit_secure_desktop`] call, in order.
+    permits: Mutex<Vec<crate::SecureDesktopPermit>>,
+    /// The permit in force at each placement, in order.
+    placement_permits: Mutex<Vec<crate::SecureDesktopPermit>>,
 }
 
 impl FakeInputInjector {
@@ -468,6 +493,14 @@ impl FakeInputInjector {
         lock(&self.injected).clone()
     }
 
+    /// The events replayed as synthesized releases
+    /// ([`InputInjector::release_held`]), in order. They are in
+    /// [`Self::injected`] too.
+    #[must_use]
+    pub fn released(&self) -> Vec<InputEvent> {
+        lock(&self.released).clone()
+    }
+
     /// Only the pointer events injected, in order — a convenience for the
     /// many tests that predate the keyboard and reason in pointer terms.
     #[must_use]
@@ -481,6 +514,20 @@ impl FakeInputInjector {
             .collect()
     }
 
+    /// Every secure-desktop permit the control engine has set, in order.
+    #[must_use]
+    pub fn permits(&self) -> Vec<crate::SecureDesktopPermit> {
+        lock(&self.permits).clone()
+    }
+
+    /// The secure-desktop permit in force at each cursor placement, in
+    /// order: a placement on the sign-in screen goes through the injector
+    /// only once the permit is there.
+    #[must_use]
+    pub fn placement_permits(&self) -> Vec<crate::SecureDesktopPermit> {
+        lock(&self.placement_permits).clone()
+    }
+
     /// The absolute cursor placements requested so far, in order.
     #[must_use]
     pub fn placements(&self) -> Vec<CursorPoint> {
@@ -490,6 +537,7 @@ impl FakeInputInjector {
     /// Forget the record.
     pub fn clear(&self) {
         lock(&self.injected).clear();
+        lock(&self.released).clear();
         lock(&self.placements).clear();
     }
 
@@ -524,8 +572,16 @@ impl InputInjector for FakeInputInjector {
         Ok(())
     }
 
+    fn release_held(&self, events: &[InputEvent]) -> Result<(), InputError> {
+        self.inject(events)?;
+        lock(&self.released).extend_from_slice(events);
+        Ok(())
+    }
+
     fn place_cursor(&self, position: CursorPoint) -> Result<(), InputError> {
         lock(&self.placements).push(position);
+        let permit = lock(&self.permits).last().copied().unwrap_or_default();
+        lock(&self.placement_permits).push(permit);
         // A real placement moves the pointer the display then reports; a
         // linked display models that, so tests see the same feedback the
         // machine does.
@@ -534,6 +590,10 @@ impl InputInjector for FakeInputInjector {
             display.set_cursor(position);
         }
         Ok(())
+    }
+
+    fn permit_secure_desktop(&self, permit: crate::SecureDesktopPermit) {
+        lock(&self.permits).push(permit);
     }
 
     fn can_inject(&self) -> bool {
@@ -930,6 +990,149 @@ impl LinkStateProbe for FakeLinkStateProbe {
     fn link_state(&self, peer: SocketAddr) -> LinkState {
         lock(&self.asked_about).push(peer);
         *lock(&self.answer)
+    }
+}
+
+/// Scriptable [`SystemResumeSource`]: a test calls [`Self::resume`] where
+/// the OS would have woken the machine, [`Self::suspend`] where it would
+/// have announced a sleep, and [`Self::display`] where it would have
+/// reported the display's power state.
+///
+/// Holds at most one listener of each kind, like the real registrations a
+/// run makes; each subscription it hands out clears its listener on drop, so
+/// a test can also check that an unsubscribed listener is never called.
+#[derive(Default)]
+pub struct FakeResumeSource {
+    listener: Arc<Mutex<Option<ResumeListener>>>,
+    suspend_listener: Arc<Mutex<Option<ResumeListener>>>,
+    display_listener: Arc<Mutex<Option<DisplayListener>>>,
+    refuse: Mutex<Option<String>>,
+    refuse_suspend: Mutex<Option<String>>,
+    refuse_display: Mutex<Option<String>>,
+}
+
+impl std::fmt::Debug for FakeResumeSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeResumeSource")
+            .field("subscribed", &self.is_subscribed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FakeResumeSource {
+    /// A source that accepts a subscription and reports nothing until told.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Make the next `subscribe` fail with `reason`.
+    pub fn refuse_next_subscribe(&self, reason: &str) {
+        *lock(&self.refuse) = Some(reason.to_owned());
+    }
+
+    /// Make the next `subscribe_suspend` fail with `reason`.
+    pub fn refuse_next_suspend_subscribe(&self, reason: &str) {
+        *lock(&self.refuse_suspend) = Some(reason.to_owned());
+    }
+
+    /// Make the next `subscribe_display` fail with `reason`.
+    pub fn refuse_next_display_subscribe(&self, reason: &str) {
+        *lock(&self.refuse_display) = Some(reason.to_owned());
+    }
+
+    /// Report one display power state to the current display listener, if
+    /// any.
+    pub fn display(&self, power: DisplayPower) {
+        if let Some(listener) = lock(&self.display_listener).as_ref() {
+            listener(power);
+        }
+    }
+
+    /// Whether a display listener is currently subscribed.
+    #[must_use]
+    pub fn is_display_subscribed(&self) -> bool {
+        lock(&self.display_listener).is_some()
+    }
+
+    /// Report one imminent suspend to the current suspend listener, if any.
+    pub fn suspend(&self) {
+        if let Some(listener) = lock(&self.suspend_listener).as_ref() {
+            listener();
+        }
+    }
+
+    /// Whether a suspend listener is currently subscribed.
+    #[must_use]
+    pub fn is_suspend_subscribed(&self) -> bool {
+        lock(&self.suspend_listener).is_some()
+    }
+
+    /// Report one system resume to the current listener, if any.
+    pub fn resume(&self) {
+        if let Some(listener) = lock(&self.listener).as_ref() {
+            listener();
+        }
+    }
+
+    /// Whether a listener is currently subscribed.
+    #[must_use]
+    pub fn is_subscribed(&self) -> bool {
+        lock(&self.listener).is_some()
+    }
+}
+
+/// Clears the fake's listener on drop, as the real unregistration does.
+struct FakeResumeSubscription<L: Send> {
+    listener: Arc<Mutex<Option<L>>>,
+}
+
+impl<L: Send> ResumeSubscription for FakeResumeSubscription<L> {}
+
+impl<L: Send> Drop for FakeResumeSubscription<L> {
+    fn drop(&mut self) {
+        *lock(&self.listener) = None;
+    }
+}
+
+impl SystemResumeSource for FakeResumeSource {
+    fn subscribe(
+        &self,
+        listener: ResumeListener,
+    ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
+        if let Some(reason) = lock(&self.refuse).take() {
+            return Err(ResumeSubscribeError { reason });
+        }
+        *lock(&self.listener) = Some(listener);
+        Ok(Box::new(FakeResumeSubscription {
+            listener: Arc::clone(&self.listener),
+        }))
+    }
+
+    fn subscribe_suspend(
+        &self,
+        listener: ResumeListener,
+    ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
+        if let Some(reason) = lock(&self.refuse_suspend).take() {
+            return Err(ResumeSubscribeError { reason });
+        }
+        *lock(&self.suspend_listener) = Some(listener);
+        Ok(Box::new(FakeResumeSubscription {
+            listener: Arc::clone(&self.suspend_listener),
+        }))
+    }
+
+    fn subscribe_display(
+        &self,
+        listener: DisplayListener,
+    ) -> Result<Box<dyn ResumeSubscription>, ResumeSubscribeError> {
+        if let Some(reason) = lock(&self.refuse_display).take() {
+            return Err(ResumeSubscribeError { reason });
+        }
+        *lock(&self.display_listener) = Some(listener);
+        Ok(Box::new(FakeResumeSubscription {
+            listener: Arc::clone(&self.display_listener),
+        }))
     }
 }
 

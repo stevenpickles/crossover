@@ -11,8 +11,10 @@ mod commands;
 mod config;
 mod console;
 mod logging;
+mod logoff_wait;
 mod paths;
 mod storage;
+mod switches;
 mod topology_state;
 mod topology_sync;
 
@@ -23,6 +25,8 @@ mod build_info;
 
 use clap::{Args, Parser, Subcommand};
 use uuid::Uuid;
+
+use crate::commands::SecureDesktopGrant;
 
 /// Secure keyboard, mouse, and clipboard sharing between trusted computers.
 ///
@@ -93,11 +97,62 @@ enum Command {
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum ServiceAction {
     /// Install and register the background service (requires Administrator).
-    Install,
+    Install {
+        /// Also turn on a machine switch for the SYSTEM input injector
+        /// (ADR 0024); repeat for more than one. See `crossover service
+        /// enable --help` for what each confers.
+        #[arg(long = "enable", value_enum, value_name = "SWITCH")]
+        enable: Vec<SwitchArg>,
+    },
     /// Stop and remove the background service (requires Administrator).
     Uninstall,
     /// Report whether the background service is installed and running.
     Status,
+    /// Show the machine switches for the SYSTEM input injector (ADR 0024).
+    Switches,
+    /// Turn on a machine switch for the SYSTEM input injector (requires
+    /// Administrator; ADR 0024).
+    Enable {
+        /// The switch to turn on.
+        #[arg(value_enum)]
+        switch: SwitchArg,
+    },
+    /// Turn off a machine switch for the SYSTEM input injector (requires
+    /// Administrator; ADR 0024).
+    Disable {
+        /// The switch to turn off.
+        #[arg(value_enum)]
+        switch: SwitchArg,
+    },
+}
+
+/// A machine switch, as the command line names it (ADR 0024).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum SwitchArg {
+    /// Deliver a peer's input on your desktop through the SYSTEM injector,
+    /// so it reaches windows Crossover cannot otherwise reach, such as a
+    /// focused virtual machine console.
+    UserDesktop,
+    /// Let a peer with the sign-in-screen grant drive the lock and sign-in
+    /// screen.
+    SignInScreen,
+    /// Let a peer with the elevation-prompt grant drive UAC elevation
+    /// prompts.
+    ElevationPrompt,
+    /// Apply user-desktop to standard users' sessions too, letting the peer
+    /// drive elevated windows a standard user cannot.
+    UserDesktopStandardUsers,
+}
+
+impl From<SwitchArg> for crossover_platform_windows::machine_switches::Switch {
+    fn from(arg: SwitchArg) -> Self {
+        match arg {
+            SwitchArg::UserDesktop => Self::UserDesktop,
+            SwitchArg::SignInScreen => Self::SignInScreen,
+            SwitchArg::ElevationPrompt => Self::ElevationPrompt,
+            SwitchArg::UserDesktopStandardUsers => Self::UserDesktopStandardUsers,
+        }
+    }
 }
 
 // A CLI flag struct is naturally a bag of independent bools (clap maps each
@@ -209,6 +264,31 @@ enum PeersAction {
         #[command(flatten)]
         kinds: InputKinds,
     },
+    /// Let a trusted peer drive this machine's lock and sign-in screen,
+    /// including typing a password there. Off for every peer until you run
+    /// this; also needs the administrator's `sign-in-screen` machine switch
+    /// (ADR 0024).
+    AllowSignInScreen {
+        /// The peer's device id (UUID).
+        device_id: Uuid,
+    },
+    /// Withdraw a peer's permission to drive the lock and sign-in screen.
+    DenySignInScreen {
+        /// The peer's device id (UUID).
+        device_id: Uuid,
+    },
+    /// Let a trusted peer drive UAC elevation prompts, approving elevation
+    /// as you would. Off for every peer until you run this; also needs the
+    /// administrator's `elevation-prompt` machine switch (ADR 0024).
+    AllowElevationPrompt {
+        /// The peer's device id (UUID).
+        device_id: Uuid,
+    },
+    /// Withdraw a peer's permission to drive UAC elevation prompts.
+    DenyElevationPrompt {
+        /// The peer's device id (UUID).
+        device_id: Uuid,
+    },
 }
 
 /// Which kinds of input a grant verb acts on (ADR 0021). Neither flag
@@ -281,7 +361,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // Hold the guard for the whole process: dropping it flushes and stops the
     // rolling-file writer (docs/SOAK.md Phase 6 observability).
-    let _log_guard = logging::init()?;
+    let log_guard = logging::init()?;
     // Installed the moment there is somewhere for it to write: from here on,
     // a panic reaches the log file rather than a NUL stderr (ADR 0011).
     logging::install_panic_hook();
@@ -305,6 +385,23 @@ async fn main() -> anyhow::Result<()> {
     // interactive stderr message are unchanged.
     if let Err(error) = &outcome {
         tracing::error!(error = format!("{error:#}"), "command failed");
+    }
+    if crossover_platform_windows::session_end::is_ending() {
+        // The Windows session is ending and the capture window is holding
+        // `WM_ENDSESSION` until this process exits (feature/187). Exit now —
+        // returning normally would first wait on threads parked for exactly
+        // this exit — and with the dedicated session-ended code, whatever
+        // ended the run. Not success: the end can still be cancelled after we
+        // have gone (another application holds the shutdown and the user
+        // clicks Cancel), and the service reads a clean exit as a deliberate
+        // quit that is not relaunched until the next logon. With this code it
+        // waits out its settle window and relaunches only if the session
+        // survived. The log guard is dropped first so the last lines reach
+        // the file.
+        tracing::info!("exiting for the end of the Windows session");
+        drop(log_guard);
+        let code = crossover_platform_windows::WorkerExit::SESSION_ENDED;
+        std::process::exit(i32::try_from(code).unwrap_or(1));
     }
     outcome
 }
@@ -350,7 +447,8 @@ fn protocol_fields() -> [(&'static str, build_info::Value); 2] {
 }
 
 /// `crossover peers` and its verbs: listing, revocation, and the per-peer
-/// grants (files, and the clipboard in each direction).
+/// grants (files, the clipboard in each direction, input, and the
+/// secure-desktop grants).
 fn dispatch_peers(action: Option<PeersAction>) -> anyhow::Result<()> {
     match action {
         None => commands::peers_list(),
@@ -383,6 +481,20 @@ fn dispatch_peers(action: Option<PeersAction>) -> anyhow::Result<()> {
             let (keyboard, mouse) = kinds.resolve();
             commands::peers_set_input(device_id, keyboard, mouse, false)
         }
+        Some(PeersAction::AllowSignInScreen { device_id }) => {
+            commands::peers_set_secure_desktop(device_id, SecureDesktopGrant::SignInScreen, true)
+        }
+        Some(PeersAction::DenySignInScreen { device_id }) => {
+            commands::peers_set_secure_desktop(device_id, SecureDesktopGrant::SignInScreen, false)
+        }
+        Some(PeersAction::AllowElevationPrompt { device_id }) => {
+            commands::peers_set_secure_desktop(device_id, SecureDesktopGrant::ElevationPrompt, true)
+        }
+        Some(PeersAction::DenyElevationPrompt { device_id }) => commands::peers_set_secure_desktop(
+            device_id,
+            SecureDesktopGrant::ElevationPrompt,
+            false,
+        ),
     }
 }
 
@@ -392,6 +504,10 @@ fn dispatch_peers(action: Option<PeersAction>) -> anyhow::Result<()> {
 async fn dispatch(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Run(args) => {
+            // First, before it reads configuration, opens a window, or uses
+            // the network: wait while Windows reports the session logging
+            // off (feature/196, ADR 0011's 2026-12-02 addendum).
+            logoff_wait::wait_while_logging_off().await;
             // Captured *before* the read below, not lazily inside
             // `commands::apply_config_changes` once its task first polls —
             // which can be well after this point, since identity, trust
@@ -486,9 +602,14 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Service { action } => match action {
-            ServiceAction::Install => commands::service_install(),
+            ServiceAction::Install { enable } => {
+                commands::service_install(&enable.into_iter().map(Into::into).collect::<Vec<_>>())
+            }
             ServiceAction::Uninstall => commands::service_uninstall(),
             ServiceAction::Status => commands::service_status(),
+            ServiceAction::Switches => switches::show(),
+            ServiceAction::Enable { switch } => switches::set(switch.into(), true),
+            ServiceAction::Disable { switch } => switches::set(switch.into(), false),
         },
         Command::Layout => commands::layout(),
     }
@@ -582,7 +703,7 @@ mod tests {
     use clap::Parser;
     use uuid::Uuid;
 
-    use super::{Cli, Command, PeersAction, ServiceAction, config};
+    use super::{Cli, Command, PeersAction, ServiceAction, SwitchArg, config};
 
     // Catches invalid clap derive configurations (conflicting flags,
     // ambiguous subcommands) at test time instead of first invocation.
@@ -794,6 +915,51 @@ mod tests {
     }
 
     #[test]
+    fn secure_desktop_grants_have_dedicated_verbs_naming_one_peer() {
+        let id: Uuid = "8f8b1a2c-3d4e-5f60-7182-93a4b5c6d7e8".parse().unwrap();
+        let id_text = id.to_string();
+        for (verb, expected) in [
+            (
+                "allow-sign-in-screen",
+                PeersAction::AllowSignInScreen { device_id: id },
+            ),
+            (
+                "deny-sign-in-screen",
+                PeersAction::DenySignInScreen { device_id: id },
+            ),
+            (
+                "allow-elevation-prompt",
+                PeersAction::AllowElevationPrompt { device_id: id },
+            ),
+            (
+                "deny-elevation-prompt",
+                PeersAction::DenyElevationPrompt { device_id: id },
+            ),
+        ] {
+            let cli = Cli::try_parse_from(["crossover", "peers", verb, &id_text]).unwrap();
+            let Command::Peers {
+                action: Some(action),
+            } = cli.command
+            else {
+                panic!("expected a peers action for {verb}");
+            };
+            assert_eq!(action, expected);
+            // Exactly one peer, by device id: no bare form, no "all".
+            assert!(Cli::try_parse_from(["crossover", "peers", verb]).is_err());
+            assert!(Cli::try_parse_from(["crossover", "peers", verb, "all"]).is_err());
+            assert!(Cli::try_parse_from(["crossover", "peers", verb, &id_text, &id_text]).is_err());
+        }
+
+        // The input verbs do not reach the secure desktop: there is no kind
+        // flag for it, so `allow-input` with or without kinds cannot grant it.
+        for flag in ["--sign-in-screen", "--elevation-prompt"] {
+            assert!(
+                Cli::try_parse_from(["crossover", "peers", "allow-input", &id_text, flag]).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn global_name_flag_applies_across_subcommands() {
         let cli = Cli::try_parse_from(["crossover", "--name", "left", "status"]).unwrap();
         assert_eq!(cli.name.as_deref(), Some("left"));
@@ -804,7 +970,10 @@ mod tests {
     #[test]
     fn service_parses_its_three_subcommands() {
         for (args, expected) in [
-            (["crossover", "service", "install"], ServiceAction::Install),
+            (
+                ["crossover", "service", "install"],
+                ServiceAction::Install { enable: vec![] },
+            ),
             (
                 ["crossover", "service", "uninstall"],
                 ServiceAction::Uninstall,
@@ -819,6 +988,56 @@ mod tests {
         }
         // `service` with no subcommand is a usage error, not a default action.
         assert!(Cli::try_parse_from(["crossover", "service"]).is_err());
+    }
+
+    #[test]
+    fn service_parses_the_machine_switch_subcommands() {
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Command::Service { action } = cli.command else {
+                panic!("expected service command for {args:?}");
+            };
+            action
+        };
+        assert_eq!(
+            parse(&["crossover", "service", "switches"]),
+            ServiceAction::Switches
+        );
+        for (name, switch) in [
+            ("user-desktop", SwitchArg::UserDesktop),
+            ("sign-in-screen", SwitchArg::SignInScreen),
+            ("elevation-prompt", SwitchArg::ElevationPrompt),
+            (
+                "user-desktop-standard-users",
+                SwitchArg::UserDesktopStandardUsers,
+            ),
+        ] {
+            assert_eq!(
+                parse(&["crossover", "service", "enable", name]),
+                ServiceAction::Enable { switch }
+            );
+            assert_eq!(
+                parse(&["crossover", "service", "disable", name]),
+                ServiceAction::Disable { switch }
+            );
+        }
+        assert_eq!(
+            parse(&[
+                "crossover",
+                "service",
+                "install",
+                "--enable",
+                "user-desktop",
+                "--enable",
+                "elevation-prompt",
+            ]),
+            ServiceAction::Install {
+                enable: vec![SwitchArg::UserDesktop, SwitchArg::ElevationPrompt]
+            }
+        );
+        // No default switch, and no switch outside the four.
+        assert!(Cli::try_parse_from(["crossover", "service", "enable"]).is_err());
+        assert!(Cli::try_parse_from(["crossover", "service", "enable", "everything"]).is_err());
     }
 
     #[test]

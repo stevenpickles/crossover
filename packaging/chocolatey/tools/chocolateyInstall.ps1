@@ -9,19 +9,21 @@ $installDir = Join-Path $env:ProgramFiles 'Crossover'
 $serviceName = 'Crossover'
 
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-# The same list install.ps1 deploys: the three executables, and the notice the
+# The same list install.ps1 deploys: the four executables, and the notice the
 # material embedded in them requires to sit beside them (ADR 0019). pack.ps1
-# stages all four into tools\.
+# stages all five into tools\.
 foreach ($file in @(
         'crossover.exe',
         'crossover-svc.exe',
         'crossover-layout.exe',
+        'crossover-desktop-input.exe',
         'THIRD-PARTY-NOTICES.txt')) {
     Copy-Item -Path (Join-Path $toolsDir $file) -Destination $installDir -Force
 }
 
-# The service runs crossover-svc.exe as LocalSystem, so it must live in this
-# protected location — never a user-writable directory (ADR 0011). Quiet the
+# The service runs crossover-svc.exe as LocalSystem, and launches
+# crossover-desktop-input.exe as SYSTEM beside it (ADR 0024), so both must live
+# in this protected location — never a user-writable directory (ADR 0011). Quiet the
 # CLI's startup log so only its result lines show in Chocolatey's output.
 $env:RUST_LOG = 'warn'
 & (Join-Path $installDir 'crossover.exe') service install
