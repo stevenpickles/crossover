@@ -7,19 +7,26 @@
 //! `crossover_platform_windows::machine_switches`. Turning a switch on prints
 //! what it confers, as ADR 0024 requires of the install-time text.
 
-use crossover_platform_windows::machine_switches::{MachineSwitches, Switch};
+#[cfg(windows)]
+use crossover_platform_windows::machine_switches::MachineSwitches;
+use crossover_platform_windows::machine_switches::Switch;
 
 /// Said whenever a switch is turned on, until the injector ships: the
 /// switch is recorded now, and acted on by a later build. Remove with the
 /// slice that launches the injector.
+#[cfg(windows)]
 const NOT_YET_ACTIVE: &str = "This build records the switch. The SYSTEM input injector that acts \
                               on it arrives in a later build (ADR 0024).";
 
+// Used by the Windows commands only; kept on every OS so its tests run there.
+#[cfg_attr(not(windows), allow(dead_code))]
 /// The switch's command-line name, as `crossover service enable` takes it.
 fn cli_name(switch: Switch) -> String {
     switch.key().replace('_', "-")
 }
 
+// Used by the Windows commands only; kept on every OS so its tests run there.
+#[cfg_attr(not(windows), allow(dead_code))]
 /// What turning `switch` on lets a peer do, printed when it is turned on.
 fn consequence(switch: Switch) -> &'static str {
     match switch {
@@ -56,6 +63,8 @@ fn consequence(switch: Switch) -> &'static str {
 /// On Windows, if `%ProgramData%` is not set. An unreadable or untrusted
 /// file is reported, not an error: the service reads it as every switch off,
 /// and so does this display.
+// One signature on every OS: only the Windows half can fail.
+#[cfg_attr(not(windows), allow(clippy::unnecessary_wraps))]
 pub fn show() -> anyhow::Result<()> {
     #[cfg(windows)]
     {
@@ -101,6 +110,8 @@ pub fn set(switch: Switch, on: bool) -> anyhow::Result<()> {
 /// # Errors
 ///
 /// As [`set`].
+// One signature on every OS: only the Windows half can fail.
+#[cfg_attr(not(windows), allow(clippy::unnecessary_wraps))]
 pub fn set_many(switches: &[Switch], on: bool) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
