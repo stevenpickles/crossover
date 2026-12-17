@@ -127,6 +127,35 @@ fully validated records on one named pipe:
 | injector → worker | `DesktopChanged` | which desktop now has input: `User` / `Secure` |
 
 No variable-length field, no string, no path, no clipboard, no command.
+
+**Refined in the codec (2026-12-16, feature/201,
+`crates/crossover-desktop-pipe`).** Writing the codec against the
+worker's existing injector (`InputInjector`) changed the table above in
+four ways, none of which widens what the injector can do:
+
+- *Events travel in batches.* `Key`, `Button`, `MoveRel`, and `Wheel` are
+  records inside an `Inject` frame of 1 to 256 events (the network's own
+  batch bound) rather than one frame each, because the worker hands
+  `SendInput` a whole batch in one call and Windows does not interleave a
+  batch with other input — a modifier and the key it guards must not be
+  split by the pipe. The count is the one length field; it is bounded
+  before anything is read or sized from it, and the batch is a
+  fixed-capacity array, so decoding never allocates.
+- *`ReleaseHeld`* is a second batch kind, for the worker's synthesized
+  releases when control ends: releases only (a press in one is invalid),
+  and the injector applies ADR 0007's Start-menu mask to it, as the
+  worker's own release path does.
+- *Positions are desktop pixels, not normalized fractions:* `MoveAbs`
+  became `PlaceCursor` and `Cursor` reports the same unit, each coordinate
+  in `0..=65 535`, matching the `CursorPoint` the worker already uses
+  (ADR 0009); a fraction would have to be converted back on both sides.
+- *`InjectionShort`* (injector → worker) reports a batch `SendInput`
+  accepted only part of, the condition the worker logs today when it
+  injects itself.
+
+Every frame carries a version byte; the two directions use disjoint kind
+numbers, so each decoder rejects the other's messages; reserved bytes must
+be zero and booleans 0 or 1, so each message has exactly one encoding.
 A record that fails validation closes the pipe (fail closed; the close
 releases everything, below). The decoder is a pure function in the codec
 crate. The injector translates each record with the same HID-usage →
