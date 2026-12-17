@@ -291,9 +291,34 @@ Settled in code:
   what the old route holds: keys pressed locally are released locally, and
   leaving the pipe sends `ReleaseAll`. If a write fails, the connection is
   dropped and the batch's unsent events are injected locally.
-- *The secure desktop stays local until the per-peer grants exist.* The
-  worker does not know whether the session is locked, so it allows neither
-  secure route and keeps the feature/87 give-up.
+- *The secure desktop stayed local until the per-peer grants existed.*
+  Superseded by the secure-desktop routing note below.
+
+**Refined in the secure-desktop routing (2026-12-17, feature/208).**
+Settled in code:
+
+- *Three agreements, checked per batch.* The worker sends input to the
+  injector on the secure desktop only when the injector reports the route
+  (the machine switch), the controlling peer holds the matching grant, and
+  the session's lock state is known: locked means the sign-in screen,
+  unlocked an elevation prompt. The worker reads the lock state itself, for
+  every decision on the secure desktop, from WTS, as the injector does,
+  rather than caching it. The control driver hands the injector the
+  controlling peer's grants as a `SecureDesktopPermit` whenever control
+  starts, ends, or the grants change. A withdrawn grant releases what the
+  injector holds at once.
+- *Keeping the grant.* The feature/87 give-up still runs when the secure
+  desktop cannot be served. `can_inject` reports true there only while the
+  injector serves it for this peer.
+- *The cursor on the secure desktop.* The worker cannot read the cursor
+  there, so while the injector serves the secure desktop, its `Cursor`
+  reports stand in for the worker's own reading. Edge detection, and
+  crossing back, keep working.
+- *The clipboard pause lives in the clipboard backend.* The clipboard is
+  shared by every desktop of the window station, so the Windows clipboard
+  and virtual-file providers refuse to read, write or offer while the input
+  desktop is not the user's. The engine sees `Unavailable`, as for any
+  clipboard it cannot use.
 
 **The injector follows the input desktop.** Stage 1 starts it on
 `winsta0\Winlogon`; with this route it must inject on `winsta0\Default`

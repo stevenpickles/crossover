@@ -521,6 +521,23 @@ impl ControlEngine {
         self.controlled.is_some()
     }
 
+    /// Which secure-desktop screens the peer controlling this machine may
+    /// drive (ADR 0024): its per-peer grants while it controls, and nothing
+    /// otherwise. The platform injects on the secure desktop only for what
+    /// this covers.
+    #[must_use]
+    pub fn secure_desktop_permit(&self) -> crossover_platform::SecureDesktopPermit {
+        self.controlled
+            .as_ref()
+            .map_or_else(Default::default, |controlled| {
+                let grant = self.grant_for(controlled.session);
+                crossover_platform::SecureDesktopPermit {
+                    sign_in_screen: grant.sign_in_screen,
+                    elevation_prompt: grant.elevation_prompt,
+                }
+            })
+    }
+
     /// Process one event. The returned actions must be executed in
     /// order.
     pub fn handle(&mut self, event: ControlEvent) -> Vec<ControlAction> {

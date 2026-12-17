@@ -250,14 +250,18 @@ impl InputInjector for RoutedInputInjector {
     }
 
     fn permit_secure_desktop(&self, permit: SecureDesktopPermit) {
-        let mut state = lock(&self.shared);
-        state.router.set_permit(permit);
-        tracing::debug!(?permit, "secure-desktop permit for the controlling peer");
-        // A permit withdrawn while the injector drives the secure desktop
-        // stops the cursor stand-in at once, not at the next report.
-        if !state.router.serves_secure_desktop() {
-            secure_cursor::set(None);
+        {
+            let mut state = lock(&self.shared);
+            state.router.set_permit(permit);
+            tracing::info!(?permit, "secure-desktop permit for the controlling peer");
+            if !state.router.serves_secure_desktop() {
+                secure_cursor::set(None);
+            }
         }
+        // A permit withdrawn while the injector drives the secure desktop
+        // releases what it holds now, not at the next batch, which may never
+        // come once the grant is given up.
+        drop(self.begin());
     }
 }
 

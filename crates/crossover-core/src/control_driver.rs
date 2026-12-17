@@ -251,6 +251,9 @@ pub struct InputControlDriver {
     /// detector re-primes on the placed cursor, and any crossing still in
     /// flight from before the refresh no longer matches and is dropped.
     edge_reprime_due: bool,
+    /// The secure-desktop permit last given to the injector (ADR 0024), so
+    /// it is told only when the controlling peer or its grants change.
+    secure_desktop_permit: crossover_platform::SecureDesktopPermit,
     /// The monitor layout last seen on the health tick, for noticing a
     /// display change (dock, undock, a monitor powering off) while running.
     /// The seamless machinery re-reads geometry on every use, so nothing
@@ -315,6 +318,7 @@ pub fn input_control(
         last_edge_mode: EdgeMode::Idle,
         edge_mode_generation: 0,
         edge_reprime_due: false,
+        secure_desktop_permit: crossover_platform::SecureDesktopPermit::default(),
         seen_monitors: None,
         events_rx,
         events_tx: events_tx.clone(),
@@ -401,8 +405,11 @@ impl InputControlDriver {
                 }
             }
             // Any branch may have changed the control state; keep the edge
-            // detector's watching mode in step with it (ADR 0009).
+            // detector's watching mode in step with it (ADR 0009), and the
+            // injector's secure-desktop permit with the controlling peer's
+            // grants (ADR 0024).
             self.sync_edge_mode();
+            self.sync_secure_desktop_permit();
         }
         // Dropping the sender ends the applier, which restores the cursor —
         // so it is never left hidden when the driver stops mid-control.
@@ -670,6 +677,18 @@ impl InputControlDriver {
     /// Non-blocking by construction (`watch`), so this cannot become the
     /// slow step in a loop that is also the only drainer of what the
     /// detector produces.
+    /// Tell the injector which secure-desktop screens the controlling peer
+    /// may drive, when that changed: a grant starting or ending, or the
+    /// controlling peer's grants changing. A permit withdrawn mid-control
+    /// takes the injector off the secure desktop at once.
+    fn sync_secure_desktop_permit(&mut self) {
+        let permit = self.engine.secure_desktop_permit();
+        if permit != self.secure_desktop_permit {
+            self.secure_desktop_permit = permit;
+            self.injector.permit_secure_desktop(permit);
+        }
+    }
+
     fn sync_edge_mode(&mut self) {
         let reprime = std::mem::take(&mut self.edge_reprime_due);
         let Some(seamless) = &self.seamless else {
@@ -2543,6 +2562,71 @@ mod tests {
         assert_eq!(
             next_notice(&mut rig).await,
             ControlNotice::PeerControlLostToDesktop
+        );
+    }
+
+    /// The injector is told the controlling peer's secure-desktop grants
+    /// when it takes control, again when they change mid-control, and that
+    /// nothing is permitted once control ends (ADR 0024).
+    #[tokio::test]
+    async fn the_injector_follows_the_controlling_peers_secure_desktop_grants() {
+        use crossover_platform::SecureDesktopPermit;
+        let mut rig = rig();
+        let sign_in_only = crate::control::InputGrant {
+            sign_in_screen: true,
+            ..crate::control::InputGrant::FULL
+        };
+        rig.events
+            .send(InputControlEvent::InputGrant {
+                session: SESSION,
+                grant: sign_in_only,
+            })
+            .await
+            .unwrap();
+        rig.events
+            .send(InputControlEvent::SessionEstablished { session: SESSION })
+            .await
+            .unwrap();
+        // Not controlled yet: nothing to permit, nothing said.
+        assert!(rig.injector.permits().is_empty());
+
+        rig.events
+            .send(frame(
+                MessageType::ControlRequest,
+                ControlRequest {
+                    request_id: 1,
+                    entry: None,
+                }
+                .encode_payload()
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let _grant = next_command(&mut rig).await;
+        assert_eq!(next_notice(&mut rig).await, ControlNotice::PeerTookControl);
+        let sign_in = SecureDesktopPermit {
+            sign_in_screen: true,
+            elevation_prompt: false,
+        };
+        assert_eq!(rig.injector.permits(), vec![sign_in]);
+
+        // The grant is withdrawn mid-control: the injector hears at once.
+        rig.events
+            .send(InputControlEvent::InputGrant {
+                session: SESSION,
+                grant: crate::control::InputGrant::FULL,
+            })
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if rig.injector.permits().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            rig.injector.permits(),
+            vec![sign_in, SecureDesktopPermit::default()]
         );
     }
 

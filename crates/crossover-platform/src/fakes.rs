@@ -458,6 +458,8 @@ pub struct FakeInputInjector {
     /// is linked (see [`FakeInputInjector::follow`]). Unlinked by default,
     /// so placements are only recorded.
     display: Mutex<Option<Arc<FakeDisplay>>>,
+    /// Every [`InputInjector::permit_secure_desktop`] call, in order.
+    permits: Mutex<Vec<crate::SecureDesktopPermit>>,
 }
 
 impl FakeInputInjector {
@@ -492,6 +494,12 @@ impl FakeInputInjector {
                 InputEvent::Key(_) => None,
             })
             .collect()
+    }
+
+    /// Every secure-desktop permit the control engine has set, in order.
+    #[must_use]
+    pub fn permits(&self) -> Vec<crate::SecureDesktopPermit> {
+        lock(&self.permits).clone()
     }
 
     /// The absolute cursor placements requested so far, in order.
@@ -554,6 +562,10 @@ impl InputInjector for FakeInputInjector {
             display.set_cursor(position);
         }
         Ok(())
+    }
+
+    fn permit_secure_desktop(&self, permit: crate::SecureDesktopPermit) {
+        lock(&self.permits).push(permit);
     }
 
     fn can_inject(&self) -> bool {
