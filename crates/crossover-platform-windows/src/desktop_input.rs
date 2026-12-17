@@ -499,12 +499,16 @@ impl InputDesktop {
                 DESKTOP_ACCESS_FLAGS(GENERIC_ALL),
             )
         }?;
-        let desktop = Self {
+        // Built once, then named in place. Never `Self { name, ..desktop }`:
+        // the handle is Copy, so that copies it out of a temporary whose Drop
+        // then closes it, leaving the result holding a closed handle. If the
+        // name query fails, Drop closes the handle here.
+        let mut desktop = Self {
             handle,
             name: String::new(),
         };
-        let name = desktop.query_name()?;
-        Ok(Self { name, ..desktop })
+        desktop.name = desktop.query_name()?;
+        Ok(desktop)
     }
 
     fn query_name(&self) -> io::Result<String> {
@@ -665,6 +669,22 @@ mod tests {
         assert_eq!(me.pid(), std::process::id());
         assert!(!me.has_exited());
         assert!(!me.wait_exit(Duration::from_millis(1)));
+    }
+
+    /// A desktop returned by `open` holds a live handle: a fresh thread with
+    /// no windows can attach to it. (An earlier version closed the handle
+    /// while building the value.)
+    #[test]
+    fn an_opened_input_desktop_can_be_attached_to() {
+        let Ok(desktop) = InputDesktop::open() else {
+            // No input desktop this process may open (a CI service session,
+            // or a locked machine): nothing to attach to.
+            return;
+        };
+        let attached = std::thread::spawn(move || desktop.attach_current_thread())
+            .join()
+            .expect("thread");
+        assert!(attached.is_ok(), "{attached:?}");
     }
 
     #[test]
