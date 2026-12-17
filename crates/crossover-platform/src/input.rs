@@ -280,6 +280,18 @@ pub trait InputCapture: Send + Sync {
     }
 }
 
+/// Which secure-desktop screens the peer now controlling this machine may
+/// drive (ADR 0024): its per-peer grants, as the control engine knows them.
+/// The default, nothing, is what applies whenever no peer controls this
+/// machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SecureDesktopPermit {
+    /// The lock and sign-in screen of a locked session.
+    pub sign_in_screen: bool,
+    /// An elevation prompt in an unlocked session.
+    pub elevation_prompt: bool,
+}
+
 /// Injects pointer and keyboard input on this machine.
 pub trait InputInjector: Send + Sync {
     /// Replay `events` in order, pointer and keyboard interleaved.
@@ -336,5 +348,14 @@ pub trait InputInjector: Send + Sync {
     /// (feature/87). Defaults to `true` for platforms without the concept.
     fn can_inject(&self) -> bool {
         true
+    }
+
+    /// Say which secure-desktop screens the controlling peer may drive
+    /// (ADR 0024). The control engine calls it whenever a grant starts,
+    /// changes, or ends. A platform that can inject on the secure desktop
+    /// only does so for a screen `permit` covers, and reports
+    /// [`Self::can_inject`] accordingly. Others ignore it.
+    fn permit_secure_desktop(&self, permit: SecureDesktopPermit) {
+        let _ = permit;
     }
 }

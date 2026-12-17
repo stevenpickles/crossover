@@ -36,7 +36,7 @@ pub use file_blob::{
 };
 pub use input::{
     InputCapture, InputError, InputEvent, InputInjector, InputSink, KeyEvent, PointerButton,
-    PointerEvent, SCROLL_UNITS_PER_DETENT, hid,
+    PointerEvent, SCROLL_UNITS_PER_DETENT, SecureDesktopPermit, hid,
 };
 pub use link::{LinkState, LinkStateProbe, UnknownLinkStateProbe};
 pub use power::{
