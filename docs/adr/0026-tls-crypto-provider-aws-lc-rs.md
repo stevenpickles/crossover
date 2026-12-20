@@ -1,6 +1,6 @@
 # 0026. TLS crypto provider: aws-lc-rs, for post-quantum hybrid key exchange
 
-Status: Proposed
+Status: Accepted (2026-12-20, maintainer)
 Date: 2026-12-20
 
 ## Context
