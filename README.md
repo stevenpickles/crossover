@@ -147,6 +147,10 @@ crossover peers allow-elevation-prompt <id>  # may approve UAC prompts as you wo
 crossover peers deny-sign-in-screen <id>     # deny-elevation-prompt likewise
 ```
 
+The lock-screen picture (LockApp, the screen shown before the PIN prompt)
+runs on the user's own desktop, so it follows the `user_desktop` route, not
+`sign_in_screen`; the PIN or password prompt itself is on the secure desktop.
+
 ## Documentation
 
 | Document | Contents |

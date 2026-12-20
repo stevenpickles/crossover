@@ -33,7 +33,8 @@ fn consequence(switch: Switch) -> &'static str {
         Switch::SignInScreen => {
             "A trusted peer can drive this machine's lock and sign-in screen, including typing a \
              password there, but only a peer that also holds its own sign-in-screen grant, which \
-             no peer has by default."
+             no peer has by default. The lock-screen picture (LockApp, shown before the PIN \
+             prompt) runs on the user's own desktop, so it follows user-desktop, not this switch."
         }
         Switch::ElevationPrompt => {
             "A trusted peer can drive UAC elevation prompts, approving elevation as you would, \

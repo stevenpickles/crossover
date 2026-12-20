@@ -12,6 +12,26 @@ Builds that are not tagged releases identify themselves as such —
 `0.4.0-dev.7.gabc1234` — and say where they came from. Run
 `crossover version` on any binary to see exactly what it is.
 
+## [Unreleased]
+
+### Changed
+
+- **Expected secure-desktop log noise is quieter.** A release Windows
+  refuses after the desktop it was sent on went away (a UAC prompt closing)
+  is now an `info` line with how many releases were sent and refused;
+  a refusal on a desktop that still has input stays a `warn`. The clipboard
+  pause while the secure desktop has input is logged once at `info`
+  (`write paused`, `offer paused`, `clipboard read paused`) rather than as
+  contention `warn`s; real contention is unchanged. The service's
+  `session change notified` line now names the event (`lock`, `unlock`,
+  `logon`, `console connect`, ...) in a `kind` field.
+
+### Documentation
+
+- The lock-screen picture (LockApp) runs on the user's own desktop, so it
+  follows the `user_desktop` route rather than `sign_in_screen`; noted in
+  ADR 0024, the README, and the switch help text.
+
 ## [0.4.1] — 2026-12-17
 
 A fix for 0.4.0, found on the two-machine pair right after it shipped: a
