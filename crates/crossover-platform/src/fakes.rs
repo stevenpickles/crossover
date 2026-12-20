@@ -478,6 +478,11 @@ pub struct FakeInputInjector {
     permits: Mutex<Vec<crate::SecureDesktopPermit>>,
     /// The permit in force at each placement, in order.
     placement_permits: Mutex<Vec<crate::SecureDesktopPermit>>,
+    /// While `blocked`, the secure-desktop screen up now, as the grant a
+    /// peer needs for it to be served: the machine switch is on for it and
+    /// the lock state chose it. Nothing (the default) is a secure desktop
+    /// this machine does not serve for any peer.
+    secure_screen: Mutex<crate::SecureDesktopPermit>,
 }
 
 impl FakeInputInjector {
@@ -549,8 +554,20 @@ impl FakeInputInjector {
     /// Script whether input can currently be injected — `false` simulates a
     /// secure desktop (a UAC prompt) so the controlled-side release is
     /// testable without a real desktop switch (feature/87).
+    /// A secure desktop scripted this way is served for no peer.
     pub fn set_can_inject(&self, available: bool) {
         *lock(&self.blocked) = !available;
+        *lock(&self.secure_screen) = crate::SecureDesktopPermit::default();
+    }
+
+    /// Script a secure desktop this machine serves (ADR 0024): input is
+    /// blocked as by `set_can_inject(false)`, except for a peer whose permit
+    /// covers `screen`, the screen up now with its machine switch on.
+    /// [`InputInjector::can_inject`] answers for the permit in force, and
+    /// [`InputInjector::can_inject_for`] for the one it is asked about.
+    pub fn set_served_secure_desktop(&self, screen: crate::SecureDesktopPermit) {
+        *lock(&self.blocked) = true;
+        *lock(&self.secure_screen) = screen;
     }
 
     /// Make `display`'s cursor follow this injector's placements, the way a
@@ -597,7 +614,17 @@ impl InputInjector for FakeInputInjector {
     }
 
     fn can_inject(&self) -> bool {
-        !*lock(&self.blocked)
+        let permit = lock(&self.permits).last().copied().unwrap_or_default();
+        self.can_inject_for(permit)
+    }
+
+    fn can_inject_for(&self, permit: crate::SecureDesktopPermit) -> bool {
+        if !*lock(&self.blocked) {
+            return true;
+        }
+        let screen = *lock(&self.secure_screen);
+        (screen.sign_in_screen && permit.sign_in_screen)
+            || (screen.elevation_prompt && permit.elevation_prompt)
     }
 }
 

@@ -365,6 +365,19 @@ pub trait InputInjector: Send + Sync {
         true
     }
 
+    /// [`Self::can_inject`]'s decision for a peer holding `permit`, asked
+    /// before that peer controls this machine and without changing the
+    /// permit in force. The controlled side asks it before accepting a
+    /// control request, so a peer it could not serve on the secure desktop
+    /// is refused up front rather than accepted and given up a moment later
+    /// (feature/213). Implementations answer it with the same rules as
+    /// [`Self::can_inject`], not a copy of them. The default, for platforms
+    /// whose answer does not depend on a permit, is [`Self::can_inject`].
+    fn can_inject_for(&self, permit: SecureDesktopPermit) -> bool {
+        let _ = permit;
+        self.can_inject()
+    }
+
     /// Say which secure-desktop screens the controlling peer may drive
     /// (ADR 0024). The control engine calls it whenever a grant starts,
     /// changes, or ends. A platform that can inject on the secure desktop
