@@ -12,6 +12,21 @@ Builds that are not tagged releases identify themselves as such —
 `0.4.0-dev.7.gabc1234` — and say where they came from. Run
 `crossover version` on any binary to see exactly what it is.
 
+## [Unreleased]
+
+### Changed
+
+- **A machine refuses control it cannot serve, instead of taking it and
+  handing it straight back.** Crossing to a machine whose sign-in screen
+  or UAC prompt is up, when that screen's switch is off there or you hold
+  no grant for it, is now refused at once: your cursor stays on your own
+  machine, and the other machine's log shows one
+  `PeerRequestRefusedToDesktop` notice rather than a brief grant, a burst
+  of `SendInput accepted 0 of 1 events` warnings and
+  `PeerControlLostToDesktop`. The refusal travels as the existing `Busy`
+  reason; protocol version 7, unchanged. Losing the desktop mid-session
+  still gives control back as before.
+
 ## [0.4.1] — 2026-12-17
 
 A fix for 0.4.0, found on the two-machine pair right after it shipped: a

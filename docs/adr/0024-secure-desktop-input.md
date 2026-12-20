@@ -310,6 +310,20 @@ Settled in code:
 - *Keeping the grant.* The feature/87 give-up still runs when the secure
   desktop cannot be served. `can_inject` reports true there only while the
   injector serves it for this peer.
+- *Refusing a request it could not serve (2026-12-20, feature/213).* A
+  request that arrives while the secure desktop has input is judged by the
+  same three agreements before it is answered, using the requesting peer's
+  own grants (`InputInjector::can_inject_for`, which shares its decision
+  with `can_inject`); no permit is in force before a peer controls the
+  machine, so asking `can_inject` itself would refuse every peer. If the
+  screen up is not served for that peer, because its switch is off or the
+  peer holds no grant for it, the request is denied `Busy` (no new wire
+  reason) and reported as `PeerRequestRefusedToDesktop`. Before this, the
+  grant was given, injection failed in a burst of refused `SendInput`
+  calls, and the give-up above ended it about 100 ms later. The controller
+  handles the denial like any other: it never started capture, stays
+  local, and asks again only on a new crossing. A grant holder that asks
+  again while unserved has what it left held released and is refused.
 - *The cursor on the secure desktop.* The worker cannot read the cursor
   there, so while the injector serves the secure desktop, its `Cursor`
   reports stand in for the worker's own reading. Edge detection, and
