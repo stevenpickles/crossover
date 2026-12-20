@@ -346,6 +346,12 @@ impl ClientCertVerifier for PinnedClientVerifier {
     }
 }
 
+// rustls 0.23.49 deprecates the ring provider because ring has no
+// post-quantum key exchange. Crossover stays on ring until the move to
+// aws-lc-rs (ADR 0026) is proven to build on all three OSes with no extra
+// toolchain; the allowance is scoped to this one call so nothing else that
+// rustls deprecates goes unnoticed.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
