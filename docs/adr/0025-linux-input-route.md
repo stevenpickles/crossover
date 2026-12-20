@@ -1,11 +1,13 @@
 # 0025. Linux input route: Mutter's own remote-desktop and input-capture sessions, spoken to through `libei`
 
-Status: Proposed — **unverified on hardware.** This is the paper half of
-the Phase 9.2 input-route spike. Its findings come from the specifications,
-the GNOME 46 source, and other projects' reports, not from a run on Ubuntu
-24.04. It is accepted only once a Ubuntu 24.04 machine or VM passes the
-checks listed at the end.
+Status: Proposed
 Date: 2026-12-20
+
+**Unverified on hardware.** This is the paper half of the Phase 9.2
+input-route spike. Its findings come from the specifications, the GNOME 46
+source, and other projects' reports, not from a run on Ubuntu 24.04. It is
+accepted only once a Ubuntu 24.04 machine or VM passes the checks listed at
+the end.
 
 ## Context
 
@@ -66,8 +68,11 @@ Deskflow and lan-mouse use on GNOME today.
   interface still reports v1 and the backend has no `Start`
   ([lan-mouse#515](https://github.com/feschber/lan-mouse/pull/515),
   [lan-mouse#541](https://github.com/feschber/lan-mouse/pull/541),
-  October 2026; [Deskflow#8032](https://github.com/deskflow/deskflow/issues/8032)
-  names compositor integration as the missing piece). Ubuntu 24.04's
+  October 2026). [Deskflow#8032](https://github.com/deskflow/deskflow/issues/8032)
+  named compositor integration as the missing piece. It was closed in May
+  2026 as a duplicate, with the maintainer saying Deskflow's side of the
+  fix had landed in `master`. That is the client half, and it does not
+  change what GNOME's backend implements. Ubuntu 24.04's
   portal (1.18.4) predates even the frontend change. **On 24.04, every
   capture session asks the user, so this route fails (b).**
 - **Every lock costs a session.** In gnome-shell 46 the lock screen's
@@ -99,16 +104,19 @@ xdg-desktop-portal-gnome implements both portals by calling
 the user's session bus. **The consent dialog lives in the portal backend,
 not in Mutter.** In Mutter 46, `CreateSession` on either interface checks
 only one thing, that remote access is not inhibited. It has no caller
-allowlist. Mutter's access checker (`MetaDbusAccessChecker`) guards other
-interfaces, such as the service channel and accessibility, but not these
-two. After creation, only the creating D-Bus connection may drive a
+allowlist. Mutter 46 has no access checker at all. Mutter 48 and later add
+one (`MetaDbusAccessChecker`), which guards other interfaces, such as the
+service channel and accessibility. The remote-desktop, input-capture and
+session-manager code does not use it, on 48 or on `main`. After creation, only the creating D-Bus connection may drive a
 session ([`meta-dbus-session-manager.c`
 L335–L360](https://github.com/GNOME/mutter/blob/fe8d2be3f90f89f286c89b164c94a4f86552bc97/src/backends/meta-dbus-session-manager.c#L335-L360),
 [`meta-remote-desktop-session.c`
 `check_permission`](https://github.com/GNOME/mutter/blob/fe8d2be3f90f89f286c89b164c94a4f86552bc97/src/backends/meta-remote-desktop-session.c#L576-L582)).
 Mutter's `main` (GNOME 51 development) has the same shape. A third-party
-project reports driving these interfaces directly with no dialog
-([cmux#56537](https://github.com/manaflow-ai/cmux/pull/56537)).
+pull request ([cmux#56537](https://github.com/manaflow-ai/cmux/pull/56537))
+asserts the same, but says itself that its code was never compiled or run
+on a real GNOME session, so it is not corroboration. **The no-dialog claim
+rests on this source reading, and on check 1.**
 
 - **The cost is stability, not privilege.** The introspection XML says
   both APIs are "private and not intended to be used outside of the
@@ -132,13 +140,21 @@ project reports driving these interfaces directly with no dialog
   ([gschema](https://github.com/GNOME/mutter/blob/gnome-46/data/org.gnome.mutter.gschema.xml.in)).
   It is a compositor-side way out that does not depend on Crossover
   behaving.
+- **Injected motion very probably triggers barriers.** Mutter 46's own
+  test of input-capture barriers (`meta_test_input_capture_barriers` in
+  [`src/tests/input-capture-tests.c`](https://github.com/GNOME/mutter/blob/gnome-46/src/tests/input-capture-tests.c))
+  crosses the barrier with a `ClutterVirtualInputDevice`. That is the
+  kind of device a remote-desktop session injects through. So a process
+  holding a remote-desktop session can likely start capture with no human
+  movement. Check 6 confirms or refutes it.
 - **Visibility.** Both session types register a remote-access handle with
   Mutter. gnome-shell 46's screen-sharing indicator shows such a handle,
   and clicking it stops the session
   ([`remoteAccess.js`](https://github.com/GNOME/gnome-shell/blob/gnome-46/js/ui/status/remoteAccess.js)).
   An input-capture session registers its handle only while capture is
-  **activated**. Whether the indicator appears for an injection-only
-  session with no screencast has **not been confirmed**.
+  **activated**. The indicator's source suggests it shows for a
+  remote-desktop session once started, even with no screencast. That is
+  **likely, per source, and to be confirmed by check 5**.
 - **Locking** behaves exactly as on the portal route: sessions close and
   cannot be re-created until unlock, with no prompt either way.
 
@@ -189,7 +205,7 @@ all](https://www.theregister.com/2026/03/19/gnome_50/).
 | 2. Mutter's D-Bus + `libei` | Yes, as route 1 | **Yes.** No dialog exists on this path; re-created after unlock | None beyond the user's own session. Relies on a private API and skips the portal's consent | The user's own unlocked session only; nothing at GDM, the lock screen, or other sessions |
 | 3. `evdev` + `uinput` (+ 4 for position) | Partly: no cursor position without route 4, no cursor hide | Yes | `input` group + a `uinput` udev rule, or a root helper | Worst: system-wide observation and synthesis, including passwords at GDM and the lock screen, for every process of the user |
 | 4. Shell extension as foundation | Plausible, untried | Yes | Code inside the compositor | Fragile across releases; full compositor authority |
-| 5. X11 session | Yes | Yes | None, because X11 isolates nothing | Any X client can keylog; gone after 24.04 |
+| 5. X11 session | Yes | Yes | None, because X11 isolates nothing | Any X client can keylog; no GNOME X11 session after 24.04 |
 
 ## Decision
 
@@ -317,8 +333,9 @@ log in", not "install, add a rule, log out and back in" (L-3's feared
 consequence does not arise on this route).
 
 **The capability is the user session's, and Crossover stops asking for
-it.** Any process running as the user on GNOME 46 can already open these
-sessions without a prompt. Crossover does not create that exposure, but it
+it.** Any unsandboxed process running as the user on GNOME 46 can already
+open these sessions without a prompt. Flatpak and Snap applications are
+excluded, because their session bus is filtered. Crossover does not create that exposure, but it
 does decide to use it without the dialog the portal shows. The
 replacement consent is explicit and recorded:
 
@@ -326,7 +343,8 @@ replacement consent is explicit and recorded:
 - pairing;
 - the per-peer `keyboard`/`mouse` grants on the controlled machine
   ([ADR 0021](0021-input-permissions-guard-the-controlled-machine.md));
-- GNOME's indicator while a session is held;
+- GNOME's indicator while a session is held, if check 5 confirms it
+  shows (likely, per source);
 - Mutter's capture escape.
 
 [SECURITY.md](../SECURITY.md) T27 (Proposed) records it.
