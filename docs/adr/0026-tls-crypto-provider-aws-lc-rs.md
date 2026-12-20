@@ -116,12 +116,18 @@ installed, aws-lc-sys uses it instead; either way the build succeeds.
 
 Observed:
 
-| OS (CI runner) | Toolchain needed beyond Rust | Result |
+| OS | Toolchain needed beyond Rust | Result |
 |---|---|---|
-| Windows 11, local (x86_64-pc-windows-msvc) | MSVC Build Tools only — no CMake, NASM or Go on PATH. Build output: "NASM command not found", prebuilt objects used | Full gate passes |
-| `windows-latest` | as above | see PR CI |
-| `ubuntu-latest` | the runner's system `cc` | see PR CI |
-| `macos-latest` (aarch64-apple-darwin) | Xcode's `clang` | see PR CI |
+| Windows 11, local (x86_64-pc-windows-msvc) | MSVC Build Tools only. No CMake, NASM or Go on PATH; aws-lc-sys's build output reads "Building with: CC" and "NASM command not found", so the prebuilt objects were used | Full gate passes; `scripts/build.ps1 -SkipChocolatey` produces the portable archive |
+| `windows-latest` (PR #160) | Nothing added to the workflow | fmt, clippy, build, test pass; `package (windows)` passes; aws-lc-sys compiles in ~37 s |
+| `ubuntu-latest` (PR #160) | Nothing added to the workflow; the runner's system `cc` | Gate passes; aws-lc-sys compiles in ~33 s |
+| `macos-latest`, aarch64-apple-darwin (PR #160) | Nothing added to the workflow; Xcode's `clang` | Gate passes; aws-lc-sys compiles in ~31 s |
+
+The hosted runner images happen to ship CMake, so CI alone cannot prove
+CMake is unused there. The local Windows build, with neither CMake nor NASM
+installed, shows it, and so does aws-lc-sys's builder selection: CMake only
+for FIPS or when `AWS_LC_SYS_CMAKE_BUILDER` is set, and neither applies
+here. No workflow file changed.
 
 Build-time cost: aws-lc-sys compiles a few hundred C files once per clean
 build (cached thereafter by `Swatinem/rust-cache` in CI and by cargo
