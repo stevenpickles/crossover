@@ -317,7 +317,8 @@ Settled in code:
 - *The clipboard pause lives in the clipboard backend.* The clipboard is
   shared by every desktop of the window station, so the Windows clipboard
   and virtual-file providers refuse to read, write or offer while the input
-  desktop is not the user's. They report `Busy`, so an item arriving
+  desktop is not the user's. They report `Paused` (retried exactly like `Busy`, but logged as the
+  expected pause rather than contention), so an item arriving
   meanwhile parks (ADR 0005) and is installed once the prompt closes,
   within the parked budget, rather than being lost.
 

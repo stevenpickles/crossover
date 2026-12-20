@@ -1445,8 +1445,8 @@ mod tests {
         for _ in 0..20 {
             match op() {
                 Ok(value) => return Ok(value),
-                Err(ClipboardError::Busy { reason }) => {
-                    last = Some(ClipboardError::Busy { reason });
+                Err(retryable @ (ClipboardError::Busy { .. } | ClipboardError::Paused { .. })) => {
+                    last = Some(retryable);
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(fatal) => return Err(fatal),

@@ -18,11 +18,15 @@ Builds that are not tagged releases identify themselves as such —
 
 - **Expected secure-desktop log noise is quieter.** A release Windows
   refuses after the desktop it was sent on went away (a UAC prompt closing)
-  is now an `info` line with how many releases were sent and refused;
-  a refusal on a desktop that still has input stays a `warn`. The clipboard
-  pause while the secure desktop has input is logged once at `info`
-  (`write paused`, `offer paused`, `clipboard read paused`) rather than as
-  contention `warn`s; real contention is unchanged. The service's
+  is now an `info` line with how many releases were sent and refused,
+  but only when everything was refused on the secure desktop after it
+  lost input; any other refusal (user desktop, partial acceptance, a
+  desktop that still has input, or not being able to tell) stays a `warn`. The clipboard
+  pause while the secure desktop has input is logged at `info`
+  (`write paused`, `offer paused`, `clipboard read paused`, and the
+  parking of an install) rather than as contention `warn`s, and is no
+  longer counted as contention; an item lost to a pause that outlasts the
+  park budget still warns, saying the secure desktop held the clipboard; real contention is unchanged. The service's
   `session change notified` line now names the event (`lock`, `unlock`,
   `logon`, `console connect`, ...) in a `kind` field.
 
