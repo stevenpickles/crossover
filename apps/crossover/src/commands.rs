@@ -2544,6 +2544,11 @@ fn describe_notice(notice: ControlNotice) -> String {
              grant here (`crossover peers allow-input`)."
                 .to_owned()
         }
+        ControlNotice::PeerRequestRefusedToDesktop => {
+            "The peer asked to control this machine and was refused: a secure screen \
+             (sign-in or UAC) is up that this machine does not let that peer drive."
+                .to_owned()
+        }
         ControlNotice::PeerInputFiltered => {
             "The peer sent input of a kind it is not granted on this machine; it was \
              dropped (`crossover peers` shows its grants)."
