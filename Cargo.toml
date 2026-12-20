@@ -84,10 +84,14 @@ hmac = "0.13"
 # heapless 0.7. Crossover is a std application and never needed it.
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proptest = "1"
-# ring backends (not aws-lc-rs): pure prebuilt-asm builds on all three CI
-# OSes with no CMake/NASM toolchain requirements.
-rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# aws-lc-rs backends (ADR 0026), for its post-quantum hybrid key exchange
+# (X25519MLKEM768), which ring does not have. rustls' `aws_lc_rs` feature
+# turns on aws-lc-rs's `prebuilt-nasm`, so a non-FIPS build needs only the C
+# compiler every CI OS already has: no CMake, NASM, Go or bindgen. Never
+# turn on `fips` here — that build does need CMake and Go. The key-exchange
+# groups are pinned in crossover-security's tls.rs, not left to the default.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 # The worker→editor state file is versioned JSON (ADR 0018): a document a
 # human reads while diagnosing a crossing, and one an editor written in a
@@ -137,7 +141,7 @@ tokio = { version = "1", features = [
     "sync",
     "time",
 ] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tracing = "0.1"
 # Rolling file logs for the (often headless, service-launched) worker.
 tracing-appender = "0.2"

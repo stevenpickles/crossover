@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
@@ -346,8 +346,30 @@ impl ClientCertVerifier for PinnedClientVerifier {
     }
 }
 
+/// Key-exchange groups, in preference order (ADR 0026).
+///
+/// X25519MLKEM768 first: a post-quantum hybrid, so traffic recorded today
+/// stays confidential against a future quantum computer ("harvest now,
+/// decrypt later") for as long as *either* X25519 or ML-KEM-768 holds.
+/// X25519 second: the classical group every earlier (ring-based) Crossover
+/// build offers, so a mixed-version pair still agrees on a key. Nothing
+/// else — the NIST curves add no peer we talk to, only surface.
+///
+/// Pinned here rather than taken from the provider's default because that
+/// default has changed between rustls patch releases (0.23.46 puts X25519
+/// first unless a feature is on; 0.23.49 puts the hybrid first and adds
+/// P-384 above X25519): the groups Crossover offers must not move with a
+/// lockfile refresh.
+pub(crate) const KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+    rustls::crypto::aws_lc_rs::kx_group::X25519,
+];
+
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(CryptoProvider {
+        kx_groups: KX_GROUPS.to_vec(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    })
 }
 
 /// Client-side TLS 1.3 configuration: present our identity, accept only a
@@ -364,7 +386,17 @@ pub fn client_tls_config(
     identity: &CertifiedIdentity,
     trust: &TrustStore,
 ) -> Result<rustls::ClientConfig, TlsError> {
-    let provider = provider();
+    client_tls_config_with(provider(), identity, trust)
+}
+
+/// [`client_tls_config`] over an explicit provider: the seam the
+/// mixed-version tests use to stand in for an older build's key-exchange
+/// offer. Everything but the provider is identical.
+fn client_tls_config_with(
+    provider: Arc<CryptoProvider>,
+    identity: &CertifiedIdentity,
+    trust: &TrustStore,
+) -> Result<rustls::ClientConfig, TlsError> {
     let verifier = PinnedServerVerifier(PinnedPeerCheck::from_store(trust, Arc::clone(&provider)));
     rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -387,7 +419,16 @@ pub fn server_tls_config(
     identity: &CertifiedIdentity,
     trust: &TrustStore,
 ) -> Result<rustls::ServerConfig, TlsError> {
-    let provider = provider();
+    server_tls_config_with(provider(), identity, trust)
+}
+
+/// [`server_tls_config`] over an explicit provider (see
+/// [`client_tls_config_with`]).
+fn server_tls_config_with(
+    provider: Arc<CryptoProvider>,
+    identity: &CertifiedIdentity,
+    trust: &TrustStore,
+) -> Result<rustls::ServerConfig, TlsError> {
     let verifier = PinnedClientVerifier(PinnedPeerCheck::from_store(trust, Arc::clone(&provider)));
     rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -484,11 +525,15 @@ mod tests {
 mod handshake_tests {
     use std::sync::Arc;
 
+    use rustls::ServerConnection;
+    use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
+    use rustls::crypto::{CryptoProvider, SupportedKxGroup};
     use rustls::pki_types::ServerName;
-    use rustls::{ClientConnection, ServerConnection};
+    use rustls::{ClientConfig, ClientConnection, HandshakeKind, NamedGroup, ServerConfig};
 
     use super::{
-        CertifiedIdentity, certificate_spki_fingerprint, client_tls_config, server_tls_config,
+        CertifiedIdentity, certificate_spki_fingerprint, client_tls_config, client_tls_config_with,
+        server_tls_config, server_tls_config_with,
     };
     use crate::identity::DeviceIdentity;
     use crate::trust::{TrustStore, TrustedPeer};
@@ -528,10 +573,36 @@ mod handshake_tests {
         client_ep: &Endpoint,
         server_ep: &Endpoint,
     ) -> Result<(ClientConnection, ServerConnection), rustls::Error> {
-        let client_config =
-            Arc::new(client_tls_config(&client_ep.certified, &client_ep.trust).unwrap());
-        let server_config =
-            Arc::new(server_tls_config(&server_ep.certified, &server_ep.trust).unwrap());
+        handshake_configs(
+            client_tls_config(&client_ep.certified, &client_ep.trust).unwrap(),
+            server_tls_config(&server_ep.certified, &server_ep.trust).unwrap(),
+        )
+    }
+
+    /// What a ring-based Crossover build (0.4.1 and earlier) puts on the
+    /// wire, rebuilt on this build's backend: rustls' ring provider offers
+    /// exactly X25519, P-256 and P-384, in that order, with the three
+    /// TLS 1.3 suites — and no post-quantum group at all. Only the offer
+    /// matters to the peer; which library computes the shared secret does
+    /// not cross the wire (ADR 0026, mixed-version compatibility).
+    fn ring_era_provider() -> Arc<CryptoProvider> {
+        Arc::new(CryptoProvider {
+            kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+            cipher_suites: vec![
+                cipher_suite::TLS13_AES_256_GCM_SHA384,
+                cipher_suite::TLS13_AES_128_GCM_SHA256,
+                cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            ],
+            ..default_provider()
+        })
+    }
+
+    fn handshake_configs(
+        client_config: ClientConfig,
+        server_config: ServerConfig,
+    ) -> Result<(ClientConnection, ServerConnection), rustls::Error> {
+        let client_config = Arc::new(client_config);
+        let server_config = Arc::new(server_config);
 
         // The name is required by the API but carries no trust semantics
         // (pinned SPKI only); any placeholder works.
@@ -665,5 +736,97 @@ mod handshake_tests {
             .unwrap();
 
         assert!(handshake(&a, &b).is_err());
+    }
+
+    fn negotiated_group(
+        client: &ClientConnection,
+        server: &ServerConnection,
+    ) -> (Option<NamedGroup>, Option<NamedGroup>) {
+        (
+            client
+                .negotiated_key_exchange_group()
+                .map(SupportedKxGroup::name),
+            server
+                .negotiated_key_exchange_group()
+                .map(SupportedKxGroup::name),
+        )
+    }
+
+    fn mutually_trusted() -> (Endpoint, Endpoint) {
+        let mut a = endpoint("machine-a");
+        let mut b = endpoint("machine-b");
+        trust(&mut a, &b);
+        trust(&mut b, &a);
+        (a, b)
+    }
+
+    #[test]
+    fn two_current_peers_agree_on_the_post_quantum_hybrid() {
+        let (a, b) = mutually_trusted();
+        let (client, server) = handshake(&a, &b).unwrap();
+
+        let hybrid = Some(NamedGroup::X25519MLKEM768);
+        assert_eq!(negotiated_group(&client, &server), (hybrid, hybrid));
+        // In the first flight: the client's opening key share was the
+        // hybrid, so the server never had to ask for another one.
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+    }
+
+    #[test]
+    fn current_server_falls_back_to_x25519_for_a_ring_era_client() {
+        let (a, b) = mutually_trusted();
+        let client_config =
+            client_tls_config_with(ring_era_provider(), &a.certified, &a.trust).unwrap();
+        let server_config = server_tls_config(&b.certified, &b.trust).unwrap();
+
+        let (client, server) = handshake_configs(client_config, server_config).unwrap();
+
+        let classical = Some(NamedGroup::X25519);
+        assert_eq!(negotiated_group(&client, &server), (classical, classical));
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+        assert_eq!(
+            certificate_spki_fingerprint(&server.peer_certificates().unwrap()[0]).unwrap(),
+            a.certified.fingerprint()
+        );
+    }
+
+    #[test]
+    fn current_client_falls_back_to_x25519_against_a_ring_era_server() {
+        let (a, b) = mutually_trusted();
+        let client_config = client_tls_config(&a.certified, &a.trust).unwrap();
+        let server_config =
+            server_tls_config_with(ring_era_provider(), &b.certified, &b.trust).unwrap();
+
+        let (client, server) = handshake_configs(client_config, server_config).unwrap();
+
+        let classical = Some(NamedGroup::X25519);
+        assert_eq!(negotiated_group(&client, &server), (classical, classical));
+        // Still one round trip: rustls sends a bare X25519 share beside the
+        // hybrid one, so a server without ML-KEM picks it up directly.
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+        assert_eq!(
+            certificate_spki_fingerprint(&client.peer_certificates().unwrap()[0]).unwrap(),
+            b.certified.fingerprint()
+        );
+    }
+
+    #[test]
+    fn pinning_still_rejects_a_stranger_on_the_fallback_path() {
+        // The classical fallback changes only the key exchange: an
+        // unpaired ring-era client is refused exactly as before.
+        let a = endpoint("stranger");
+        let mut b = endpoint("server");
+        trust(&mut b, &endpoint("someone-else"));
+        let client_config =
+            client_tls_config_with(ring_era_provider(), &a.certified, &a.trust).unwrap();
+        let server_config = server_tls_config(&b.certified, &b.trust).unwrap();
+
+        assert!(handshake_configs(client_config, server_config).is_err());
+    }
+
+    #[test]
+    fn offered_groups_are_exactly_the_hybrid_then_x25519() {
+        let names: Vec<NamedGroup> = super::KX_GROUPS.iter().map(|g| g.name()).collect();
+        assert_eq!(names, [NamedGroup::X25519MLKEM768, NamedGroup::X25519]);
     }
 }
