@@ -3359,6 +3359,20 @@ mod tests {
                 .clone()
                 .prop_map(|s| ControlEvent::SessionLost { session: s }),
             Just(ControlEvent::CaptureLost),
+            // Grants arrive and change at any point. Without them every
+            // request stops at NotPermitted (ADR 0021) and no interleaving
+            // ever reaches a grant, a holder, or the feature/213 refusal.
+            (session.clone(), any::<[bool; 4]>()).prop_map(|(s, [k, m, sign_in, elevation])| {
+                ControlEvent::InputGrant {
+                    session: s,
+                    grant: InputGrant {
+                        keyboard: k,
+                        mouse: m,
+                        sign_in_screen: sign_in,
+                        elevation_prompt: elevation,
+                    },
+                }
+            }),
             (session.clone(), 1u64..4).prop_map(|(s, request_id)| ControlEvent::RequestTimeout {
                 session: s,
                 request_id
