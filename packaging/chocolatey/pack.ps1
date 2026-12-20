@@ -58,9 +58,9 @@ foreach ($binary in @('crossover.exe', 'crossover-svc.exe', 'crossover-layout.ex
 }
 
 # The notice that third-party material embedded in the binaries requires to
-# travel with them (today: the editor's Go fonts, ADR 0019), copied verbatim
-# from its one committed source. tools\ is what the nuspec packs, so the notice
-# both ships and installs from there.
+# travel with them (today: the editor's Go fonts, ADR 0019, and AWS-LC, ADR
+# 0026), copied verbatim from its one committed source. tools\ is what the
+# nuspec packs, so the notice both ships and installs from there.
 Copy-Item -LiteralPath (Join-Path $repoRoot 'packaging\THIRD-PARTY-NOTICES.txt') `
     -Destination $toolsDir -Force
 

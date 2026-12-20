@@ -257,6 +257,29 @@ impl BusyWarnOnce {
     }
 }
 
+/// How loudly a busy clipboard attempt is logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusyLevel {
+    /// Real contention, first attempt for the item: worth a `warn!`.
+    Warn,
+    /// The expected secure-desktop pause, first attempt: `info!`, once per
+    /// pause rather than once per retry.
+    Info,
+    /// A retry of something already reported.
+    Debug,
+}
+
+/// Pick the level for a busy/paused attempt. `first` is whether this is
+/// the first attempt for the item (or episode); `paused` is whether the
+/// provider reported the deliberate pause rather than contention.
+fn busy_level(paused: bool, first: bool) -> BusyLevel {
+    match (first, paused) {
+        (false, _) => BusyLevel::Debug,
+        (true, true) => BusyLevel::Info,
+        (true, false) => BusyLevel::Warn,
+    }
+}
+
 /// The clipboard sync driver. Create with [`clipboard_sync`], then spawn
 /// [`ClipboardSyncDriver::run`].
 pub struct ClipboardSyncDriver {
@@ -757,58 +780,115 @@ impl ClipboardSyncDriver {
                 self.reset_read_backoff();
                 self.engine.on_local_read(read)
             }
-            Err(ClipboardError::Busy { reason }) => {
-                self.busy_reads += 1;
-                self.record(Metrics::record_clipboard_contention);
-                if self.busy_reads <= MAX_CONSECUTIVE_BUSY_READS {
-                    tracing::debug!(
-                        error = %reason,
-                        attempt_count = self.busy_reads,
-                        "clipboard read busy; will look again"
-                    );
-                    self.schedule(READ_RETRY_DELAY, SyncEvent::ReadRetryDue);
-                } else if self.read_revivals < MAX_READ_REVIVALS {
-                    self.read_revivals += 1;
-                    // The transition, once. The revivals themselves are at
-                    // debug: twenty warn lines for one contended episode
-                    // would bury the outcome.
-                    if self.read_revivals == 1 {
-                        tracing::warn!(
-                            error = %reason,
-                            attempt_count = self.busy_reads,
-                            revival_limit = MAX_READ_REVIVALS,
-                            revival_delay_ms = READ_REVIVAL_DELAY.as_millis(),
-                            "clipboard read still busy after the fast nudges; slowing to the \
-                             revival cadence rather than waiting on a change that may not come"
-                        );
-                    } else {
-                        tracing::debug!(
-                            error = %reason,
-                            attempt_count = self.busy_reads,
-                            revival_count = self.read_revivals,
-                            "clipboard read still busy; revival rescheduled"
-                        );
-                    }
-                    self.schedule(READ_REVIVAL_DELAY, SyncEvent::ReadRetryDue);
-                } else {
-                    // Now, and only now, give up looking: the change
-                    // listener will wake us for anything that actually
-                    // changes, and continuing would starve inbound frames
-                    // on this same queue.
-                    tracing::warn!(
-                        error = %reason,
-                        attempt_count = self.busy_reads,
-                        revival_count = self.read_revivals,
-                        "clipboard read still busy; waiting for the next change \
-                         notification instead of re-checking"
-                    );
-                }
-                Vec::new()
-            }
+            Err(ClipboardError::Busy { reason }) => self.read_busy(&reason, false),
+            Err(ClipboardError::Paused { reason }) => self.read_busy(&reason, true),
             Err(error) => {
                 tracing::error!(error = %error, "clipboard read failed");
                 Vec::new()
             }
+        }
+    }
+
+    /// A read the provider refused as busy or paused: schedule the next
+    /// look. `paused` is the deliberate secure-desktop pause (ADR 0024),
+    /// which is logged quietly and is not counted as contention.
+    fn read_busy(&mut self, reason: &str, paused: bool) -> Vec<Action> {
+        self.busy_reads += 1;
+        if !paused {
+            self.record(Metrics::record_clipboard_contention);
+        }
+        if paused && self.busy_reads == 1 {
+            // The expected secure-desktop pause: said once, here,
+            // not as the warnings real contention earns below.
+            tracing::info!(error = %reason, "clipboard read paused");
+        }
+        if self.busy_reads <= MAX_CONSECUTIVE_BUSY_READS {
+            tracing::debug!(
+                error = %reason,
+                attempt_count = self.busy_reads,
+                "clipboard read busy; will look again"
+            );
+            self.schedule(READ_RETRY_DELAY, SyncEvent::ReadRetryDue);
+        } else if self.read_revivals < MAX_READ_REVIVALS {
+            self.read_revivals += 1;
+            // The transition, once. The revivals themselves are at
+            // debug: twenty warn lines for one contended episode
+            // would bury the outcome.
+            if self.read_revivals == 1 && !paused {
+                tracing::warn!(
+                    error = %reason,
+                    attempt_count = self.busy_reads,
+                    revival_limit = MAX_READ_REVIVALS,
+                    revival_delay_ms = READ_REVIVAL_DELAY.as_millis(),
+                    "clipboard read still busy after the fast nudges; slowing to the \
+                     revival cadence rather than waiting on a change that may not come"
+                );
+            } else {
+                tracing::debug!(
+                    error = %reason,
+                    attempt_count = self.busy_reads,
+                    revival_count = self.read_revivals,
+                    "clipboard read still busy; revival rescheduled"
+                );
+            }
+            self.schedule(READ_REVIVAL_DELAY, SyncEvent::ReadRetryDue);
+        } else {
+            // Now, and only now, give up looking: the change
+            // listener will wake us for anything that actually
+            // changes, and continuing would starve inbound frames
+            // on this same queue.
+            if paused {
+                tracing::info!(
+                    error = %reason,
+                    "clipboard read still paused; waiting for the next change \
+                     notification instead of re-checking"
+                );
+            } else {
+                tracing::warn!(
+                    error = %reason,
+                    attempt_count = self.busy_reads,
+                    revival_count = self.read_revivals,
+                    "clipboard read still busy; waiting for the next change \
+                     notification instead of re-checking"
+                );
+            }
+        }
+        Vec::new()
+    }
+
+    /// A write refused as busy or paused. Contention warns once per item
+    /// and counts; the secure-desktop pause informs once and is not
+    /// contention.
+    fn write_busy(&mut self, id: Uuid, reason: &str, paused: bool) -> WriteFailure {
+        let first = self.write_busy_warned.should_warn(id);
+        match busy_level(paused, first) {
+            BusyLevel::Warn => tracing::warn!(clipboard_id = %id, error = %reason, "write busy"),
+            BusyLevel::Info => tracing::info!(clipboard_id = %id, error = %reason, "write paused"),
+            BusyLevel::Debug => tracing::debug!(clipboard_id = %id, error = %reason, "write busy"),
+        }
+        if paused {
+            WriteFailure::Paused
+        } else {
+            self.record(Metrics::record_clipboard_contention);
+            WriteFailure::Busy
+        }
+    }
+
+    /// As [`Self::write_busy`], for the file-offer path. It retries on the
+    /// same 200 ms timer, so only the first attempt is worth a line above
+    /// debug.
+    fn offer_busy(&mut self, id: Uuid, reason: &str, paused: bool) -> WriteFailure {
+        let first = self.offer_busy_warned.should_warn(id);
+        match busy_level(paused, first) {
+            BusyLevel::Warn => tracing::warn!(clipboard_id = %id, error = %reason, "offer busy"),
+            BusyLevel::Info => tracing::info!(clipboard_id = %id, error = %reason, "offer paused"),
+            BusyLevel::Debug => tracing::debug!(clipboard_id = %id, error = %reason, "offer busy"),
+        }
+        if paused {
+            WriteFailure::Paused
+        } else {
+            self.record(Metrics::record_clipboard_contention);
+            WriteFailure::Busy
         }
     }
 
@@ -817,15 +897,8 @@ impl ClipboardSyncDriver {
     fn write_clipboard(&mut self, id: Uuid, content: &ClipboardContent) -> Vec<Action> {
         let result = match self.provider.write(content) {
             Ok(()) => Ok(()),
-            Err(ClipboardError::Busy { reason }) => {
-                if self.write_busy_warned.should_warn(id) {
-                    tracing::warn!(clipboard_id = %id, error = %reason, "write busy");
-                } else {
-                    tracing::debug!(clipboard_id = %id, error = %reason, "write busy");
-                }
-                self.record(Metrics::record_clipboard_contention);
-                Err(WriteFailure::Busy)
-            }
+            Err(ClipboardError::Busy { reason }) => Err(self.write_busy(id, &reason, false)),
+            Err(ClipboardError::Paused { reason }) => Err(self.write_busy(id, &reason, true)),
             Err(error @ ClipboardError::Unsupported { .. }) => {
                 tracing::warn!(
                     clipboard_id = %id,
@@ -957,18 +1030,8 @@ impl ClipboardSyncDriver {
         };
         let result = match files.offer(&offer) {
             Ok(()) => Ok(()),
-            Err(ClipboardError::Busy { reason }) => {
-                // Same once-per-item shape as the write path above: this
-                // retries on the same 200 ms timer, and only the first
-                // attempt's holder is worth a `warn!`.
-                if self.offer_busy_warned.should_warn(id) {
-                    tracing::warn!(clipboard_id = %id, error = %reason, "offer busy");
-                } else {
-                    tracing::debug!(clipboard_id = %id, error = %reason, "offer busy");
-                }
-                self.record(Metrics::record_clipboard_contention);
-                Err(WriteFailure::Busy)
-            }
+            Err(ClipboardError::Busy { reason }) => Err(self.offer_busy(id, &reason, false)),
+            Err(ClipboardError::Paused { reason }) => Err(self.offer_busy(id, &reason, true)),
             Err(error @ ClipboardError::Unsupported { .. }) => {
                 tracing::warn!(clipboard_id = %id, error = %error, "virtual file paste unsupported");
                 Err(WriteFailure::UnsupportedType)
@@ -1871,6 +1934,96 @@ mod tests {
         assert_eq!(rig.clipboard.peek().as_deref(), Some("from peer"));
         let quiet = timeout(Duration::from_millis(300), rig.commands.recv()).await;
         assert!(quiet.is_err(), "echoed an applied item: {quiet:?}");
+    }
+
+    #[test]
+    fn the_secure_desktop_pause_logs_at_info_and_contention_at_warn() {
+        use super::{BusyLevel, busy_level};
+        assert_eq!(busy_level(false, true), BusyLevel::Warn);
+        assert_eq!(busy_level(true, true), BusyLevel::Info);
+        // A retry of something already reported is quiet either way.
+        assert_eq!(busy_level(false, false), BusyLevel::Debug);
+        assert_eq!(busy_level(true, false), BusyLevel::Debug);
+    }
+
+    /// The secure-desktop pause is retried exactly like contention: the
+    /// item parks and still lands once the pause ends.
+    #[tokio::test]
+    async fn a_paused_write_retries_like_a_busy_one_then_succeeds() {
+        let mut rig = rig().await;
+        rig.clipboard
+            .fail_next(ClipboardOp::Write, ClipboardFailure::Paused, 2);
+
+        let item = ClipboardData::from_content(
+            Uuid::new_v4(),
+            Uuid::from_bytes([0xBB; 16]),
+            0,
+            ContentType::Utf8Text,
+            b"after the prompt".to_vec(),
+        );
+        rig.events
+            .send(frame(
+                MessageType::ClipboardData,
+                item.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        let SessionCommand::SendFrame { payload, .. } = next_command(&mut rig).await else {
+            panic!("expected SendFrame");
+        };
+        let applied = ClipboardApplied::decode_payload(&payload).unwrap();
+        assert_eq!(applied.result, ApplyResult::Applied);
+        assert_eq!(rig.clipboard.peek().as_deref(), Some("after the prompt"));
+        let report = rig.metrics.snapshot();
+        assert_eq!(report.clipboard_retries, 2);
+        assert_eq!(report.clipboard_contention, 0, "a pause is not contention");
+    }
+
+    /// A pause that outlives the fast budget parks and still lands, and is
+    /// never counted as contention.
+    #[tokio::test]
+    async fn a_pause_past_the_fast_budget_parks_without_counting_contention() {
+        let mut rig = rig().await;
+        rig.clipboard
+            .fail_next(ClipboardOp::Write, ClipboardFailure::Paused, 4);
+
+        let item = ClipboardData::from_content(
+            Uuid::new_v4(),
+            Uuid::from_bytes([0xBB; 16]),
+            0,
+            ContentType::Utf8Text,
+            b"after a long prompt".to_vec(),
+        );
+        rig.events
+            .send(frame(
+                MessageType::ClipboardData,
+                item.encode_payload().unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        let SessionCommand::SendFrame { payload, .. } = next_command(&mut rig).await else {
+            panic!("expected SendFrame");
+        };
+        let applied = ClipboardApplied::decode_payload(&payload).unwrap();
+        assert_eq!(applied.result, ApplyResult::Applied);
+        let report = rig.metrics.snapshot();
+        assert_eq!(report.clipboard_installs_parked, 1);
+        assert_eq!(report.clipboard_contention, 0);
+    }
+
+    /// A paused read is retried like a busy one and not counted as
+    /// contention.
+    #[tokio::test]
+    async fn a_paused_read_is_retried_and_not_counted_as_contention() {
+        let mut rig = rig().await;
+        rig.clipboard
+            .fail_next(ClipboardOp::Read, ClipboardFailure::Paused, 2);
+        rig.clipboard.set_text_locally("copied meanwhile");
+        let command = next_command(&mut rig).await;
+        assert!(matches!(command, SessionCommand::SendFrame { .. }));
+        assert_eq!(rig.metrics.snapshot().clipboard_contention, 0);
     }
 
     #[tokio::test]

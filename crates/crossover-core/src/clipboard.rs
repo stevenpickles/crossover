@@ -409,6 +409,11 @@ pub enum TransferScope {
 pub enum WriteFailure {
     /// Transient contention (FR-3.4): the only failure that is retried.
     Busy,
+    /// The clipboard is deliberately paused while the secure desktop has
+    /// input (ADR 0024). Retried, parked and bounded exactly like
+    /// [`WriteFailure::Busy`]; separate only so the expected pause is
+    /// logged and counted as what it is rather than as contention.
+    Paused,
     /// The clipboard could not be written and retrying will not help.
     Unavailable,
     /// The backend does not handle this content type at all.
@@ -2248,7 +2253,9 @@ impl ClipboardEngine {
             // Offering takes the machine-global clipboard lock like any
             // other write, so it meets the same contention and gets the
             // same bounded retry (FR-3.4).
-            Err(WriteFailure::Busy) if pending.attempts_made < self.config.retry.max_attempts => {
+            Err(WriteFailure::Busy | WriteFailure::Paused)
+                if pending.attempts_made < self.config.retry.max_attempts =>
+            {
                 let delay = self.config.retry.delay;
                 tracing::debug!(
                     clipboard_id = %id,
@@ -2423,8 +2430,9 @@ impl ClipboardEngine {
                 }))]
             }
             Err(failure) => {
-                if failure == WriteFailure::Busy
-                    && let Some(retry) = self.schedule_install_retry(id, &mut pending)
+                let paused = failure == WriteFailure::Paused;
+                if matches!(failure, WriteFailure::Busy | WriteFailure::Paused)
+                    && let Some(retry) = self.schedule_install_retry(id, &mut pending, paused)
                 {
                     self.pending_write = Some(pending);
                     return vec![retry];
@@ -2436,11 +2444,29 @@ impl ClipboardEngine {
                 // work on the next copy (NFR-3).
                 let verdict = match failure {
                     WriteFailure::UnsupportedType => ApplyResult::ContentRejected,
-                    WriteFailure::Busy | WriteFailure::Unavailable => {
+                    WriteFailure::Busy | WriteFailure::Paused | WriteFailure::Unavailable => {
                         self.record(Metrics::record_clipboard_install_failed);
                         ApplyResult::ClipboardUnavailable
                     }
                 };
+                if paused {
+                    // An item really was lost, so still a warning, but say
+                    // why: the secure desktop held the clipboard.
+                    tracing::warn!(
+                        clipboard_id = %pending.meta.id,
+                        origin_peer = %pending.meta.origin,
+                        content_type = ?pending.meta.content_type,
+                        attempt_count = pending.attempts_made,
+                        parked_ms = pending.parked_since.map_or(0, elapsed_ms),
+                        result = ?verdict,
+                        "clipboard item could not be installed: the secure desktop held the \
+                         clipboard for the whole park budget"
+                    );
+                    return vec![Action::Send(OutboundMessage::Applied(ClipboardApplied {
+                        id,
+                        result: verdict,
+                    }))];
+                }
                 tracing::warn!(
                     clipboard_id = %pending.meta.id,
                     origin_peer = %pending.meta.origin,
@@ -2495,7 +2521,12 @@ impl ClipboardEngine {
     ///
     /// The whole two-phase policy of ADR 0005's 2026-09-01 addendum is
     /// here, and it is a pure decision — the driver owns every clock.
-    fn schedule_install_retry(&self, id: Uuid, pending: &mut PendingWrite) -> Option<Action> {
+    fn schedule_install_retry(
+        &self,
+        id: Uuid,
+        pending: &mut PendingWrite,
+        paused: bool,
+    ) -> Option<Action> {
         let policy = &self.config.retry;
         let Some(parked_since) = pending.parked_since else {
             if pending.attempts_made < policy.max_attempts {
@@ -2520,15 +2551,28 @@ impl ClipboardEngine {
             pending.parked_since = Some(Instant::now());
             pending.retry_armed = true;
             self.record(Metrics::record_clipboard_install_parked);
-            tracing::warn!(
-                clipboard_id = %id,
-                origin_peer = %pending.meta.origin,
-                attempt_count = pending.attempts_made,
-                park_budget_ms = duration_ms(policy.park_budget),
-                park_delay_ms = duration_ms(policy.park_delay),
-                "clipboard still busy after the fast retry budget; parking the install \
-                 and retrying on every change notification until the budget runs out"
-            );
+            if paused {
+                // The expected secure-desktop pause: parking is the design
+                // working, not contention.
+                tracing::info!(
+                    clipboard_id = %id,
+                    origin_peer = %pending.meta.origin,
+                    attempt_count = pending.attempts_made,
+                    park_budget_ms = duration_ms(policy.park_budget),
+                    "clipboard paused by the secure desktop; parking the install until \
+                     it closes"
+                );
+            } else {
+                tracing::warn!(
+                    clipboard_id = %id,
+                    origin_peer = %pending.meta.origin,
+                    attempt_count = pending.attempts_made,
+                    park_budget_ms = duration_ms(policy.park_budget),
+                    park_delay_ms = duration_ms(policy.park_delay),
+                    "clipboard still busy after the fast retry budget; parking the install \
+                     and retrying on every change notification until the budget runs out"
+                );
+            }
             return Some(Action::ScheduleRetry {
                 id,
                 delay: policy.park_delay,
@@ -4612,6 +4656,29 @@ mod tests {
             sent(&parked).is_empty(),
             "the origin heard a verdict while the install was still viable"
         );
+    }
+
+    /// The secure-desktop pause follows the identical retry-then-park
+    /// schedule as contention, and its failure is a verdict, not a hang.
+    #[test]
+    fn a_paused_clipboard_parks_exactly_like_a_busy_one() {
+        let metrics = Arc::new(Metrics::new());
+        let mut e = parking_engine(&metrics);
+        let id = inbound_text(&mut e, 0, "waits for the prompt");
+        for _ in 1..parking_policy().max_attempts {
+            assert!(matches!(
+                e.on_write_result(id, Err(WriteFailure::Paused)).as_slice(),
+                [Action::ScheduleRetry { .. }]
+            ));
+            assert!(matches!(
+                e.on_retry_due(id).as_slice(),
+                [Action::WriteClipboard { .. }]
+            ));
+        }
+        let parked = e.on_write_result(id, Err(WriteFailure::Paused));
+        assert!(matches!(parked.as_slice(), [Action::ScheduleRetry { .. }]));
+        assert!(sent(&parked).is_empty());
+        assert_eq!(metrics.snapshot().clipboard_installs_parked, 1);
     }
 
     /// The 2026-09-01 defect, at the engine level: about a second of

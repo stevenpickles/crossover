@@ -94,6 +94,8 @@ pub enum ClipboardOp {
 pub enum ClipboardFailure {
     /// Transient contention (the R-5 scenario the engine retries).
     Busy,
+    /// The deliberate secure-desktop pause (retried like `Busy`).
+    Paused,
     /// Permanent failure (never retried).
     Unavailable,
 }
@@ -229,6 +231,9 @@ impl InMemoryClipboard {
         match kind {
             ClipboardFailure::Busy => ClipboardError::Busy {
                 reason: "injected contention".to_owned(),
+            },
+            ClipboardFailure::Paused => ClipboardError::Paused {
+                reason: "injected pause".to_owned(),
             },
             ClipboardFailure::Unavailable => ClipboardError::Unavailable {
                 reason: "injected failure".to_owned(),
@@ -1349,6 +1354,18 @@ mod clipboard_tests {
         clipboard.write_text("engine applied this").unwrap();
         assert_eq!(notifications.load(Ordering::SeqCst), 2);
         assert_eq!(clipboard.peek().as_deref(), Some("engine applied this"));
+    }
+
+    #[test]
+    fn injected_pause_is_distinct_from_contention() {
+        let clipboard = InMemoryClipboard::new();
+        clipboard.set_text_locally("content");
+        clipboard.fail_next(ClipboardOp::Read, ClipboardFailure::Paused, 1);
+        assert!(matches!(
+            clipboard.read_text(),
+            Err(ClipboardError::Paused { .. })
+        ));
+        assert_eq!(clipboard.read_text().unwrap().as_deref(), Some("content"));
     }
 
     #[test]

@@ -14,6 +14,19 @@ Builds that are not tagged releases identify themselves as such —
 
 ## [Unreleased]
 
+### Security
+
+- **Connections now use post-quantum key exchange.** Two machines on this
+  build agree their session keys with X25519MLKEM768, a hybrid of the
+  classical X25519 and the post-quantum ML-KEM-768, so someone recording
+  your clipboard and keystrokes today cannot decrypt them later with a
+  quantum computer (ADR 0026). TLS now runs on the aws-lc-rs crypto
+  library in place of ring, whose rustls support is deprecated for
+  lacking post-quantum algorithms. Nothing to configure, and nothing
+  changes about pairing or identities: a machine still on 0.4.1 or earlier
+  connects as before, over classical X25519, until it is updated too.
+  Protocol version unchanged.
+
 ### Changed
 
 - **A machine refuses control it cannot serve, instead of taking it and
@@ -26,6 +39,26 @@ Builds that are not tagged releases identify themselves as such —
   `PeerControlLostToDesktop`. The refusal travels as the existing `Busy`
   reason; protocol version 7, unchanged. Losing the desktop mid-session
   still gives control back as before.
+
+- **Expected secure-desktop log noise is quieter.** A release Windows
+  refuses after the desktop it was sent on went away (a UAC prompt closing)
+  is now an `info` line with how many releases were sent and refused,
+  but only when everything was refused on the secure desktop after it
+  lost input; any other refusal (user desktop, partial acceptance, a
+  desktop that still has input, or not being able to tell) stays a `warn`. The clipboard
+  pause while the secure desktop has input is logged at `info`
+  (`write paused`, `offer paused`, `clipboard read paused`, and the
+  parking of an install) rather than as contention `warn`s, and is no
+  longer counted as contention; an item lost to a pause that outlasts the
+  park budget still warns, saying the secure desktop held the clipboard; real contention is unchanged. The service's
+  `session change notified` line now names the event (`lock`, `unlock`,
+  `logon`, `console connect`, ...) in a `kind` field.
+
+### Documentation
+
+- The lock-screen picture (LockApp) runs on the user's own desktop, so it
+  follows the `user_desktop` route rather than `sign_in_screen`; noted in
+  ADR 0024, the README, and the switch help text.
 
 ## [0.4.1] — 2026-12-17
 
