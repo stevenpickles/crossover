@@ -69,9 +69,18 @@ multiple-versions = "warn"
 # and are not a supply-chain surface.
 wildcards = "deny"
 allow-wildcard-paths = true
-# Nothing is banned outright yet. Additions belong here with a comment
-# explaining the rejection, so the reasoning outlives the decision.
-deny = []
+# Additions belong here with a comment explaining the rejection, so the
+# reasoning outlives the decision.
+deny = [
+    # ring, the TLS crypto provider before ADR 0026. rustls has deprecated
+    # its ring provider for lacking post-quantum key exchange, and a second
+    # provider compiled in beside aws-lc-rs would be one more crypto library
+    # to trust and one easy feature flag away from being the one in use.
+    # ring still appears in Cargo.lock as an unselected optional dependency
+    # of rustls-webpki; cargo-deny checks the feature-resolved graph, so
+    # only ring actually being built trips this.
+    { crate = "ring", reason = "replaced by aws-lc-rs for post-quantum key exchange (ADR 0026)" },
+]
 
 [sources]
 # Everything must come from crates.io. An unexpected registry or git

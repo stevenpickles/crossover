@@ -1,0 +1,20 @@
+# Build-time settings every cargo invocation picks up: CI, scripts/build.ps1,
+# and plain `cargo` alike. Keep this file small; anything here changes how the
+# shipped binaries are built.
+
+[env]
+# aws-lc-sys (the TLS crypto provider's C library, ADR 0026) by default looks
+# for an AWS-LC already installed on the build machine (via OPENSSL_DIR,
+# OPENSSL_INCLUDE_DIR/OPENSSL_LIB_DIR or pkg-config) and, if it finds one,
+# links that instead of compiling its vendored, crates.io-checksummed source.
+# That would make the crypto in a shipped binary depend on whatever happens
+# to be installed where it was built. "0" turns the detection off, so the
+# vendored source is always what gets built. `force` makes this win over a
+# variable already set in the environment, and the target-specific names are
+# pinned too because aws-lc-sys reads those first. If AWS_LC_SYS_SYSTEM_DIR
+# is ever set, aws-lc-sys refuses to build rather than pick one silently.
+AWS_LC_SYS_USE_SYSTEM = { value = "0", force = true }
+AWS_LC_SYS_USE_SYSTEM_x86_64_pc_windows_msvc = { value = "0", force = true }
+AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu = { value = "0", force = true }
+AWS_LC_SYS_USE_SYSTEM_aarch64_apple_darwin = { value = "0", force = true }
+AWS_LC_SYS_USE_SYSTEM_x86_64_apple_darwin = { value = "0", force = true }
