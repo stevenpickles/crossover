@@ -29,6 +29,17 @@ pub enum ClipboardError {
     #[error("clipboard busy: {reason}")]
     Busy { reason: String },
 
+    /// The clipboard is deliberately paused by policy, not contended: the
+    /// secure desktop (sign-in screen, UAC prompt) has input, so nothing
+    /// may be read or written until it closes (ADR 0024).
+    ///
+    /// Retried exactly like [`ClipboardError::Busy`] (the item parks and
+    /// lands when the pause ends, ADR 0005); it is a separate variant only
+    /// so the layer above can log an expected pause quietly, at `info`,
+    /// while real contention keeps its `warn`.
+    #[error("clipboard paused: {reason}")]
+    Paused { reason: String },
+
     /// The backend failed in a way retrying will not fix.
     ///
     /// `reason` is diagnostic text for logs (FR-7.3); it must never

@@ -236,12 +236,12 @@ impl Drop for WindowsClipboard {
 /// by every desktop of the window station, so the pause has to be applied
 /// here rather than left to the desktop switch.
 ///
-/// Refused as `Busy`, not `Unavailable`: the pause ends when the prompt
+/// Refused as `Paused`, not `Unavailable`: the pause ends when the prompt
 /// closes, usually within seconds, so an item arriving meanwhile parks and
 /// is installed then (ADR 0005's parked phase) rather than being lost.
 pub(crate) fn refuse_on_secure_desktop() -> Result<(), ClipboardError> {
     if secure_desktop_has_input() {
-        Err(ClipboardError::Busy {
+        Err(ClipboardError::Paused {
             reason: "the secure desktop has input; the clipboard is paused until it closes"
                 .to_owned(),
         })
@@ -1486,8 +1486,9 @@ mod tests {
         *super::TEST_SECURE_DESKTOP
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(true);
-        let refused =
-            |result: Result<(), ClipboardError>| matches!(result, Err(ClipboardError::Busy { .. }));
+        let refused = |result: Result<(), ClipboardError>| {
+            matches!(result, Err(ClipboardError::Paused { .. }))
+        };
         assert!(refused(clipboard.write_text("not on the sign-in screen")));
         assert!(refused(clipboard.read().map(|_| ())));
         *super::TEST_SECURE_DESKTOP
