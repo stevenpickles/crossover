@@ -191,7 +191,17 @@ addresses.
 
 ## 5. Transport security
 
-- TLS 1.3 via rustls/tokio-rustls ([ARCHITECTURE.md](ARCHITECTURE.md) §7).
+- TLS 1.3 via rustls/tokio-rustls ([ARCHITECTURE.md](ARCHITECTURE.md) §7),
+  on the aws-lc-rs crypto provider ([ADR 0026](adr/0026-tls-crypto-provider-aws-lc-rs.md)).
+- Key exchange offers exactly two groups, pinned in code rather than taken
+  from a library default: **X25519MLKEM768** first, a post-quantum hybrid,
+  so session keys for traffic recorded today (clipboard contents, typed
+  keystrokes) stay secret against a future quantum computer unless *both*
+  X25519 and ML-KEM-768 fall; then **X25519**, the classical group older,
+  ring-based builds offer, so a mixed-version pair still connects. Peer
+  authentication is unchanged and classical: Ed25519 only, pinned by SPKI
+  (ADR 0003); a quantum attacker would need to forge a signature *during*
+  a live handshake, not after the fact, so it is not exposed to recording.
 - Both peers present credentials; each side verifies the presented
   credential against the *expected* pinned identity from the trust store —
   not against a public CA hierarchy. There are no CAs in this system.

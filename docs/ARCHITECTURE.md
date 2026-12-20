@@ -1078,7 +1078,7 @@ delayed by a queue belonging to a driver with no interest in it.
 |---------|--------|-------|
 | Language | Rust (stable, MSRV pinned in `rust-toolchain.toml`) | Memory safety is a security requirement |
 | Async runtime | tokio | |
-| TLS | rustls + tokio-rustls, TLS 1.3 | See [SECURITY.md](SECURITY.md) |
+| TLS | rustls + tokio-rustls, TLS 1.3, aws-lc-rs provider | Post-quantum hybrid key exchange ([ADR 0026](adr/0026-tls-crypto-provider-aws-lc-rs.md)); see [SECURITY.md](SECURITY.md) §5 |
 | Transport | TCP (+ `TCP_NODELAY` for input/control traffic) | QUIC only if measurement demands it (ADR) |
 | Serialization | postcard ([ADR 0001](adr/0001-wire-serialization-format.md)) | Explicit size limits, deterministic encoding, fuzzed parsers; `default-features = false` drops the unmaintained `atomic-polyfill` heapless brings in |
 | Archives (sender only) | `zip`, `default-features = false` | Write-only, Stored entries: no codec is built, so no decompression backend enters the tree, and nothing in the workspace reads an archive ([SECURITY.md](SECURITY.md) F9). `clippy.toml` disallows the reader type so the ban is mechanical rather than a convention |
