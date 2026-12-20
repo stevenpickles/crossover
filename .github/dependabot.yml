@@ -6,6 +6,11 @@
 # before they become a problem.
 version: 2
 
+# Every entry waits a week after a release before proposing it
+# (`cooldown`): a same-day release has had no time for a bad publish or a
+# regression to surface, and this tool sits in the input and crypto path.
+# Security updates are not delayed by it.
+
 updates:
   # GitHub Actions are SHA-pinned for supply-chain reasons, which means
   # nothing tells us when a pin goes stale — the upload-artifact Node 20
@@ -15,6 +20,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
@@ -25,6 +32,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     # Grouped so a quiet week is one reviewable PR rather than a dozen.
     # Security fixes still arrive individually and immediately via
     # Dependabot security updates.
@@ -39,6 +48,8 @@ updates:
     directory: /fuzz
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 7
     groups:
       fuzz-deps:
         patterns: ["*"]
