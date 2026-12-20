@@ -12,6 +12,21 @@ Builds that are not tagged releases identify themselves as such —
 `0.4.0-dev.7.gabc1234` — and say where they came from. Run
 `crossover version` on any binary to see exactly what it is.
 
+## [Unreleased]
+
+### Security
+
+- **Connections now use post-quantum key exchange.** Two machines on this
+  build agree their session keys with X25519MLKEM768, a hybrid of the
+  classical X25519 and the post-quantum ML-KEM-768, so someone recording
+  your clipboard and keystrokes today cannot decrypt them later with a
+  quantum computer (ADR 0026). TLS now runs on the aws-lc-rs crypto
+  library in place of ring, whose rustls support is deprecated for
+  lacking post-quantum algorithms. Nothing to configure, and nothing
+  changes about pairing or identities: a machine still on 0.4.1 or earlier
+  connects as before, over classical X25519, until it is updated too.
+  Protocol version unchanged.
+
 ## [0.4.1] — 2026-12-17
 
 A fix for 0.4.0, found on the two-machine pair right after it shipped: a
