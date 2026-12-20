@@ -34,6 +34,46 @@ pub trait Backend {
     fn place_cursor(&mut self, position: CursorPoint) -> bool;
 }
 
+/// A release batch Windows did not take in full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortRelease {
+    /// `INPUT`s Windows accepted.
+    pub accepted: usize,
+    /// `INPUT`s sent.
+    pub sent: usize,
+    /// The report for the worker.
+    pub report: FromInjector,
+}
+
+/// Why the injector is releasing everything held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseWhen {
+    /// The worker's pipe closed.
+    WorkerGone,
+    /// The input desktop changed; the release runs on the old one.
+    DesktopChange,
+    /// The injector is exiting.
+    Exit,
+}
+
+/// Whether a refused release is the ordinary consequence of the desktop
+/// going away, as opposed to a possible stuck key.
+///
+/// When a UAC prompt closes, Winlogon's desktop is already torn down, so
+/// Windows refusing a release on it is expected (and Windows resets key
+/// state across the switch). Leaving the *user's* desktop, or failing on a
+/// desktop that still has input, is not explained by that, and stays a
+/// warning: a stuck key is a release-blocking defect.
+///
+/// `kind` is the desktop the releases were sent on; `still_input` is
+/// whether it is still the input desktop.
+pub fn refusal_expected(when: ReleaseWhen, kind: Desktop, still_input: bool) -> bool {
+    match when {
+        ReleaseWhen::DesktopChange => kind == Desktop::Secure,
+        ReleaseWhen::WorkerGone | ReleaseWhen::Exit => !still_input,
+    }
+}
+
 /// What happened to one message from the worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -138,6 +178,12 @@ impl Engine {
     /// on exit. Returns a short report if Windows did not take it all, which
     /// leaves the keys recorded as held for the next attempt.
     pub fn release_all(&mut self, backend: &mut impl Backend) -> Option<FromInjector> {
+        self.release_all_counted(backend).map(|short| short.report)
+    }
+
+    /// As [`Self::release_all`], with the counts Windows gave, so the
+    /// caller can say how many releases it sent and how many it took.
+    pub fn release_all_counted(&mut self, backend: &mut impl Backend) -> Option<ShortRelease> {
         let before = self.held;
         let releases = self.held.release_all();
         if releases.is_empty() {
@@ -152,7 +198,11 @@ impl Engine {
         // release_all releases it again. An extra release is harmless; a
         // forgotten press is a stuck key.
         self.held = before;
-        Some(short(accepted, sent))
+        Some(ShortRelease {
+            accepted,
+            sent,
+            report: short(accepted, sent),
+        })
     }
 
     /// The input desktop is now `desktop`. The caller has already called
@@ -201,7 +251,7 @@ fn short(accepted: usize, sent: usize) -> FromInjector {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, Engine, Outcome, short};
+    use super::{Backend, Engine, Outcome, ReleaseWhen, refusal_expected, short};
     use crossover_desktop_pipe::{
         Batch, Button, Desktop, Event, FromInjector, MAX_INPUTS_PER_BATCH, Point, ToInjector,
     };
@@ -410,6 +460,31 @@ mod tests {
         fake.budget = None;
         assert_eq!(engine.release_all(&mut fake), None);
         assert!(!engine.holding());
+    }
+
+    #[test]
+    fn a_refused_release_is_expected_only_when_the_desktop_went() {
+        use ReleaseWhen::{DesktopChange, Exit, WorkerGone};
+        // A UAC prompt closing: leaving the secure desktop.
+        assert!(refusal_expected(DesktopChange, Desktop::Secure, false));
+        // Leaving the user's desktop is not explained by a teardown.
+        assert!(!refusal_expected(DesktopChange, Desktop::User, false));
+        // Worker gone or exit: expected only if the desktop is gone.
+        assert!(refusal_expected(WorkerGone, Desktop::Secure, false));
+        assert!(refusal_expected(Exit, Desktop::User, false));
+        // Still the input desktop and Windows refused: a stuck-key risk.
+        assert!(!refusal_expected(WorkerGone, Desktop::User, true));
+        assert!(!refusal_expected(Exit, Desktop::Secure, true));
+    }
+
+    #[test]
+    fn release_counts_are_reported() {
+        let mut engine = Engine::new(routes(true, false, false), Desktop::User, Some(false));
+        let mut fake = Fake::default();
+        engine.handle(&inject(&[key(0x0C, true), key(0x0D, true)]), &mut fake);
+        fake.budget = Some(1);
+        let short = engine.release_all_counted(&mut fake).expect("short");
+        assert_eq!((short.accepted, short.sent), (1, 2));
     }
 
     #[test]

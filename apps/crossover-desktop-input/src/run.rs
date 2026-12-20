@@ -30,7 +30,7 @@ use crossover_platform_windows::desktop_input::{
     session_lock_state,
 };
 
-use crate::engine::{Backend, Engine, Outcome};
+use crate::engine::{Backend, Engine, Outcome, ReleaseWhen, ShortRelease, refusal_expected};
 use crate::{logging, parse_args};
 
 /// How often the injection thread checks the desktop, lock state, worker,
@@ -315,9 +315,12 @@ fn injection_loop(
             },
             Ok(Inbound::Closed) => {
                 reporter.connected = false;
-                if engine.release_all(&mut backend).is_some() {
-                    tracing::warn!("Windows did not take every release when the worker went");
-                }
+                release_everything(
+                    &mut engine,
+                    &mut backend,
+                    &attached,
+                    ReleaseWhen::WorkerGone,
+                );
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -340,9 +343,12 @@ fn injection_loop(
         if let Ok(current) = InputDesktop::open()
             && attached.name() != Some(current.name())
         {
-            if engine.release_all(&mut backend).is_some() {
-                tracing::warn!("Windows did not take every release at a desktop change");
-            }
+            release_everything(
+                &mut engine,
+                &mut backend,
+                &attached,
+                ReleaseWhen::DesktopChange,
+            );
             if attached.attach(current) {
                 let report = engine.entered(attached.kind(), lock_state(session));
                 reporter.last_cursor = None;
@@ -361,8 +367,50 @@ fn injection_loop(
         }
     }
 
-    if engine.release_all(&mut backend).is_some() {
-        tracing::warn!("Windows did not take every release on the way out");
+    release_everything(&mut engine, &mut backend, &attached, ReleaseWhen::Exit);
+}
+
+/// Release everything held and say so if Windows refused part of it.
+///
+/// A refusal after the desktop went away (a UAC prompt closing tears
+/// Winlogon's desktop down first) is expected and logged at `info`; any
+/// other refusal stays a `warn`, because a release Windows did not take on
+/// a desktop that still has input may be a stuck key.
+fn release_everything(
+    engine: &mut Engine,
+    backend: &mut Win32Backend,
+    attached: &Attached,
+    when: ReleaseWhen,
+) {
+    let kind = attached.kind();
+    let Some(ShortRelease { accepted, sent, .. }) = engine.release_all_counted(backend) else {
+        return;
+    };
+    let still_input =
+        InputDesktop::open().is_ok_and(|current| attached.name() == Some(current.name()));
+    let refused = sent.saturating_sub(accepted);
+    let message = match when {
+        ReleaseWhen::WorkerGone => "when the worker went",
+        ReleaseWhen::DesktopChange => "at a desktop change",
+        ReleaseWhen::Exit => "on the way out",
+    };
+    if refusal_expected(when, kind, still_input) {
+        tracing::info!(
+            sent,
+            accepted,
+            refused,
+            desktop = ?kind,
+            "Windows refused some releases {message}; the desktop went away, which is expected"
+        );
+    } else {
+        tracing::warn!(
+            sent,
+            accepted,
+            refused,
+            desktop = ?kind,
+            still_input,
+            "Windows did not take every release {message}"
+        );
     }
 }
 
