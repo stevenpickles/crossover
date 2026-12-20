@@ -446,7 +446,10 @@ fn config_error(e: &rustls::Error) -> TlsError {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use rustls::pki_types::CertificateDer;
+    use x509_parser::prelude::{FromDer, X509Certificate};
 
     use super::{CertifiedIdentity, TlsError, certificate_spki_fingerprint};
     use crate::identity::DeviceIdentity;
@@ -515,6 +518,46 @@ mod tests {
         let debug = format!("{certified:?}");
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains("PrivatePkcs8KeyDer"));
+    }
+
+    /// The certificate path, pinned to values computed on the last ring
+    /// build (0.4.1's code, before ADR 0026). Peers pin the SPKI of the
+    /// certificate a machine *presents*, and rcgen now builds that
+    /// certificate on aws-lc-rs instead of ring: if the provider swap
+    /// changed a single byte of it, every existing pairing would break on
+    /// upgrade. These constants make "no re-pairing needed" a test result.
+    #[test]
+    fn presented_certificate_key_is_unchanged_from_the_ring_build() {
+        let identity = crate::identity::fixture_identity();
+        let certified = CertifiedIdentity::from_identity(&identity).unwrap();
+
+        assert_eq!(
+            certified.fingerprint().to_string(),
+            "9a82517f9af19416d98fdbcf193726b3a95c0b6fec1d51884bf3e1b739ba2ef4",
+            "certificate SPKI changed: every existing pairing would break"
+        );
+        assert_eq!(
+            certificate_spki_fingerprint(certified.certificate())
+                .unwrap()
+                .to_string(),
+            "9a82517f9af19416d98fdbcf193726b3a95c0b6fec1d51884bf3e1b739ba2ef4"
+        );
+
+        let (_, parsed) = X509Certificate::from_der(certified.certificate().as_ref()).unwrap();
+        let public_key = parsed
+            .tbs_certificate
+            .subject_pki
+            .subject_public_key
+            .data
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                write!(hex, "{byte:02x}").unwrap();
+                hex
+            });
+        assert_eq!(
+            public_key,
+            "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+        );
     }
 }
 
@@ -813,15 +856,46 @@ mod handshake_tests {
     #[test]
     fn pinning_still_rejects_a_stranger_on_the_fallback_path() {
         // The classical fallback changes only the key exchange: an
-        // unpaired ring-era client is refused exactly as before.
-        let a = endpoint("stranger");
+        // unpaired ring-era client is refused exactly as before. The client
+        // trusts the server, so the refusal is the server's pin check, not
+        // the client's.
+        let mut a = endpoint("stranger");
         let mut b = endpoint("server");
+        trust(&mut a, &b);
         trust(&mut b, &endpoint("someone-else"));
         let client_config =
             client_tls_config_with(ring_era_provider(), &a.certified, &a.trust).unwrap();
         let server_config = server_tls_config(&b.certified, &b.trust).unwrap();
 
-        assert!(handshake_configs(client_config, server_config).is_err());
+        let err = handshake_configs(client_config, server_config).unwrap_err();
+        assert!(is_unpinned_peer(&err), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn a_ring_era_server_still_rejects_a_stranger_client() {
+        // The other direction: a current client that a ring-era server
+        // never paired with is refused by that server's pin check.
+        let mut a = endpoint("stranger");
+        let mut b = endpoint("old-server");
+        trust(&mut a, &b);
+        trust(&mut b, &endpoint("someone-else"));
+        let client_config = client_tls_config(&a.certified, &a.trust).unwrap();
+        let server_config =
+            server_tls_config_with(ring_era_provider(), &b.certified, &b.trust).unwrap();
+
+        let err = handshake_configs(client_config, server_config).unwrap_err();
+        assert!(is_unpinned_peer(&err), "unexpected error: {err:?}");
+    }
+
+    /// The verifiers' rejection of a certificate whose SPKI is not pinned —
+    /// as opposed to a handshake that failed for some other reason.
+    fn is_unpinned_peer(err: &rustls::Error) -> bool {
+        matches!(
+            err,
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure
+            )
+        )
     }
 
     #[test]
