@@ -88,8 +88,11 @@ proptest = "1"
 # (X25519MLKEM768), which ring does not have. rustls' `aws_lc_rs` feature
 # turns on aws-lc-rs's `prebuilt-nasm`, so a non-FIPS build needs only the C
 # compiler every CI OS already has: no CMake, NASM, Go or bindgen. Never
-# turn on `fips` here — that build does need CMake and Go. The key-exchange
-# groups are pinned in crossover-security's tls.rs, not left to the default.
+# turn on `fips` here — that build does need CMake and Go — and never unset
+# `AWS_LC_SYS_USE_SYSTEM = "0"` in .cargo/config.toml, which keeps aws-lc-sys
+# from silently linking an AWS-LC it finds installed on the build machine in
+# place of its vendored, checksummed source. The key-exchange groups are
+# pinned in crossover-security's tls.rs, not left to the default.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }
