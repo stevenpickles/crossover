@@ -74,13 +74,15 @@ What becomes easier, what becomes harder, what risks are accepted.
 | [0022](0022-macos-unattended-launch-agent.md) | macOS unattended operation: a per-user LaunchAgent running `crossover run`, supervised by launchd's own keys — no launcher, no daemon, nothing as root (Phase 9.1) | Proposed |
 | [0023](0023-macos-file-paste.md) | macOS file paste: a verified spool entry offered as a `public.file-url` under its validated name, every ADR 0015 guardrail unchanged, quarantine as origin marking (Phase 9.1) | Proposed |
 | [0024](0024-secure-desktop-input.md) | A minimal SYSTEM injector on the controlled machine, fed by the user worker over a validated pipe: drives the lock and sign-in screen (machine switch plus a default-off per-peer grant) and, extended 2026-12-16, windows on the user's desktop that drop the worker's input, such as a focused VMware console (its own machine switch); pre-logon sign-in deferred | Accepted |
+| [0025](0025-linux-input-route.md) | Linux input route on GNOME Wayland: Mutter's own `InputCapture` and `RemoteDesktop` D-Bus sessions spoken to through `libei` — no portal prompt, no kernel device, no privilege beyond the user's session; a private API recorded as such (SECURITY.md T27); unverified on hardware (Phase 9.2) | Proposed |
 
 ## Known decisions awaiting an ADR
 
-None outstanding. Two drafted decisions are open, each **Proposed** and awaiting what the lab Mac shows: [0022](0022-macos-unattended-launch-agent.md) (macOS unattended operation) and [0023](0023-macos-file-paste.md) (macOS file paste). [0024](0024-secure-desktop-input.md) (driving the controlled machine's lock screen, UAC prompts, and VM consoles on its desktop) was accepted on 2026-12-16; its deferred Stage 2 — signing in before any user has (a machine-scoped identity and trust store) — will need an ADR of its own. [0021](0021-input-permissions-guard-the-controlled-machine.md) (input permissions) was accepted on 2026-10-02.
+None outstanding. Two drafted decisions are open, each **Proposed** and awaiting what the lab Mac shows: [0022](0022-macos-unattended-launch-agent.md) (macOS unattended operation) and [0023](0023-macos-file-paste.md) (macOS file paste). A third, [0025](0025-linux-input-route.md) (the Linux input route), is **Proposed** and awaiting the checks it lists on a Ubuntu 24.04 machine or VM. [0024](0024-secure-desktop-input.md) (driving the controlled machine's lock screen, UAC prompts, and VM consoles on its desktop) was accepted on 2026-12-16; its deferred Stage 2 — signing in before any user has (a machine-scoped identity and trust store) — will need an ADR of its own. [0021](0021-input-permissions-guard-the-controlled-machine.md) (input permissions) was accepted on 2026-10-02.
 [0016](0016-image-interchange-format.md) (image interchange format), the
 last Phase 9 precondition, was accepted on 2026-09-28. The Linux input
-route (platform-risks-linux.md L-1) will need one once its spike has run.
+route (platform-risks-linux.md L-1) is drafted as 0025 from the spike's
+paper half; its hands-on half decides acceptance.
 
 The layout editor's **UI toolkit** — the entry this section
 carried while Phase 8 was being designed — is decided in
