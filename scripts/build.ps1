@@ -267,9 +267,10 @@ $staged = @(
     @{ Source = Join-Path $releaseDirectory 'crossover-layout.exe'; Name = 'crossover-layout.exe' },
     @{ Source = Join-Path $releaseDirectory 'crossover-desktop-input.exe'; Name = 'crossover-desktop-input.exe' },
     # The notice that third-party material embedded in the binaries requires to
-    # travel with them (today: the editor's Go fonts, ADR 0019). Copied verbatim
-    # from its one committed source, which the Chocolatey package copies too, so
-    # both artifacts carry the same text.
+    # travel with them (today: the editor's Go fonts, ADR 0019, and AWS-LC, the
+    # TLS crypto library, ADR 0026). Copied verbatim from its one committed
+    # source, which the Chocolatey package copies too, so both artifacts carry
+    # the same text.
     @{ Source = Join-Path $repoRoot 'packaging\THIRD-PARTY-NOTICES.txt'; Name = 'THIRD-PARTY-NOTICES.txt' },
     @{ Source = Join-Path $repoRoot 'packaging\windows\install.ps1'; Name = 'install.ps1' },
     @{ Source = Join-Path $repoRoot 'packaging\windows\uninstall.ps1'; Name = 'uninstall.ps1' },

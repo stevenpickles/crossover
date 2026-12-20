@@ -19,8 +19,9 @@ would let any user replace it and gain SYSTEM execution. Never install for
 service use into a user-writable directory (ADR 0011).
 
 One more file deploys with them: **`THIRD-PARTY-NOTICES.txt`**, because the
-editor embeds the Go fonts (BSD-3-Clause), whose licence asks that its notice
-travel with a binary distribution. It is committed once, here in
+editor embeds the Go fonts (BSD-3-Clause) and `crossover.exe` statically links
+AWS-LC, the TLS crypto library (ISC, Apache-2.0 and others, ADR 0026), and
+their licences ask that the notices travel with a binary distribution. It is committed once, here in
 `packaging\THIRD-PARTY-NOTICES.txt`, and copied verbatim by both the archive
 build and the Chocolatey package — so it reaches the install directory
 alongside the executables rather than stopping at the zip.
