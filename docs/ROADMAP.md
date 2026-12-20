@@ -39,7 +39,9 @@
 > 1. **9.1 — macOS**, to full parity with Windows.
 > 2. **9.2 — Linux (Ubuntu 24.04)**, opening with the input-route spike
 >    ([platform-risks-linux.md](platform-risks-linux.md) L-1), then to full
->    parity. The spike is research, not code, and may run alongside 9.1.
+>    parity. The spike is research, not code, and may run alongside 9.1;
+>    its paper half is drafted (ADR 0025, Proposed) and awaits a Linux
+>    machine.
 >
 > **Open, not blocking:** dropouts on the directly-connected A ↔ B link
 > (being re-tested through a switch), and Phase 7's one remaining
@@ -1097,6 +1099,13 @@ the lab Mac, is next.
    incurred silently. The outcome is an ADR choosing the route, and a
    SECURITY.md threat entry for the capability it grants. An X11 session is
    the fallback only if no Wayland route meets all three.
+   **Paper half drafted** (2026-12-20, feature/214):
+   [ADR 0025](adr/0025-linux-input-route.md) (Proposed) recommends
+   Mutter's own `InputCapture` / `RemoteDesktop` D-Bus sessions through
+   `libei` — the portal fails the unattended requirement on 24.04, the
+   kernel devices grant system-wide observation — with SECURITY.md T27
+   (Proposed). The hands-on half, the ADR's eight checks, awaits a Linux
+   machine or VM.
 2. **Core:** identity via the Secret Service (L-4), the clipboard (L-2,
    `CLIPBOARD` only — never `PRIMARY`; L-9 via ADR 0016), input on the
    chosen route (L-1, L-3, L-8), display geometry and crossing (L-6), and

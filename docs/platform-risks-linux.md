@@ -77,6 +77,22 @@ would be worse than an honest refusal.
   24.04 machine that tries routes 1, then 2 + 3, against those three
   requirements and records what each actually did. Its outcome is the
   input-route ADR.
+- **Paper half done (2026-12-20):**
+  [ADR 0025](adr/0025-linux-input-route.md), **Proposed, unverified on
+  hardware.** The research added a route the list above missed:
+  **Mutter's own `org.gnome.Mutter.InputCapture` and
+  `org.gnome.Mutter.RemoteDesktop` D-Bus sessions**, which the portal
+  backend itself calls. On GNOME 46 they have no caller allowlist and no
+  dialog — the consent prompt lives in the portal — so they meet all three
+  requirements with no privilege beyond the user's session, at the cost of
+  a private API with no compatibility promise. Route 1 fails requirement 2
+  on Ubuntu 24.04 (GNOME implements no persistence for InputCapture, even
+  in GNOME 50, so it would prompt at every login and after every unlock);
+  routes 2 + 3 would work but grant system-wide input observation and
+  synthesis, greeter and lock screen included; route 4 ends with 24.04
+  (the ADR numbers the routes differently: the Mutter route is its 2).
+  The ADR lists the eight checks a Ubuntu 24.04 machine
+  or VM must pass before it is accepted.
 
 ## L-2 The X11 clipboard is an ownership protocol, not a buffer
 
@@ -123,6 +139,13 @@ route that also works under Wayland — is a device node, typically
   in security terms — a writable `uinput` is the ability to synthesise input
   system-wide, which belongs in [SECURITY.md](SECURITY.md)'s threat model
   before it ships.
+- **On the proposed route** ([ADR 0025](adr/0025-linux-input-route.md)),
+  no injection privilege is needed: Mutter's remote-desktop session
+  injects through `libei` in the user's own session, with no `uinput`
+  rule and no group membership. This risk applies again only if the
+  kernel-device route is ever chosen for another compositor. For the
+  record, Ubuntu 24.04 (systemd 255) leaves `/dev/uinput` `root` 0600 and
+  makes `/dev/input/event*` `root:input` 0660.
 
 ## L-4 Secret storage assumes a running keyring
 
@@ -161,6 +184,12 @@ before login requires `loginctl enable-linger`.
 - **Verify:** whether a lingering user unit can reach the display server and
   input devices before an interactive login, and what happens across
   logout/login, which is the soak's core case.
+- **Proposed answer** ([ADR 0025](adr/0025-linux-input-route.md) point
+  6): a user unit bound to `graphical-session.target`, not lingering — the
+  input route needs the compositor, which exists only in a logged-in
+  session, so nothing runs before login (as on macOS, ADR 0022). Locking
+  closes the input sessions; they are re-created after unlock with no
+  prompt. Unverified on hardware.
 
 ## L-6 Display geometry is queryable under X11 and awkward under Wayland
 
@@ -178,6 +207,15 @@ position outside their surfaces.
 - **Verify:** what the portal route exposes about geometry, and whether
   fractional scaling reports a coordinate space consistent with the one
   injected events land in.
+- **Proposed answer** ([ADR 0025](adr/0025-linux-input-route.md)): the
+  crossing out is a compositor **pointer barrier**, whose activation
+  reports the cursor position; the return is placed by `Release` and by
+  absolute injection, whose regions are Mutter's logical monitors in the
+  global layout (no screencast needed). Geometry comes from the capture
+  session's zones and `org.gnome.Mutter.DisplayConfig`. There is no
+  continuous cursor position outside those moments, and how the core's
+  edge detector takes a reported crossing instead of a polled one is left
+  to the Core slice.
 
 ## L-7 There may be no global cursor hide
 
@@ -192,6 +230,10 @@ one's own window, which would not.
   (likely nothing outside a compositor's own policy).
 - **Acceptable fallback:** `CursorMask` has a no-op implementation and
   `--no-cursor-mask` exists, so degrading is survivable if stated.
+- **Still open after the paper spike** ([ADR 0025](adr/0025-linux-input-route.md)):
+  nothing found shows Mutter hiding the pointer during input capture, and
+  Wayland gives a client no global hide. Check 6 of the ADR looks; the
+  no-op mask is the expected outcome.
 
 ## L-8 Key codes are neither HID usages nor X keycodes
 
@@ -205,6 +247,10 @@ takes for capture and injection.
   carry over; the contents do not.
 - **Verify:** on a non-US layout specifically, which is where "mostly
   correct" mappings reveal themselves.
+- **On the proposed route** ([ADR 0025](adr/0025-linux-input-route.md)),
+  only one mapping is needed: capture delivers evdev codes over EIS and
+  injection takes evdev codes, so HID usage ↔ evdev serves both
+  directions; the XKB keymap Mutter sends is available for text.
 
 ## L-9 Image formats favour PNG
 

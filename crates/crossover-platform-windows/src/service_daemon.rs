@@ -47,7 +47,11 @@ use windows::Win32::System::Threading::{
     GetExitCodeProcess, INFINITE, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW,
     TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{WTS_SESSION_LOGOFF, WTS_SESSION_LOGON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT,
+    WTS_SESSION_CREATE, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
+    WTS_SESSION_REMOTE_CONTROL, WTS_SESSION_TERMINATE, WTS_SESSION_UNLOCK,
+};
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::injector_supervisor::{
@@ -115,6 +119,9 @@ enum StopControl {
 struct Pending {
     stop: Option<StopControl>,
     session_changed: bool,
+    /// The kinds of the session-change notifications behind
+    /// `session_changed`, by name, bounded by [`MAX_PENDING_SESSION_EVENTS`].
+    session_kinds: Vec<&'static str>,
     /// Logon/logoff notifications in arrival order, bounded by
     /// [`MAX_PENDING_SESSION_EVENTS`].
     session_events: Vec<SessionEvent>,
@@ -125,6 +132,7 @@ impl Pending {
         Self {
             stop: None,
             session_changed: false,
+            session_kinds: Vec::new(),
             session_events: Vec::new(),
         }
     }
@@ -144,6 +152,24 @@ impl Pending {
         if self.session_events.len() < MAX_PENDING_SESSION_EVENTS {
             self.session_events.push(event);
         }
+    }
+}
+
+/// A `SERVICE_CONTROL_SESSIONCHANGE` event type, named for the log.
+fn session_change_kind(event_type: u32) -> &'static str {
+    match event_type {
+        WTS_CONSOLE_CONNECT => "console connect",
+        WTS_CONSOLE_DISCONNECT => "console disconnect",
+        WTS_REMOTE_CONNECT => "remote connect",
+        WTS_REMOTE_DISCONNECT => "remote disconnect",
+        WTS_SESSION_LOGON => "logon",
+        WTS_SESSION_LOGOFF => "logoff",
+        WTS_SESSION_LOCK => "lock",
+        WTS_SESSION_UNLOCK => "unlock",
+        WTS_SESSION_REMOTE_CONTROL => "remote control",
+        WTS_SESSION_CREATE => "session create",
+        WTS_SESSION_TERMINATE => "session terminate",
+        _ => "other",
     }
 }
 
@@ -278,6 +304,9 @@ unsafe extern "system" fn handler_ex(
             pending.note_session_event(event);
         }
         pending.session_changed = true;
+        if pending.session_kinds.len() < MAX_PENDING_SESSION_EVENTS {
+            pending.session_kinds.push(session_change_kind(event_type));
+        }
         drop(pending);
         signal_wake();
     }
@@ -355,12 +384,13 @@ fn supervise() {
         wait_for_event(&[child.as_ref(), injector.process.as_ref()], timeout_ms);
 
         // Process controls the handler recorded.
-        let (stop, session_changed, session_events) = {
+        let (stop, session_changed, session_events, session_kinds) = {
             let mut pending = lock_pending();
             let controls = (
                 pending.stop.take(),
                 pending.session_changed,
                 std::mem::take(&mut pending.session_events),
+                std::mem::take(&mut pending.session_kinds),
             );
             pending.session_changed = false;
             controls
@@ -381,7 +411,11 @@ fn supervise() {
         }
         if session_changed {
             let session = probe_active_session();
-            tracing::info!(?session, "session change notified");
+            tracing::info!(
+                ?session,
+                kind = %session_kinds.join(", "),
+                "session change notified"
+            );
             supervisor.note_active_session(session);
         }
 
@@ -979,7 +1013,19 @@ mod tests {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         WTS_CONSOLE_CONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
+        WTS_SESSION_UNLOCK,
     };
+
+    #[test]
+    fn session_change_kinds_are_named_in_words() {
+        use super::session_change_kind;
+        assert_eq!(session_change_kind(WTS_SESSION_LOCK), "lock");
+        assert_eq!(session_change_kind(WTS_SESSION_UNLOCK), "unlock");
+        assert_eq!(session_change_kind(WTS_SESSION_LOGON), "logon");
+        assert_eq!(session_change_kind(WTS_SESSION_LOGOFF), "logoff");
+        assert_eq!(session_change_kind(WTS_CONSOLE_CONNECT), "console connect");
+        assert_eq!(session_change_kind(9999), "other");
+    }
 
     #[test]
     fn only_logon_and_logoff_carry_lifecycle_meaning() {
