@@ -20,9 +20,9 @@ Two things have changed.
 **rustls has deprecated its ring provider.** rustls 0.23.48 marks
 `rustls::crypto::ring::default_provider()` `#[deprecated]`, with the note
 "no support for post-quantum algorithms". Dependabot's rustls 0.23.49 update
-(PR #155) therefore fails CI, where warnings are errors. feature/215 holds
-the line with a scoped `#[allow(deprecated)]` that points here; that is a
-stopgap, not a position. The deprecation is the upstream maintainers saying
+(PR #155) therefore fails CI, where warnings are errors. feature/215 (PR
+#157) holds the line with a scoped `#[allow(deprecated)]` that points here;
+that is a stopgap, not a position, and this change removes it. The deprecation is the upstream maintainers saying
 where the supported path is, and ring has no post-quantum key exchange to
 offer.
 
@@ -217,8 +217,8 @@ API) in the test build, which is what this ADR removes.
 - Easier: Crossover's traffic gains forward secrecy against a quantum
   adversary between updated peers, at no configuration cost; the TLS stack
   is on rustls' default, best-supported provider; Dependabot's rustls
-  updates (PR #155) can land without a suppressed deprecation, and
-  feature/215's `#[allow(deprecated)]` can be dropped.
+  updates (PR #155) can land without a suppressed deprecation; feature/215's
+  `#[allow(deprecated)]` is gone with the call it covered.
 - Harder: the build now compiles C (AWS-LC) where ring compiled mostly
   assembly and a little C. On every CI OS that needs only the compiler the
   Rust toolchain already relies on; no CMake, NASM or Go. A clean build of
