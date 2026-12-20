@@ -22,9 +22,9 @@ Two things have changed.
 "no support for post-quantum algorithms". Dependabot's rustls 0.23.49 update
 (PR #155) therefore fails CI, where warnings are errors. feature/215 (PR
 #157) holds the line with a scoped `#[allow(deprecated)]` that points here;
-that is a stopgap, not a position, and this change removes it. The deprecation is the upstream maintainers saying
-where the supported path is, and ring has no post-quantum key exchange to
-offer.
+that is a stopgap, not a position, and this change removes it. The
+deprecation is the upstream maintainers saying where the supported path is,
+and ring has no post-quantum key exchange to offer.
 
 **The threat the deprecation is about applies to us.** A session's
 confidentiality rests on its key exchange. Today's key exchange is X25519,
@@ -58,13 +58,33 @@ The constraints on any change:
 
 ## Decision
 
-Crossover's TLS runs on the **aws-lc-rs** crypto provider, and **ring
-leaves the dependency tree entirely**.
+Crossover's TLS runs on the **aws-lc-rs** crypto provider, and **ring is no
+longer compiled**.
 
 - The workspace pins `rustls`, `tokio-rustls` and `rcgen` to their
   `aws_lc_rs` feature in place of `ring` (`default-features = false` kept:
-  nothing else of their defaults is wanted). `cargo tree -i ring
-  --target all` prints nothing. The `fips` feature is not used.
+  nothing else of their defaults is wanted). The `fips` feature is not
+  used.
+- ring is not compiled: `cargo tree -i ring --target all` prints nothing.
+  It remains in `Cargo.lock` as an unselected optional dependency of
+  rustls-webpki, which is how Cargo records optional dependencies and
+  builds nothing. `deny.toml` now **bans** `ring`, so it cannot come back
+  silently. cargo-deny checks the feature-resolved graph, not every
+  lockfile entry: the ban passes as things stand, and fails (verified) as
+  soon as anything turns rustls' `ring` feature back on.
+- AWS-LC is always built from the source vendored in aws-lc-sys. By
+  default aws-lc-sys first looks for an AWS-LC already installed on the
+  build machine, through `OPENSSL_DIR`, `OPENSSL_INCLUDE_DIR` /
+  `OPENSSL_LIB_DIR` or pkg-config. If it finds one, it links that instead
+  of its own checksum-locked source, and it does so silently. A committed
+  `.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0` (with `force`, and
+  under the target-specific names aws-lc-sys reads first), so every
+  cargo invocation turns that detection off: CI, `scripts/build.ps1` and
+  plain `cargo` alike. The build-script output confirms it is seen
+  (`Environment Variable found 'AWS_LC_SYS_USE_SYSTEM': '0'`), and it
+  stays `0` even when the shell sets it to `1`. If
+  `AWS_LC_SYS_SYSTEM_DIR` is ever set as well, aws-lc-sys refuses to build
+  rather than choose.
 - The provider is aws-lc-rs's default provider (its TLS 1.3 cipher suites,
   signature algorithms, randomness) with **the key-exchange groups pinned**
   in `crossover-security`'s `tls.rs`, in preference order:
@@ -99,9 +119,12 @@ aws-lc-rs's own requirements pages (aws.github.io/aws-lc-rs, "Requirements",
 checked 2026-12-20) say a **non-FIPS** build needs only a C/C++ compiler on
 Linux, macOS and Windows: "CMake: Never required", "Go: Never required",
 "Bindgen: Never required (universal pre-generated bindings are provided)".
-aws-lc-sys (0.48.0 here) builds AWS-LC with the `cc` crate directly
-("Building with: CC" in its build output); its CMake builder is only for
-FIPS or when forced by `AWS_LC_SYS_CMAKE_BUILDER`. The `cmake` *Rust crate*
+aws-lc-sys (0.48.0 here) chooses between three builders. A system install
+it detected comes first (switched off here, see Decision). Next, its CMake
+builder, used only for FIPS or when forced by `AWS_LC_SYS_CMAKE_BUILDER`.
+Otherwise, the default: it compiles AWS-LC with the `cc` crate directly
+("Building with: CC" in its build output). Crossover always takes the
+default. The `cmake` *Rust crate*
 still appears in `Cargo.lock` as an unconditional build-dependency of
 aws-lc-sys, but it is only a wrapper that is compiled, not run; no CMake
 binary is invoked.
@@ -113,6 +136,16 @@ GNU) and uses them when no `nasm` is on the PATH and either
 `aws_lc_rs` feature turns `aws-lc-rs/prebuilt-nasm` on, so nothing extra is
 needed in Crossover's manifests or CI. If a machine *does* have NASM
 installed, aws-lc-sys uses it instead; either way the build succeeds.
+
+To be plain about what that means: on x86-64 Windows without NASM, the
+shipped `crossover.exe` links **opaque, prebuilt `.obj` files produced by
+AWS**, not object code assembled from source on our machine. They come
+inside the aws-lc-sys crate, so the crates.io checksum in `Cargo.lock`
+covers them exactly as it covers the C source, and a changed file fails
+the build. It is still binary code we trust because of where it came from,
+not because we built it. Installing NASM on the build machine replaces
+them with objects assembled locally from the same source; that would be
+the step to take if this trust is ever judged insufficient.
 
 Observed:
 
@@ -144,11 +177,20 @@ OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)` — AWS-LC is a fork of
 BoringSSL, itself a fork of OpenSSL, and its LICENSE file carries each
 lineage's terms. Every term is already on `deny.toml`'s allow list (MIT,
 Apache-2.0, ISC, BSD-3-Clause), and every `OR` group is satisfied by one of
-them. `cargo deny --all-features check` passes with **no policy change**:
-advisories, bans, licences and sources all `ok`. The licence the AWS-LC
-LICENSE text attributes to original OpenSSL code is covered by that SPDX
-declaration (OpenSSL relicensed to Apache-2.0 from 3.0); it adds no copyleft
-and no obligation an MIT binary does not already carry (keep the notices).
+them, so the licence policy is unchanged. The only `deny.toml` change is the
+`ring` ban described under Decision. `cargo deny --all-features check`
+passes, with advisories, bans, licences and sources all `ok`. The licence
+the AWS-LC LICENSE text attributes to original OpenSSL code is covered by
+that SPDX declaration (OpenSSL relicensed to Apache-2.0 from 3.0); it adds no copyleft
+and no obligation an MIT binary does not already carry.
+
+AWS-LC is statically linked into `crossover.exe`, so its licence notices
+now ship with the binaries. AWS-LC's LICENSE file, which covers the
+BoringSSL, OpenSSL and other lineages and includes the full ISC,
+Apache-2.0, MIT and BSD-3-Clause texts, is reproduced verbatim in
+`packaging/THIRD-PARTY-NOTICES.txt`, together with a note on aws-lc-rs's own
+licence. The build already copies that file into the portable archive and
+the Chocolatey package, beside the executables.
 
 ### Mixed-version compatibility
 
@@ -168,9 +210,11 @@ protection arrives when both ends are updated.
 Tested two ways. In `tls.rs`'s handshake tests, permanently: a peer built
 with exactly ring's offer (X25519, P-256, P-384; the three TLS 1.3 suites),
 on this build's backend, against a current peer in both directions — each
-completes a full handshake on X25519, with the pinned identity verified, and
-an unpaired one is still refused; two current peers negotiate
-X25519MLKEM768 with no retry. Only the *offer* crosses the wire, so this
+completes a full handshake on X25519, with the pinned identity verified.
+An unpaired client is refused by both a current server and a ring-era
+one, and the tests assert the error is the pin check's
+(`ApplicationVerificationFailure`), not some other handshake failure. Two
+current peers negotiate X25519MLKEM768 with no retry. Only the *offer* crosses the wire, so this
 stands in for an old build. And once, during this change, against **the
 genuine ring provider of rustls 0.23.46** — the exact provider 0.4.1 ships —
 by temporarily enabling rustls' `ring` feature in a dev build:
@@ -183,6 +227,15 @@ aws->aws:                  group=Some(X25519MLKEM768) kind=Some(Full) suite=Some
 
 That experiment is not kept: keeping it would keep ring (and a deprecated
 API) in the test build, which is what this ADR removes.
+
+**No re-pairing on upgrade.** Peers pin the SPKI of the certificate a
+machine presents, and rcgen now builds that certificate on aws-lc-rs
+instead of ring. A golden-vector test checks that nothing about it moved.
+It takes a fixed Ed25519 seed, builds the presented certificate, and
+asserts that its SPKI fingerprint and its raw public key equal constants
+computed by running the same test on the pre-change (ring) code. A
+provider that changed a byte of the key encoding would fail that test
+rather than break every existing pairing.
 
 ## Alternatives Considered
 
@@ -203,8 +256,8 @@ API) in the test build, which is what this ADR removes.
 - **rustls-post-quantum, or a third-party provider (e.g.
   rustls-rustcrypto).** rustls-post-quantum was a thin layer over aws-lc-rs
   whose group has since moved into rustls' own aws-lc-rs provider; the
-  pure-Rust providers describe themselves as experimental. aws-lc-rs is rustls' default
-  provider, the one its maintainers test and recommend.
+  pure-Rust providers describe themselves as experimental. aws-lc-rs is
+  rustls' default provider, the one its maintainers test and recommend.
 - **Default provider without pinning the groups.** Simpler, but lets a
   patch release change what is offered (it already has — see Decision) and
   keeps P-256/P-384 enabled for no peer. Rejected for the pinned list.
