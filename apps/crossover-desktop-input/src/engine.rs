@@ -56,22 +56,38 @@ pub enum ReleaseWhen {
     Exit,
 }
 
-/// Whether a refused release is the ordinary consequence of the desktop
-/// going away, as opposed to a possible stuck key.
+/// What is known about whether the desktop releases were sent on still
+/// has input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputState {
+    /// It is still the input desktop.
+    Still,
+    /// The input desktop was read and is a different one.
+    Moved,
+    /// Could not be told (the probe failed, or the injector never attached
+    /// to a desktop). Never counts as expected.
+    Unknown,
+}
+
+/// Whether a refused release is the ordinary consequence of the secure
+/// desktop going away, as opposed to a possible stuck key.
 ///
 /// When a UAC prompt closes, Winlogon's desktop is already torn down, so
-/// Windows refusing a release on it is expected (and Windows resets key
-/// state across the switch). Leaving the *user's* desktop, or failing on a
-/// desktop that still has input, is not explained by that, and stays a
-/// warning: a stuck key is a release-blocking defect.
+/// Windows refusing every release sent on it is expected (and Windows
+/// resets key state across the switch). Anything else stays a warning,
+/// because a stuck key is a release-blocking defect: keys held on the
+/// *user's* desktop whose release was refused as a secure desktop took
+/// input, a partial acceptance (a torn-down desktop refuses everything),
+/// a desktop that still has input, and "could not tell".
 ///
-/// `kind` is the desktop the releases were sent on; `still_input` is
-/// whether it is still the input desktop.
-pub fn refusal_expected(when: ReleaseWhen, kind: Desktop, still_input: bool) -> bool {
-    match when {
-        ReleaseWhen::DesktopChange => kind == Desktop::Secure,
-        ReleaseWhen::WorkerGone | ReleaseWhen::Exit => !still_input,
+/// Every release path needs the same positive finding. `kind` is the
+/// desktop the releases were sent on, `input` whether it
+/// still has input, and `accepted` how many `INPUT`s Windows took.
+pub fn refusal_expected(kind: Desktop, input: InputState, accepted: usize) -> bool {
+    if kind != Desktop::Secure || accepted != 0 {
+        return false;
     }
+    input == InputState::Moved
 }
 
 /// What happened to one message from the worker.
@@ -251,7 +267,7 @@ fn short(accepted: usize, sent: usize) -> FromInjector {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, Engine, Outcome, ReleaseWhen, refusal_expected, short};
+    use super::{Backend, Engine, Outcome, refusal_expected, short};
     use crossover_desktop_pipe::{
         Batch, Button, Desktop, Event, FromInjector, MAX_INPUTS_PER_BATCH, Point, ToInjector,
     };
@@ -463,18 +479,21 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_release_is_expected_only_when_the_desktop_went() {
-        use ReleaseWhen::{DesktopChange, Exit, WorkerGone};
-        // A UAC prompt closing: leaving the secure desktop.
-        assert!(refusal_expected(DesktopChange, Desktop::Secure, false));
-        // Leaving the user's desktop is not explained by a teardown.
-        assert!(!refusal_expected(DesktopChange, Desktop::User, false));
-        // Worker gone or exit: expected only if the desktop is gone.
-        assert!(refusal_expected(WorkerGone, Desktop::Secure, false));
-        assert!(refusal_expected(Exit, Desktop::User, false));
-        // Still the input desktop and Windows refused: a stuck-key risk.
-        assert!(!refusal_expected(WorkerGone, Desktop::User, true));
-        assert!(!refusal_expected(Exit, Desktop::Secure, true));
+    fn a_refused_release_is_expected_only_when_the_secure_desktop_went() {
+        use super::InputState::{Moved, Still, Unknown};
+        // A UAC prompt closing: everything refused on the secure desktop.
+        assert!(refusal_expected(Desktop::Secure, Moved, 0));
+        assert!(refusal_expected(Desktop::Secure, Moved, 0));
+        assert!(refusal_expected(Desktop::Secure, Moved, 0));
+        // Keys held on the user's desktop are never explained by a
+        // secure-desktop teardown, whichever path logs them.
+        assert!(!refusal_expected(Desktop::User, Moved, 0));
+        // Could not tell, or still the input desktop: a stuck-key risk.
+        assert!(!refusal_expected(Desktop::Secure, Unknown, 0));
+        assert!(!refusal_expected(Desktop::Secure, Still, 0));
+        assert!(!refusal_expected(Desktop::Secure, Still, 0));
+        // A torn-down desktop refuses everything; part taken is not it.
+        assert!(!refusal_expected(Desktop::Secure, Moved, 1));
     }
 
     #[test]

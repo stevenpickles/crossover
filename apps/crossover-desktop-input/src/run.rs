@@ -30,7 +30,9 @@ use crossover_platform_windows::desktop_input::{
     session_lock_state,
 };
 
-use crate::engine::{Backend, Engine, Outcome, ReleaseWhen, ShortRelease, refusal_expected};
+use crate::engine::{
+    Backend, Engine, InputState, Outcome, ReleaseWhen, ShortRelease, refusal_expected,
+};
 use crate::{logging, parse_args};
 
 /// How often the injection thread checks the desktop, lock state, worker,
@@ -372,10 +374,10 @@ fn injection_loop(
 
 /// Release everything held and say so if Windows refused part of it.
 ///
-/// A refusal after the desktop went away (a UAC prompt closing tears
-/// Winlogon's desktop down first) is expected and logged at `info`; any
-/// other refusal stays a `warn`, because a release Windows did not take on
-/// a desktop that still has input may be a stuck key.
+/// A total refusal on the secure desktop after it lost input (a UAC prompt
+/// closing tears Winlogon's desktop down first) is expected and logged at
+/// `info`; any other refusal stays a `warn`, because a release Windows did
+/// not take may be a stuck key.
 fn release_everything(
     engine: &mut Engine,
     backend: &mut Win32Backend,
@@ -386,21 +388,26 @@ fn release_everything(
     let Some(ShortRelease { accepted, sent, .. }) = engine.release_all_counted(backend) else {
         return;
     };
-    let still_input =
-        InputDesktop::open().is_ok_and(|current| attached.name() == Some(current.name()));
+    // "Could not tell" (the probe failed, or never attached) stays Unknown,
+    // which is never treated as expected.
+    let input = match (attached.name(), InputDesktop::open()) {
+        (Some(name), Ok(current)) if current.name() == name => InputState::Still,
+        (Some(_), Ok(_)) => InputState::Moved,
+        _ => InputState::Unknown,
+    };
     let refused = sent.saturating_sub(accepted);
     let message = match when {
         ReleaseWhen::WorkerGone => "when the worker went",
         ReleaseWhen::DesktopChange => "at a desktop change",
         ReleaseWhen::Exit => "on the way out",
     };
-    if refusal_expected(when, kind, still_input) {
+    if refusal_expected(kind, input, accepted) {
         tracing::info!(
             sent,
             accepted,
             refused,
             desktop = ?kind,
-            "Windows refused some releases {message}; the desktop went away, which is expected"
+            "Windows refused some releases {message}; the secure desktop lost input, which is expected"
         );
     } else {
         tracing::warn!(
@@ -408,7 +415,7 @@ fn release_everything(
             accepted,
             refused,
             desktop = ?kind,
-            still_input,
+            input = ?input,
             "Windows did not take every release {message}"
         );
     }
