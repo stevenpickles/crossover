@@ -2493,6 +2493,11 @@ fn describe_notice(notice: ControlNotice) -> String {
         ControlNotice::RequestBlocked(RequestBlocked::RequestPending) => {
             "A control request is already pending.".to_owned()
         }
+        ControlNotice::RequestDenied(crossover_protocol::control::DenyReason::Busy) => {
+            "The peer denied control (Busy): it is busy, or showing a sign-in or UAC screen \
+             it will not let this machine drive. Try again shortly."
+                .to_owned()
+        }
         ControlNotice::RequestDenied(reason) => {
             format!("The peer denied control ({reason:?}).")
         }

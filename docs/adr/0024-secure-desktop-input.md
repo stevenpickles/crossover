@@ -324,6 +324,15 @@ Settled in code:
   handles the denial like any other: it never started capture, stays
   local, and asks again only on a new crossing. A grant holder that asks
   again while unserved has what it left held released and is refused.
+  Reusing `Busy` departs, deliberately, from [ADR 0021](0021-input-permissions-guard-the-controlled-machine.md),
+  which rejected `Busy` for a permission refusal as the misleading
+  diagnostic NFR-3 exists to prevent: one cause here is exactly that, a
+  missing per-peer grant. It is accepted because the condition passes
+  (the screen closes, or the machine unlocks), the refusing machine's log
+  names the real cause, and the controller's message now says `Busy` can
+  mean an unserved sign-in or UAC screen; a new reason would be a wire
+  change for a transient state. A dedicated `DenyReason` is deferred to
+  the next protocol version bump.
 - *The cursor on the secure desktop.* The worker cannot read the cursor
   there, so while the injector serves the secure desktop, its `Cursor`
   reports stand in for the worker's own reading. Edge detection, and
