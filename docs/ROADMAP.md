@@ -3,11 +3,13 @@
 > **Current phase: 9 — Cross-Platform Validation** (in progress; 9.0 done
 > 2026-09-28, 9.1 macOS started the same day.)
 >
-> **Released:** [v0.4.1](../CHANGELOG.md), 2026-12-17 — v0.4.0 (mid-phase,
-> pulled forward with ADR 0024's SYSTEM injector: virtual machine consoles,
-> the sign-in screen and UAC prompts, validated on the two-machine pair)
-> plus a same-day fix for a UAC prompt on the controlling machine.
-> Before it, [v0.3.0](../CHANGELOG.md), 2026-10-02.
+> **Released:** [v0.5.0](../CHANGELOG.md), 2026-12-20 — mid-phase:
+> post-quantum key exchange (ADR 0026), the up-front refusal of a secure
+> desktop a machine will not serve, and current TLS and Windows API
+> libraries. Built and tested in CI; its two-machine hardware pass waits
+> for machine B. Before it, [v0.4.1](../CHANGELOG.md), 2026-12-17 (ADR
+> 0024's SYSTEM injector, validated on the pair) and
+> [v0.3.0](../CHANGELOG.md), 2026-10-02.
 >
 > **Last closed:** Phase 8 (Dynamic Display Topology), 2026-09-28 — the
 > drawn layout, shipped in [v0.2.0](../CHANGELOG.md) on 2026-09-01, passed
