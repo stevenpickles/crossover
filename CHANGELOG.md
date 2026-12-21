@@ -95,8 +95,7 @@ to re-pair.
 ### Known limitations
 
 - **Not yet checked on the two-machine pair.** 0.5.0 is built and tested
-  in CI on all three operating systems, and is installed on one machine;
-  the hardware pass on the pair (a crossing refused on an unserved
+  in CI on all three operating systems; the hardware pass on the pair (a crossing refused on an unserved
   sign-in or UAC screen, file paste into Explorer after the Windows API
   move, and a general input and clipboard check) follows when the second
   machine is available. If you rely on the pair daily, 0.4.1 remains a
