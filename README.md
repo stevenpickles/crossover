@@ -10,17 +10,18 @@ larger workstation, without weakening the security boundary between them.
 
 **Move. Type. Copy. Paste.**
 
-> **Status: v0.4.1 — text, images, files and folders, a screen
-> arrangement you draw, per-peer control of clipboard and input, and
-> control that holds in virtual machine consoles, on the sign-in screen
-> and at UAC prompts.** Two
+> **Status: v0.5.0 — text, images, files and folders, a screen
+> arrangement you draw, per-peer control of clipboard and input, control
+> that holds in virtual machine consoles, on the sign-in screen and at UAC
+> prompts, and post-quantum key exchange.** Two
 > Windows machines pair with a typed one-time code, hold a mutually authenticated TLS 1.3 session with automatic
 > reconnection, share one keyboard and mouse across screen edges derived
 > from an arrangement drawn in `crossover layout`, run unattended as a
 > background service, and synchronize the clipboard in both directions —
 > **text, images, and files and folders** — all validated on two machines
 > over a wired link, and the drawn topology through an extended two-machine
-> soak. **Phase 9, macOS and Linux to full parity with Windows, is under
+> soak; 0.5.0's own changes are tested in CI, and their two-machine pass
+> is still to come. **Phase 9, macOS and Linux to full parity with Windows, is under
 > way**: a Mac built from source pairs and shares text today.
 > The [roadmap](docs/ROADMAP.md) carries the authoritative current-phase
 > marker.
@@ -85,7 +86,7 @@ crossover version --json   # the same, for scripts
 crossover -V               # just the version string
 ```
 
-A build that is not a tagged release says so — `0.4.0-dev.7.gabc1234.dirty`
+A build that is not a tagged release says so — `0.5.0-dev.7.gabc1234.dirty`
 names the commit it came from and admits to uncommitted edits.
 
 ## Arranging your screens

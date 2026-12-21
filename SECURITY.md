@@ -8,16 +8,19 @@ and earlier tags are not patched.
 
 | Version | Supported |
 |---------|-----------|
-| 0.4.1   | ✅ |
+| 0.5.0   | ✅ |
+| 0.4.1   | ❌ |
 | 0.4.0   | ❌ |
 | 0.3.0   | ❌ |
 | 0.2.0   | ❌ |
 | 0.1.0   | ❌ (the first release) |
 
-Because the wire protocol's minimum accepted version moves with its maximum
-before 1.0, **both machines must run the same release**. A mixed pair
-refuses at the handshake rather than establishing a session that fails
-later.
+Both machines must speak the same wire protocol version; before 1.0 the
+minimum accepted version moves with the maximum, so a pair whose versions
+differ refuses at the handshake rather than establishing a session that
+fails later. Releases that share a protocol version interoperate: 0.4.x
+and 0.5.0 are both on version 7 and connect, but only two 0.5.0 machines
+use post-quantum key exchange, so upgrade both.
 
 Binaries are **not code-signed** yet, so Windows SmartScreen will warn about
 them; verify the SHA-256 published with each release rather than trusting
