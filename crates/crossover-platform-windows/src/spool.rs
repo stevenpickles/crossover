@@ -443,7 +443,7 @@ impl SpoolStorage for WindowsSpoolStorage {
         };
 
         let disposition =
-            windows::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO { DeleteFile: true };
+            windows::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: `disposition` is a live local of exactly the size given,
         // and matches the FileDispositionInfo class.
         unsafe {
@@ -488,7 +488,7 @@ impl SpoolStorage for WindowsSpoolStorage {
             // aligned, and it is at least `info_bytes` long — the struct
             // plus its trailing name array. `target` is a live local.
             unsafe {
-                (*info).Anonymous.ReplaceIfExists = false;
+                (*info).Anonymous.ReplaceIfExists = 0;
                 (*info).RootDirectory = HANDLE(self.root.as_raw_handle());
                 (*info).FileNameLength = u32::try_from(name_bytes).unwrap_or(0);
                 std::ptr::copy_nonoverlapping(

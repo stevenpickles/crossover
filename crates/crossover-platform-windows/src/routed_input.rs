@@ -209,6 +209,29 @@ impl RoutedInputInjector {
     }
 }
 
+impl RoutedInputInjector {
+    /// Whether input reaches the input desktop now, for the controlling
+    /// peer's permit (`None`) or for a peer holding `permit`: the one
+    /// decision behind both `can_inject` and `can_inject_for`.
+    fn injectable(&self, permit: Option<SecureDesktopPermit>) -> bool {
+        if self.local.can_inject() {
+            return true;
+        }
+        // The secure desktop: reachable only through the injector, for a
+        // screen this peer may drive. Otherwise the grant is given up as
+        // before (feature/87), or a request for one refused (feature/213).
+        // Decided without waiting for the injector's report of the switch,
+        // which can arrive after this check; the injector still enforces
+        // its own routes on whatever it is sent.
+        let mut state = lock(&self.shared);
+        state.read_lock_state();
+        match permit {
+            None => state.router.would_serve_secure_desktop(),
+            Some(permit) => state.router.would_serve_secure_desktop_for(permit),
+        }
+    }
+}
+
 impl Drop for RoutedInputInjector {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
@@ -242,17 +265,11 @@ impl InputInjector for RoutedInputInjector {
     }
 
     fn can_inject(&self) -> bool {
-        if self.local.can_inject() {
-            return true;
-        }
-        // The secure desktop: reachable only through the injector, for a
-        // screen this peer may drive. Otherwise the grant is given up as
-        // before (feature/87). Decided without waiting for the injector's
-        // report of the switch, which can arrive after this check; the
-        // injector still enforces its own routes on whatever it is sent.
-        let mut state = lock(&self.shared);
-        state.read_lock_state();
-        state.router.would_serve_secure_desktop()
+        self.injectable(None)
+    }
+
+    fn can_inject_for(&self, permit: SecureDesktopPermit) -> bool {
+        self.injectable(Some(permit))
     }
 
     fn permit_secure_desktop(&self, permit: SecureDesktopPermit) {

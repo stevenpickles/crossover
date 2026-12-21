@@ -326,6 +326,19 @@ pub(crate) fn unix_now() -> u64 {
         .unwrap_or_default()
 }
 
+/// A fixed identity for golden-vector tests: the non-secret seed
+/// `[0x42; 32]`, a fixed device id, no timestamp. This key exists only in
+/// tests.
+#[cfg(test)]
+pub(crate) fn fixture_identity() -> DeviceIdentity {
+    DeviceIdentity {
+        device_id: Uuid::from_bytes([0x01; 16]),
+        device_name: "fixture".to_owned(),
+        created_at_unix: 0,
+        signing_key: SigningKey::from_bytes(&[0x42; 32]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::fmt::Write as _;
@@ -333,7 +346,10 @@ mod tests {
     use crossover_platform::SecureStorage;
     use crossover_platform::fakes::InMemorySecureStorage;
 
-    use super::{DeviceIdentity, IDENTITY_STORAGE_KEY, IdentityError, MAX_DEVICE_NAME_BYTES};
+    use super::{
+        DeviceIdentity, IDENTITY_STORAGE_KEY, IdentityError, MAX_DEVICE_NAME_BYTES,
+        fixture_identity,
+    };
 
     #[test]
     fn generate_validates_device_name_bounds() {
@@ -371,14 +387,8 @@ mod tests {
     /// field report.
     #[test]
     fn spki_fingerprint_is_stable_for_a_known_key() {
-        // A fixed, non-secret seed: this key exists only in this test.
-        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
-        let identity = DeviceIdentity {
-            device_id: uuid::Uuid::from_bytes([0x01; 16]),
-            device_name: "fixture".to_owned(),
-            created_at_unix: 0,
-            signing_key: signing,
-        };
+        // A fixed, non-secret seed: this key exists only in tests.
+        let identity = fixture_identity();
         assert_eq!(
             identity.spki_fingerprint().unwrap().to_string(),
             "9a82517f9af19416d98fdbcf193726b3a95c0b6fec1d51884bf3e1b739ba2ef4",

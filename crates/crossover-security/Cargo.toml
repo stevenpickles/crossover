@@ -11,9 +11,11 @@ repository.workspace = true
 # Consumes the SecureStorage trait for private key material at rest.
 crossover-platform = { workspace = true }
 
-# Identity (ADR 0003): Ed25519 keypair, SPKI SHA-256 fingerprint. Chosen
-# over an rcgen/ring keypair here to stay pure-Rust with no native build
-# steps; the TLS slice converts to PKCS#8 for rustls/rcgen when needed.
+# Identity (ADR 0003): Ed25519 keypair, SPKI SHA-256 fingerprint. Kept in
+# pure Rust, independent of whichever crypto provider TLS runs on (aws-lc-rs
+# since ADR 0026); the TLS slice converts to PKCS#8 for rustls/rcgen when
+# needed, so the identity on disk never depended on ring and does not
+# depend on aws-lc.
 ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
 # At-rest identity blob encoding. Storage format is versioned explicitly

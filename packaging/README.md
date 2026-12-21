@@ -19,8 +19,9 @@ would let any user replace it and gain SYSTEM execution. Never install for
 service use into a user-writable directory (ADR 0011).
 
 One more file deploys with them: **`THIRD-PARTY-NOTICES.txt`**, because the
-editor embeds the Go fonts (BSD-3-Clause), whose licence asks that its notice
-travel with a binary distribution. It is committed once, here in
+editor embeds the Go fonts (BSD-3-Clause) and `crossover.exe` statically links
+AWS-LC, the TLS crypto library (ISC, Apache-2.0 and others, ADR 0026), and
+their licences ask that the notices travel with a binary distribution. It is committed once, here in
 `packaging\THIRD-PARTY-NOTICES.txt`, and copied verbatim by both the archive
 build and the Chocolatey package — so it reaches the install directory
 alongside the executables rather than stopping at the zip.
@@ -43,11 +44,11 @@ each artifact's hash. `-SkipChecks` skips the gate; `-SkipChocolatey` stops
 after the archive.
 
 The version is derived from the source state rather than typed in: a tagged
-commit produces `0.4.0`, anything else produces something that names its
-origin, such as `0.5.0-dev.7.gabc1234.dirty`. Run `crossover version` (or
+commit produces `0.5.0`, anything else produces something that names its
+origin, such as `0.6.0-dev.7.gabc1234.dirty`. Run `crossover version` (or
 `crossover-svc.exe --version`) to see the full identity of any binary you
 find on a machine. NuGet rejects dots in a pre-release label, so the
-Chocolatey package for that build is versioned `0.5.0-dev-7-gabc1234-dirty`;
+Chocolatey package for that build is versioned `0.6.0-dev-7-gabc1234-dirty`;
 `artifacts.json` carries both forms.
 
 To compile without packaging:
@@ -86,7 +87,7 @@ To build only the package, from binaries you already have:
 
 ```powershell
 .\chocolatey\pack.ps1                                   # target\release, workspace version
-.\chocolatey\pack.ps1 -Version 0.4.0 -OutputDirectory ..\dist
+.\chocolatey\pack.ps1 -Version 0.5.0 -OutputDirectory ..\dist
 ```
 
 This produces `crossover.<version>.nupkg` in the output directory
@@ -102,7 +103,7 @@ choco uninstall crossover -y
 > **`--pre` is required for anything but a tagged release.** Chocolatey
 > filters pre-release versions out unless asked for them, and every
 > untagged build carries a pre-release label
-> (`0.4.0-dev-7-gabc1234`). Without it the install fails with
+> (`0.5.0-dev-7-gabc1234`). Without it the install fails with
 >
 > ```
 > crossover was not found with the source(s) listed.
@@ -133,18 +134,18 @@ not bookkeeping — leaving it alone breaks upgrades, silently:
 
 A development build names itself `<version>-dev.N.g<commit>`, and SemVer
 ranks a pre-release *below* the release it prefixes. So while the workspace
-still says `0.4.0` after `v0.4.0` ships, every build made is
-`0.4.0-dev.N` — a pre-release of the version already installed. Chocolatey
+still says `0.5.0` after `v0.5.0` ships, every build made is
+`0.5.0-dev.N` — a pre-release of the version already installed. Chocolatey
 correctly refuses it as a downgrade, `choco upgrade` reports the machine is
 already current, and testing the next build means `--force` or an uninstall.
 
-Bumping to the next minor (`0.5.0` after `v0.4.0`) right after the release
-makes those builds `0.5.0-dev.N`, which sorts above `0.4.0` and below the
-eventual `0.5.0`. Both channels then behave:
+Bumping to the next minor (`0.6.0` after `v0.5.0`) right after the release
+makes those builds `0.6.0-dev.N`, which sorts above `0.5.0` and below the
+eventual `0.6.0`. Both channels then behave:
 
 ```powershell
-choco upgrade crossover -y -s <source>          # stays on the released 0.4.0
-choco upgrade crossover -y --pre -s <source>    # takes 0.5.0-dev.N
+choco upgrade crossover -y -s <source>          # stays on the released 0.5.0
+choco upgrade crossover -y --pre -s <source>    # takes 0.6.0-dev.N
 ```
 
 The version lives in one place — `[workspace.package]` in the root

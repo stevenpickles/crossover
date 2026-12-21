@@ -310,6 +310,29 @@ Settled in code:
 - *Keeping the grant.* The feature/87 give-up still runs when the secure
   desktop cannot be served. `can_inject` reports true there only while the
   injector serves it for this peer.
+- *Refusing a request it could not serve (2026-12-20, feature/213).* A
+  request that arrives while the secure desktop has input is judged by the
+  same three agreements before it is answered, using the requesting peer's
+  own grants (`InputInjector::can_inject_for`, which shares its decision
+  with `can_inject`); no permit is in force before a peer controls the
+  machine, so asking `can_inject` itself would refuse every peer. If the
+  screen up is not served for that peer, because its switch is off or the
+  peer holds no grant for it, the request is denied `Busy` (no new wire
+  reason) and reported as `PeerRequestRefusedToDesktop`. Before this, the
+  grant was given, injection failed in a burst of refused `SendInput`
+  calls, and the give-up above ended it about 100 ms later. The controller
+  handles the denial like any other: it never started capture, stays
+  local, and asks again only on a new crossing. A grant holder that asks
+  again while unserved has what it left held released and is refused.
+  Reusing `Busy` departs, deliberately, from [ADR 0021](0021-input-permissions-guard-the-controlled-machine.md),
+  which rejected `Busy` for a permission refusal as the misleading
+  diagnostic NFR-3 exists to prevent: one cause here is exactly that, a
+  missing per-peer grant. It is accepted because the condition passes
+  (the screen closes, or the machine unlocks), the refusing machine's log
+  names the real cause, and the controller's message now says `Busy` can
+  mean an unserved sign-in or UAC screen; a new reason would be a wire
+  change for a transient state. A dedicated `DenyReason` is deferred to
+  the next protocol version bump.
 - *The cursor on the secure desktop.* The worker cannot read the cursor
   there, so while the injector serves the secure desktop, its `Cursor`
   reports stand in for the worker's own reading. Edge detection, and
@@ -317,7 +340,8 @@ Settled in code:
 - *The clipboard pause lives in the clipboard backend.* The clipboard is
   shared by every desktop of the window station, so the Windows clipboard
   and virtual-file providers refuse to read, write or offer while the input
-  desktop is not the user's. They report `Busy`, so an item arriving
+  desktop is not the user's. They report `Paused` (retried exactly like `Busy`, but logged as the
+  expected pause rather than contention), so an item arriving
   meanwhile parks (ADR 0005) and is installed once the prompt closes,
   within the parked budget, rather than being lost.
 
@@ -374,6 +398,11 @@ on; the question remains for machines with only the secure-desktop route.
    ([SECURITY.md](../SECURITY.md) invariant 8). `keyboard`/`mouse` still
    apply on top (a peer without `keyboard` types nothing on the lock
    screen either).
+
+   *Note (hardware testing, 2026-12):* the lock-screen picture (LockApp,
+   the lock screen before the PIN prompt) runs on the user's own desktop,
+   so it follows the `user_desktop` route rather than `sign_in_screen`.
+   Only the credential prompt that follows is on the secure desktop.
 3. **Elevation prompts are a separate grant.** A UAC consent prompt is on
    the same desktop, but driving it is a different capability: for a
    standard-user worker it is a UIPI bypass to the consent UI, and for an

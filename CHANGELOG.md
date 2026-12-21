@@ -9,8 +9,115 @@ session and versioned separately (`PROTOCOL_VERSION` in
 `crossover-protocol`); a release note says so whenever that number moves.
 
 Builds that are not tagged releases identify themselves as such —
-`0.4.0-dev.7.gabc1234` — and say where they came from. Run
+`0.5.0-dev.7.gabc1234` — and say where they came from. Run
 `crossover version` on any binary to see exactly what it is.
+
+## [Unreleased]
+
+## [0.5.0] — 2026-12-20
+
+Post-quantum key exchange for every session between two up-to-date
+machines, and a quieter, more honest secure desktop: a machine now turns
+down control of a sign-in screen or UAC prompt it will not let you drive,
+instead of taking it and handing it straight back. Underneath, the TLS
+crypto library and the Windows API bindings both move to current
+versions.
+
+**Protocol version 7, unchanged:** a 0.4.x machine and a 0.5.0 machine
+still connect, over classical X25519. Upgrade both to get post-quantum key
+exchange; nothing about pairing or identities changes, so there is nothing
+to re-pair.
+
+### Security
+
+- **Connections now use post-quantum key exchange.** Two machines on this
+  build agree their session keys with X25519MLKEM768, a hybrid of the
+  classical X25519 and the post-quantum ML-KEM-768, so someone recording
+  your clipboard and keystrokes today cannot decrypt them later with a
+  quantum computer (ADR 0026). TLS now runs on the aws-lc-rs crypto
+  library in place of ring, whose rustls support is deprecated for
+  lacking post-quantum algorithms. Nothing to configure, and nothing
+  changes about pairing or identities: a machine still on 0.4.1 or earlier
+  connects as before, over classical X25519, until it is updated too.
+  Protocol version unchanged.
+
+### Changed
+
+- **A machine refuses control it cannot serve, instead of taking it and
+  handing it straight back.** Crossing to a machine whose sign-in screen
+  or UAC prompt is up, when that screen's switch is off there or you hold
+  no grant for it, is now refused at once: your cursor stays on your own
+  machine, and the other machine's log shows one
+  `PeerRequestRefusedToDesktop` notice rather than a brief grant, a burst
+  of `SendInput accepted 0 of 1 events` warnings and
+  `PeerControlLostToDesktop`. The refusal travels as the existing `Busy`
+  reason; protocol version 7, unchanged. Losing the desktop mid-session
+  still gives control back as before.
+
+- **Expected secure-desktop log noise is quieter.** A release Windows
+  refuses after the desktop it was sent on went away (a UAC prompt closing)
+  is now an `info` line with how many releases were sent and refused,
+  but only when everything was refused on the secure desktop after it
+  lost input; any other refusal (user desktop, partial acceptance, a
+  desktop that still has input, or not being able to tell) stays a
+  `warn`. The clipboard pause while the secure desktop has input is
+  logged at `info`
+  (`write paused`, `offer paused`, `clipboard read paused`, and the
+  parking of an install) rather than as contention `warn`s, and is no
+  longer counted as contention; an item lost to a pause that outlasts the
+  park budget still warns, saying the secure desktop held the clipboard;
+  real contention is unchanged. The service's `session change notified`
+  line now names the event (`lock`, `unlock`, `logon`, `console connect`,
+  ...) in a `kind` field.
+
+- **A refusal for `Busy` says what it may mean.** The controlling machine's
+  message now notes that the other machine may be showing a sign-in or UAC
+  screen it will not let you drive, and to try again shortly.
+
+- **Dependencies moved to current versions.** The Windows API bindings
+  (windows-rs) go from 0.62 to 0.101 as one family; Windows errors in the
+  input injector's log now read as plain Win32 codes ("Access is denied.
+  (os error 5)") rather than HRESULT numbers. tokio-rustls 0.26.6
+  no longer swallows a transport error after a batched read, and rustls,
+  rcgen, sha2, zeroize, getrandom, postcard, uuid, clap and tracing take
+  their patch and minor releases. AWS-LC's licences now ship in
+  `THIRD-PARTY-NOTICES.txt` with the archive and the Chocolatey package.
+
+### Documentation
+
+- The lock-screen picture (LockApp) runs on the user's own desktop, so it
+  follows the `user_desktop` route rather than `sign_in_screen`; noted in
+  ADR 0024, the README, and the switch help text.
+- [ADR 0025](docs/adr/0025-linux-input-route.md), **Proposed**: the input
+  route for Ubuntu 24.04's GNOME Wayland session, researched ahead of the
+  Linux port and awaiting checks on a Linux machine. No Linux code ships.
+
+### Known limitations
+
+- **Not yet checked on the two-machine pair.** 0.5.0 is built and tested
+  in CI on all three operating systems; the hardware pass on the pair (a
+  crossing refused on an unserved sign-in or UAC screen, file paste into
+  Explorer after the Windows API move, and a general input and clipboard
+  check) follows when the second machine is available. If you rely on the
+  pair daily, 0.4.1 remains a known-good fallback.
+- **Post-quantum key exchange needs both machines on 0.5.0.** A 0.5.0
+  machine talking to a 0.4.x one uses classical X25519, exactly as before.
+  The device identities themselves stay Ed25519; post-quantum signatures
+  would change the trust model and are not part of this release.
+- **A `Busy` refusal does not yet say which reason applies.** A sign-in or
+  UAC screen the other machine will not let you drive is reported as
+  `Busy`, like a machine that is itself controlling; its own log names the
+  real cause. A dedicated reason waits for the next protocol version.
+- **A file copied while the other machine's sign-in screen or UAC prompt is
+  up** gets about a second of retries and is then dropped, where text and
+  images are held for up to about 20 seconds.
+- **Carried over from 0.4.0:** the sign-in screen at boot is not covered; a
+  standard user's session gets no `user-desktop` route unless an
+  administrator also turns on `user-desktop-standard-users`; macOS is a
+  preview and Linux has not started; two machines only; binaries are not
+  code-signed. See the
+  [0.4.0](https://github.com/stevenpickles/crossover/releases/tag/v0.4.0)
+  release notes for the full list.
 
 ## [0.4.1] — 2026-12-17
 
@@ -393,6 +500,7 @@ version ranges.
   Each is described in the
   [0.2.0 release notes](https://github.com/stevenpickles/crossover/releases/tag/v0.2.0).
 
+[0.5.0]: https://github.com/stevenpickles/crossover/releases/tag/v0.5.0
 [0.4.1]: https://github.com/stevenpickles/crossover/releases/tag/v0.4.1
 [0.4.0]: https://github.com/stevenpickles/crossover/releases/tag/v0.4.0
 [0.3.0]: https://github.com/stevenpickles/crossover/releases/tag/v0.3.0

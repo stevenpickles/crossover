@@ -236,8 +236,8 @@ impl ClipboardProvider for MacClipboard {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
 
     use crossover_platform::{ClipboardContent, ClipboardProvider, ClipboardRead};
@@ -247,18 +247,37 @@ mod tests {
 
     use super::{MacClipboard, POLL_INTERVAL};
 
+    /// Serialize every test that touches a pasteboard, across this whole
+    /// test binary. Even private pasteboards live in the one per-user
+    /// pasteboard server, and the tests poll change counts and wait on
+    /// timings, so they must not run against it concurrently. Mirrors
+    /// `clipboard_lock` in the Windows platform crate.
+    fn pasteboard_lock() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// A private pasteboard of this test's own, cleared on drop. Never the
     /// general one: the user's clipboard is not a test fixture, and its
-    /// access prompt would stall CI.
+    /// access prompt would stall CI. Holds the pasteboard lock for the
+    /// test's whole life; the guard is the last field so it is released
+    /// only after `drop` has cleared the board.
     struct Scratch {
         name: String,
+        _guard: MutexGuard<'static, ()>,
     }
 
     impl Scratch {
         fn new() -> Self {
+            let guard = pasteboard_lock();
             let name =
                 autoreleasepool(|_| NSPasteboard::pasteboardWithUniqueName().name().to_string());
-            Self { name }
+            Self {
+                name,
+                _guard: guard,
+            }
         }
 
         fn clipboard(&self) -> MacClipboard {

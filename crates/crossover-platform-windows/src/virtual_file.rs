@@ -1274,7 +1274,7 @@ mod tests {
         for _ in 0..20 {
             match files.offer(file) {
                 Ok(()) => return,
-                Err(ClipboardError::Busy { .. }) => {
+                Err(ClipboardError::Busy { .. } | ClipboardError::Paused { .. }) => {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(error) => panic!("offering a virtual file: {error}"),
@@ -1531,7 +1531,9 @@ mod tests {
         for attempt in 0..20 {
             match clipboard.write_text("an ordinary local copy") {
                 Ok(()) => break,
-                Err(ClipboardError::Busy { .. }) if attempt < 19 => {
+                Err(ClipboardError::Busy { .. } | ClipboardError::Paused { .. })
+                    if attempt < 19 =>
+                {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(error) => panic!("writing text: {error}"),
@@ -1575,7 +1577,9 @@ mod tests {
                     content = read.into_content();
                     break;
                 }
-                Err(ClipboardError::Busy { .. }) if attempt < 19 => {
+                Err(ClipboardError::Busy { .. } | ClipboardError::Paused { .. })
+                    if attempt < 19 =>
+                {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(error) => panic!("reading the clipboard: {error}"),
