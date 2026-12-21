@@ -20,7 +20,8 @@ larger workstation, without weakening the security boundary between them.
 > background service, and synchronize the clipboard in both directions —
 > **text, images, and files and folders** — all validated on two machines
 > over a wired link, and the drawn topology through an extended two-machine
-> soak. **Phase 9, macOS and Linux to full parity with Windows, is under
+> soak; 0.5.0's own changes are tested in CI, and their two-machine pass
+> is still to come. **Phase 9, macOS and Linux to full parity with Windows, is under
 > way**: a Mac built from source pairs and shares text today.
 > The [roadmap](docs/ROADMAP.md) carries the authoritative current-phase
 > marker.

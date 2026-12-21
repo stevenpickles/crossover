@@ -76,11 +76,12 @@ to re-pair.
 
 - **Dependencies moved to current versions.** The Windows API bindings
   (windows-rs) go from 0.62 to 0.101 as one family; Windows errors in the
-  service and input injector logs now read as plain Win32 codes ("Access is
-  denied. (os error 5)") rather than HRESULT numbers. tokio-rustls 0.26.6
+  input injector's log now read as plain Win32 codes ("Access is denied.
+  (os error 5)") rather than HRESULT numbers. tokio-rustls 0.26.6
   no longer swallows a transport error after a batched read, and rustls,
   rcgen, sha2, zeroize, getrandom, postcard, uuid, clap and tracing take
-  their patch and minor releases.
+  their patch and minor releases. AWS-LC's licences now ship in
+  `THIRD-PARTY-NOTICES.txt` with the archive and the Chocolatey package.
 
 ### Documentation
 
@@ -93,6 +94,13 @@ to re-pair.
 
 ### Known limitations
 
+- **Not yet checked on the two-machine pair.** 0.5.0 is built and tested
+  in CI on all three operating systems, and is installed on one machine;
+  the hardware pass on the pair (a crossing refused on an unserved
+  sign-in or UAC screen, file paste into Explorer after the Windows API
+  move, and a general input and clipboard check) follows when the second
+  machine is available. If you rely on the pair daily, 0.4.1 remains a
+  known-good fallback.
 - **Post-quantum key exchange needs both machines on 0.5.0.** A 0.5.0
   machine talking to a 0.4.x one uses classical X25519, exactly as before.
   The device identities themselves stay Ed25519; post-quantum signatures
