@@ -98,8 +98,8 @@ to re-pair.
   in CI on all three operating systems; the hardware pass on the pair (a
   crossing refused on an unserved sign-in or UAC screen, file paste into
   Explorer after the Windows API move, and a general input and clipboard
-  check) follows when the second machine is available. If you rely on the pair daily, 0.4.1 remains a
-  known-good fallback.
+  check) follows when the second machine is available. If you rely on the
+  pair daily, 0.4.1 remains a known-good fallback.
 - **Post-quantum key exchange needs both machines on 0.5.0.** A 0.5.0
   machine talking to a 0.4.x one uses classical X25519, exactly as before.
   The device identities themselves stay Ed25519; post-quantum signatures
