@@ -512,6 +512,11 @@ Rules, all fail-closed:
   controlling, requesting, or already controlled answers `Denied` with the
   reason — so simultaneous requests from both sides deterministically
   resolve to two denials, and either user simply retries.
+- A destination whose input desktop is a secure one it would not let this
+  peer drive (ADR 0024: the machine switch for that screen is off, or the
+  peer holds no grant for it) answers `Denied` with `Busy`: not now, and
+  the condition passes when the prompt closes or the machine is unlocked.
+  A meaning added to `Busy`, not a new value (feature/213).
 - `InputBatch` is valid only while the sender holds a grant; otherwise it
   is a protocol violation and the session terminates (§7).
 - `request_id` is requester-monotonic; a response whose id matches no

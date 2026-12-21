@@ -162,6 +162,11 @@ pub enum DenyReason {
     /// a peer. Exactly one active destination (FR-5.1) makes
     /// simultaneous requests from both sides resolve to two denials —
     /// deterministic, if unsatisfying; either user simply retries.
+    ///
+    /// Also the answer while the destination's input desktop is a secure
+    /// one it would not let this peer drive (ADR 0024, feature/213): a
+    /// passing condition, which a retry after the prompt closes or the
+    /// machine is unlocked gets past.
     Busy,
     /// The destination is already being controlled.
     AlreadyControlled,

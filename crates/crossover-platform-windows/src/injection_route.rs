@@ -155,21 +155,21 @@ impl Router {
         let served = self.connected
             && match self.desktop {
                 Some(Desktop::User) => self.routes.is_some_and(|routes| routes.user_desktop),
-                Some(Desktop::Secure) => self.secure_desktop_permitted(),
+                Some(Desktop::Secure) => self.secure_desktop_permitted(self.permit),
                 None => false,
             };
         if served { Route::Pipe } else { Route::Local }
     }
 
     /// Whether the secure desktop, if it has input now, is one the
-    /// injector may drive for this peer: the machine switch, the peer's
-    /// grant and the lock state all agree.
-    fn secure_desktop_permitted(&self) -> bool {
+    /// injector may drive for a peer holding `permit`: the machine switch,
+    /// the peer's grant and the lock state all agree.
+    fn secure_desktop_permitted(&self, permit: SecureDesktopPermit) -> bool {
         self.routes.is_some_and(|routes| {
             RouteSet {
                 user_desktop: false,
-                sign_in_screen: routes.sign_in_screen && self.permit.sign_in_screen,
-                elevation_prompt: routes.elevation_prompt && self.permit.elevation_prompt,
+                sign_in_screen: routes.sign_in_screen && permit.sign_in_screen,
+                elevation_prompt: routes.elevation_prompt && permit.elevation_prompt,
             }
             .allows(Desktop::Secure, self.locked)
         })
@@ -182,7 +182,15 @@ impl Router {
     /// the injector was about to serve.
     #[must_use]
     pub fn would_serve_secure_desktop(&self) -> bool {
-        self.connected && self.secure_desktop_permitted()
+        self.would_serve_secure_desktop_for(self.permit)
+    }
+
+    /// [`Self::would_serve_secure_desktop`] for a peer holding `permit`
+    /// rather than the permit in force: whether a peer asking for control
+    /// could be served here, asked before it is granted (feature/213).
+    #[must_use]
+    pub fn would_serve_secure_desktop_for(&self, permit: SecureDesktopPermit) -> bool {
+        self.connected && self.secure_desktop_permitted(permit)
     }
 
     /// Whether the injector drives the secure desktop for this peer now, so
@@ -399,6 +407,39 @@ mod tests {
         router.set_locked(Some(true));
         router.disconnected();
         assert!(!router.would_serve_secure_desktop());
+    }
+
+    /// Before a peer controls this machine no permit is in force, so the
+    /// question for a request is asked of the requesting peer's grant — by
+    /// the same three agreements, and without changing what is in force
+    /// (feature/213).
+    #[test]
+    fn a_requesting_peer_is_judged_by_its_own_grant_not_the_one_in_force() {
+        const SIGN_IN: SecureDesktopPermit = SecureDesktopPermit {
+            sign_in_screen: true,
+            elevation_prompt: false,
+        };
+        let mut router = serving(ALL, Desktop::Secure);
+        router.set_locked(Some(true));
+        assert!(!router.would_serve_secure_desktop());
+        assert!(router.would_serve_secure_desktop_for(SIGN_IN));
+        assert!(!router.would_serve_secure_desktop_for(SecureDesktopPermit::default()));
+        // Asking changed nothing: still nothing is permitted, so local.
+        assert_eq!(router.route(), Route::Local);
+        // Unlocked is an elevation prompt, which that grant does not cover.
+        router.set_locked(Some(false));
+        assert!(!router.would_serve_secure_desktop_for(SIGN_IN));
+
+        // The machine switch off: refused whatever the grant.
+        let mut no_switch = serving(
+            RouteSet {
+                sign_in_screen: false,
+                ..ALL
+            },
+            Desktop::Secure,
+        );
+        no_switch.set_locked(Some(true));
+        assert!(!no_switch.would_serve_secure_desktop_for(BOTH));
     }
 
     #[test]

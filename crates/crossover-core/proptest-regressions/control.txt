@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9e2f50a2d27f650a5f06630e61815ebcd05365aa14c1e20fb8f15ae62b95644e # shrinks to events = [InputGrant { session: a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1, grant: InputGrant { keyboard: false, mouse: true, sign_in_screen: false, elevation_prompt: false } }, Peer { session: a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1, message: Request(ControlRequest { request_id: 1, entry: None }) }, Peer { session: a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1, message: Batch(InputBatch { sequence: 1, events: [Button { button: Left, pressed: true }] }) }, PeerRequest { session: a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1, request: ControlRequest { request_id: 1, entry: None }, injectable: false }]

@@ -29,6 +29,17 @@ Builds that are not tagged releases identify themselves as such —
 
 ### Changed
 
+- **A machine refuses control it cannot serve, instead of taking it and
+  handing it straight back.** Crossing to a machine whose sign-in screen
+  or UAC prompt is up, when that screen's switch is off there or you hold
+  no grant for it, is now refused at once: your cursor stays on your own
+  machine, and the other machine's log shows one
+  `PeerRequestRefusedToDesktop` notice rather than a brief grant, a burst
+  of `SendInput accepted 0 of 1 events` warnings and
+  `PeerControlLostToDesktop`. The refusal travels as the existing `Busy`
+  reason; protocol version 7, unchanged. Losing the desktop mid-session
+  still gives control back as before.
+
 - **Expected secure-desktop log noise is quieter.** A release Windows
   refuses after the desktop it was sent on went away (a UAC prompt closing)
   is now an `info` line with how many releases were sent and refused,

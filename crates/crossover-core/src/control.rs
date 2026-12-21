@@ -231,11 +231,32 @@ pub enum ControlEvent {
         request_id: u64,
     },
     /// A decoded control or input message from a specific session.
+    ///
+    /// A [`InboundControl::Request`] sent this way is judged as if this
+    /// machine could inject for its peer; the driver sends requests as
+    /// [`Self::PeerRequest`] instead, with the answer it asked the platform
+    /// for.
     Peer {
         /// The session it arrived on.
         session: Uuid,
         /// The message.
         message: InboundControl,
+    },
+    /// A peer asks to control this machine, with whether this machine can
+    /// inject for that peer right now. The driver asks the platform before
+    /// the request reaches the engine (`InputInjector::can_inject_for`,
+    /// given [`ControlEngine::secure_desktop_permit_for`]): on a secure
+    /// desktop this machine does not serve for that peer — its machine
+    /// switch is off for the screen up, or the peer holds no grant for it —
+    /// the request is refused rather than granted and given up a moment
+    /// later (feature/213, ADR 0024).
+    PeerRequest {
+        /// The session it arrived on.
+        session: Uuid,
+        /// The request.
+        request: ControlRequest,
+        /// Whether this machine can inject for the requesting peer now.
+        injectable: bool,
     },
     /// What `session`'s peer may do to this machine's input (ADR 0021),
     /// published before the session is announced and again whenever the
@@ -401,6 +422,12 @@ pub enum ControlNotice {
     /// A peer asked to control this machine and holds no input grant here,
     /// so it was refused `NotPermitted` (ADR 0021).
     PeerRequestNotPermitted,
+    /// A peer asked to control this machine while its input desktop was a
+    /// secure one this machine does not serve for that peer — the machine
+    /// switch is off for that screen, or the peer holds no grant for it —
+    /// so it was refused `Busy` rather than granted and given up a moment
+    /// later (feature/213, ADR 0024).
+    PeerRequestRefusedToDesktop,
     /// A peer controlling this machine sent input of a kind it is not
     /// granted, which was dropped — reported once per grant (ADR 0021).
     PeerInputFiltered,
@@ -537,12 +564,24 @@ impl ControlEngine {
         self.controlled
             .as_ref()
             .map_or_else(Default::default, |controlled| {
-                let grant = self.grant_for(controlled.session);
-                crossover_platform::SecureDesktopPermit {
-                    sign_in_screen: grant.sign_in_screen,
-                    elevation_prompt: grant.elevation_prompt,
-                }
+                self.secure_desktop_permit_for(controlled.session)
             })
+    }
+
+    /// Which secure-desktop screens `session`'s peer would drive here if it
+    /// controlled this machine: its per-peer grants (ADR 0024). The driver
+    /// asks the platform whether it can inject for this before a request
+    /// from that peer reaches the engine (feature/213).
+    #[must_use]
+    pub fn secure_desktop_permit_for(
+        &self,
+        session: Uuid,
+    ) -> crossover_platform::SecureDesktopPermit {
+        let grant = self.grant_for(session);
+        crossover_platform::SecureDesktopPermit {
+            sign_in_screen: grant.sign_in_screen,
+            elevation_prompt: grant.elevation_prompt,
+        }
     }
 
     /// Process one event. The returned actions must be executed in
@@ -570,6 +609,11 @@ impl ControlEngine {
                 request_id,
             } => self.on_request_timeout(session, request_id),
             ControlEvent::Peer { session, message } => self.on_peer(session, message),
+            ControlEvent::PeerRequest {
+                session,
+                request,
+                injectable,
+            } => self.on_peer_request(session, &request, injectable),
             ControlEvent::InputGrant { session, grant } => self.on_input_grant(session, grant),
         }
     }
@@ -934,7 +978,7 @@ impl ControlEngine {
 
     fn on_peer(&mut self, session: Uuid, message: InboundControl) -> Vec<ControlAction> {
         match message {
-            InboundControl::Request(request) => self.on_peer_request(session, &request),
+            InboundControl::Request(request) => self.on_peer_request(session, &request, true),
             InboundControl::Response(response) => self.on_peer_response(session, response),
             InboundControl::Release(entry) => self.on_peer_release(session, entry.as_ref()),
             InboundControl::Batch(batch) => self.on_peer_batch(session, &batch),
@@ -942,7 +986,12 @@ impl ControlEngine {
         }
     }
 
-    fn on_peer_request(&mut self, session: Uuid, request: &ControlRequest) -> Vec<ControlAction> {
+    fn on_peer_request(
+        &mut self,
+        session: Uuid,
+        request: &ControlRequest,
+        injectable: bool,
+    ) -> Vec<ControlAction> {
         // A request means this peer knows the prior grant ended and is
         // re-negotiating, so the drop-in-flight grace no longer applies to
         // it — any input after this must again come via a fresh grant.
@@ -987,12 +1036,44 @@ impl ControlEngine {
             if holder != session {
                 return deny(DenyReason::AlreadyControlled);
             }
+            if !injectable {
+                // The holder asks again while this machine can no longer
+                // serve it: give up the grant it holds, releasing what it
+                // left held, and refuse the new one. It believes it holds
+                // nothing (it is requesting), so no release is sent.
+                let mut previous = self.controlled.take().expect("checked just above");
+                let releases = drain_releases(&mut previous.applied_state);
+                let mut actions = Vec::new();
+                if !releases.is_empty() {
+                    actions.push(ControlAction::ReleaseHeld(releases));
+                }
+                actions.extend(deny(DenyReason::Busy));
+                actions.push(ControlAction::Notify(
+                    ControlNotice::PeerControlLostToDesktop,
+                ));
+                return actions;
+            }
             return self.refresh_grant(session, request);
         }
         match self.outbound {
             // Controlling or requesting: busy. Two simultaneous requests
             // thus produce two denials — deterministic (FR-5.1).
             Outbound::Remote { .. } | Outbound::Requesting { .. } => deny(DenyReason::Busy),
+            // The input desktop is a secure one this machine does not serve
+            // for this peer (ADR 0024): a grant now would only fail to
+            // inject and be given up a moment later (feature/87), after a
+            // burst of refused injections. Refuse up front instead. `Busy`
+            // is the existing reason for "not now, retry": the condition
+            // passes when the prompt closes or the machine is unlocked, and
+            // the requester handles it as any other denial — it stays local,
+            // never having captured (feature/213).
+            Outbound::Local if !injectable => {
+                let mut actions = deny(DenyReason::Busy);
+                actions.push(ControlAction::Notify(
+                    ControlNotice::PeerRequestRefusedToDesktop,
+                ));
+                actions
+            }
             Outbound::Local => self.grant(session, request),
         }
     }
@@ -1801,6 +1882,170 @@ mod tests {
             actions,
             vec![inject(vec![PointerEvent::Motion { dx: 1, dy: 1 }])],
             "the refreshed grant must accept the peer's restarted sequence: {actions:?}"
+        );
+    }
+
+    fn request_when(request_id: u64, injectable: bool) -> ControlEvent {
+        ControlEvent::PeerRequest {
+            session: SESSION,
+            request: ControlRequest {
+                request_id,
+                entry: Some(unaddressed_entry(0.5)),
+            },
+            injectable,
+        }
+    }
+
+    /// feature/213: a request this machine cannot serve — its input desktop
+    /// is a secure one it does not drive for this peer — is refused `Busy`
+    /// and reported, rather than granted and given up a moment later. No
+    /// grant is taken and no cursor placed.
+    #[test]
+    fn a_request_this_machine_cannot_serve_is_refused() {
+        let mut engine = engine_granted(InputGrant::FULL);
+        let actions = engine.handle(request_when(3, false));
+        assert_eq!(
+            actions,
+            vec![
+                send(OutboundControl::Response(ControlResponse {
+                    request_id: 3,
+                    verdict: ControlVerdict::Denied(DenyReason::Busy),
+                })),
+                ControlAction::Notify(ControlNotice::PeerRequestRefusedToDesktop),
+            ]
+        );
+        assert!(!engine.is_controlled());
+        assert_eq!(
+            engine.secure_desktop_permit(),
+            crossover_platform::SecureDesktopPermit::default()
+        );
+        // The condition passes (the prompt closes): the next request is
+        // granted as ever.
+        assert!(granted(&engine.handle(request_when(4, true))));
+        assert!(engine.is_controlled());
+    }
+
+    /// feature/213: an injectable request — the user's desktop, or a secure
+    /// desktop served for this peer — is granted exactly as before.
+    #[test]
+    fn a_request_this_machine_can_serve_is_granted() {
+        let mut engine = engine_granted(InputGrant::FULL);
+        let actions = engine.handle(request_when(3, true));
+        assert!(granted(&actions), "{actions:?}");
+        assert_eq!(placed_entry(&actions), Some(unaddressed_entry(0.5)));
+        assert!(engine.is_controlled());
+    }
+
+    /// feature/213: the refusal does not reorder the rules ahead of it. A
+    /// peer with no input grant is still told `NotPermitted`; another peer
+    /// while one controls is still told `AlreadyControlled`.
+    #[test]
+    fn the_desktop_refusal_follows_the_earlier_rules() {
+        let mut engine = engine_granted(InputGrant::default());
+        let actions = engine.handle(request_when(1, false));
+        assert_eq!(
+            actions[0],
+            send(OutboundControl::Response(ControlResponse {
+                request_id: 1,
+                verdict: ControlVerdict::Denied(DenyReason::NotPermitted),
+            }))
+        );
+
+        let mut engine = controlled_engine();
+        let _ = engine.handle(ControlEvent::InputGrant {
+            session: OTHER,
+            grant: InputGrant::FULL,
+        });
+        let _ = engine.handle(ControlEvent::SessionEstablished { session: OTHER });
+        let actions = engine.handle(ControlEvent::PeerRequest {
+            session: OTHER,
+            request: ControlRequest {
+                request_id: 9,
+                entry: None,
+            },
+            injectable: false,
+        });
+        assert_eq!(
+            actions,
+            vec![ControlAction::Send {
+                session: OTHER,
+                message: OutboundControl::Response(ControlResponse {
+                    request_id: 9,
+                    verdict: ControlVerdict::Denied(DenyReason::AlreadyControlled),
+                }),
+            }]
+        );
+        assert!(engine.is_controlled(), "the holder's grant is untouched");
+    }
+
+    /// feature/213: the grant holder asking again while this machine can no
+    /// longer serve it gives up the grant it held — releasing what it left
+    /// pressed, so nothing sticks — and is refused, not refreshed.
+    #[test]
+    fn the_holder_re_requesting_an_unserved_desktop_is_released_and_refused() {
+        let mut engine = controlled_engine();
+        let _ = engine.handle(batch(1, vec![wire_left(true)]));
+        let actions = engine.handle(request_when(2, false));
+        assert_eq!(
+            actions,
+            vec![
+                released(vec![PointerEvent::Button {
+                    button: PointerButton::Left,
+                    pressed: false,
+                }]),
+                send(OutboundControl::Response(ControlResponse {
+                    request_id: 2,
+                    verdict: ControlVerdict::Denied(DenyReason::Busy),
+                })),
+                ControlAction::Notify(ControlNotice::PeerControlLostToDesktop),
+            ]
+        );
+        assert!(!engine.is_controlled());
+    }
+
+    /// feature/213, both sides: the controller asking a machine that cannot
+    /// serve it is refused, returns to local having never captured, and
+    /// nothing it does next is a retry — a new request needs a new crossing.
+    #[test]
+    fn the_controller_handles_the_desktop_refusal_as_any_denial() {
+        let mut a = established_engine();
+        let actions = a.handle(ControlEvent::UserRequestControl { session: SESSION });
+        let request_id = sent_request_id(&actions);
+        let mut b = engine_granted(InputGrant::FULL);
+        let answer = b.handle(ControlEvent::PeerRequest {
+            session: SESSION,
+            request: ControlRequest {
+                request_id,
+                entry: None,
+            },
+            injectable: false,
+        });
+        let [
+            ControlAction::Send {
+                message: OutboundControl::Response(response),
+                ..
+            },
+            ..,
+        ] = answer.as_slice()
+        else {
+            panic!("B must answer: {answer:?}");
+        };
+        let actions = a.handle(peer(InboundControl::Response(*response)));
+        assert_eq!(
+            actions,
+            vec![ControlAction::Notify(ControlNotice::RequestDenied(
+                DenyReason::Busy
+            ))]
+        );
+        assert!(!a.is_controlling());
+        assert!(!actions.contains(&ControlAction::StartCapture));
+        // The request's own timer, when it fires, is stale and does nothing.
+        assert!(
+            a.handle(ControlEvent::RequestTimeout {
+                session: SESSION,
+                request_id,
+            })
+            .is_empty()
         );
     }
 
@@ -3114,6 +3359,20 @@ mod tests {
                 .clone()
                 .prop_map(|s| ControlEvent::SessionLost { session: s }),
             Just(ControlEvent::CaptureLost),
+            // Grants arrive and change at any point. Without them every
+            // request stops at NotPermitted (ADR 0021) and no interleaving
+            // ever reaches a grant, a holder, or the feature/213 refusal.
+            (session.clone(), any::<[bool; 4]>()).prop_map(|(s, [k, m, sign_in, elevation])| {
+                ControlEvent::InputGrant {
+                    session: s,
+                    grant: InputGrant {
+                        keyboard: k,
+                        mouse: m,
+                        sign_in_screen: sign_in,
+                        elevation_prompt: elevation,
+                    },
+                }
+            }),
             (session.clone(), 1u64..4).prop_map(|(s, request_id)| ControlEvent::RequestTimeout {
                 session: s,
                 request_id
@@ -3124,6 +3383,19 @@ mod tests {
                     request_id: id,
                     entry: None
                 }),
+            }),
+            // A request this machine may or may not be able to serve
+            // (feature/213): refusing, or giving up the holder's grant,
+            // must keep every invariant a grant does.
+            (session.clone(), 1u64..4, any::<bool>()).prop_map(|(s, id, injectable)| {
+                ControlEvent::PeerRequest {
+                    session: s,
+                    request: ControlRequest {
+                        request_id: id,
+                        entry: None,
+                    },
+                    injectable,
+                }
             }),
             (session.clone(), 1u64..4, any::<bool>()).prop_map(|(s, id, granted)| {
                 ControlEvent::Peer {

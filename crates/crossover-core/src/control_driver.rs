@@ -529,7 +529,7 @@ impl InputControlDriver {
                     match InboundControl::decode(frame.message_type, &frame.payload) {
                         // The engine authorizes per session; it decides
                         // whether this session's message is entitled to act.
-                        Ok(Some(message)) => ControlEvent::Peer { session, message },
+                        Ok(Some(message)) => self.peer_event(session, message),
                         Ok(None) => continue, // not control traffic
                         Err(error) => {
                             // Peer nonconformance: fail closed (FR-2.3),
@@ -799,6 +799,26 @@ impl InputControlDriver {
             "edge: stale crossing dropped; the control state changed after it was detected"
         );
         false
+    }
+
+    /// The engine event for a decoded message from `session`. A request
+    /// carries whether this machine can inject for that peer now, asked of
+    /// the platform with the peer's own secure-desktop grants — the same
+    /// decision the health poll makes once it controls — so a peer this
+    /// machine could not serve is refused rather than granted and given up
+    /// a moment later (feature/213).
+    fn peer_event(&self, session: Uuid, message: InboundControl) -> ControlEvent {
+        match message {
+            InboundControl::Request(request) => {
+                let permit = self.engine.secure_desktop_permit_for(session);
+                ControlEvent::PeerRequest {
+                    session,
+                    request,
+                    injectable: self.injector.can_inject_for(permit),
+                }
+            }
+            message => ControlEvent::Peer { session, message },
+        }
     }
 
     /// Hand `event` to the engine, tracing the transition — unless it is
@@ -2983,6 +3003,151 @@ mod tests {
         assert_eq!(
             next_notice(&mut rig).await,
             ControlNotice::PeerControlLostToDesktop
+        );
+    }
+
+    /// Publish `grant` for the peer, establish its session and send its
+    /// control request with an entry point, as a crossing does. Returns the
+    /// verdict this machine answered with.
+    async fn request_control_with(
+        rig: &mut Rig,
+        grant: crate::control::InputGrant,
+    ) -> ControlVerdict {
+        rig.events
+            .send(InputControlEvent::InputGrant {
+                session: SESSION,
+                grant,
+            })
+            .await
+            .unwrap();
+        rig.events
+            .send(InputControlEvent::SessionEstablished { session: SESSION })
+            .await
+            .unwrap();
+        rig.events
+            .send(frame(
+                MessageType::ControlRequest,
+                ControlRequest {
+                    request_id: 1,
+                    entry: Some(entry_point(EdgeFraction::new(0.5))),
+                }
+                .encode_payload()
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let SessionCommand::SendFrame {
+            target,
+            message_type,
+            payload,
+        } = next_command(rig).await
+        else {
+            panic!("the request must be answered");
+        };
+        assert_eq!(target, FrameTarget::Session(SESSION));
+        assert_eq!(message_type, MessageType::ControlResponse.wire());
+        let response = ControlResponse::decode_payload(&payload).unwrap();
+        assert_eq!(response.request_id, 1);
+        response.verdict
+    }
+
+    /// feature/213: a request arriving while the input desktop is a secure
+    /// one this machine does not serve for the peer — the sign-in screen
+    /// with its machine switch off, here — is refused up front. Nothing is
+    /// granted, so nothing is injected or placed, and there is no grant for
+    /// the health poll to give up a moment later.
+    #[tokio::test]
+    async fn a_request_on_an_unserved_secure_desktop_is_refused_up_front() {
+        let mut rig = rig();
+        // A secure desktop no peer may drive here.
+        rig.injector.set_can_inject(false);
+        let verdict = request_control_with(
+            &mut rig,
+            crate::control::InputGrant {
+                sign_in_screen: true,
+                ..crate::control::InputGrant::FULL
+            },
+        )
+        .await;
+        assert_eq!(verdict, ControlVerdict::Denied(DenyReason::Busy));
+        assert_eq!(
+            next_notice(&mut rig).await,
+            ControlNotice::PeerRequestRefusedToDesktop
+        );
+        // Never controlled: no permit was handed to the injector, no cursor
+        // placed, no release sent by a health poll.
+        tokio::time::sleep(super::CAPTURE_HEALTH_PERIOD * 2).await;
+        assert!(rig.injector.permits().is_empty());
+        assert!(rig.injector.placements().is_empty());
+        assert!(rig.injector.injected().is_empty());
+        assert!(
+            timeout(Duration::from_millis(200), rig.commands.recv())
+                .await
+                .is_err(),
+            "a refused request must not be followed by a release"
+        );
+    }
+
+    /// feature/213: a served secure desktop needs the peer's own grant too.
+    /// The machine routes the sign-in screen, but this peer holds no grant
+    /// for it, so it is refused.
+    #[tokio::test]
+    async fn a_request_without_the_screens_grant_is_refused() {
+        let mut rig = rig();
+        rig.injector
+            .set_served_secure_desktop(crossover_platform::SecureDesktopPermit {
+                sign_in_screen: true,
+                elevation_prompt: false,
+            });
+        let verdict = request_control_with(&mut rig, crate::control::InputGrant::FULL).await;
+        assert_eq!(verdict, ControlVerdict::Denied(DenyReason::Busy));
+        assert_eq!(
+            next_notice(&mut rig).await,
+            ControlNotice::PeerRequestRefusedToDesktop
+        );
+    }
+
+    /// feature/213: on the user's own desktop a request is granted as ever.
+    #[tokio::test]
+    async fn a_request_on_an_injectable_desktop_is_granted() {
+        let mut rig = rig();
+        let verdict = request_control_with(&mut rig, crate::control::InputGrant::FULL).await;
+        assert_eq!(verdict, ControlVerdict::Granted);
+        assert_eq!(next_notice(&mut rig).await, ControlNotice::PeerTookControl);
+    }
+
+    /// feature/213: the up-front check asks about the requesting peer's own
+    /// grants, not the (empty) permit in force before anyone controls this
+    /// machine. With the sign-in screen up, its switch on and the peer
+    /// granted it, the request is granted, the permit reaches the injector,
+    /// and the health poll keeps the grant.
+    #[tokio::test]
+    async fn a_request_on_a_served_secure_desktop_is_granted_and_kept() {
+        use crossover_platform::SecureDesktopPermit;
+        let mut rig = rig();
+        let sign_in = SecureDesktopPermit {
+            sign_in_screen: true,
+            elevation_prompt: false,
+        };
+        rig.injector.set_served_secure_desktop(sign_in);
+        let verdict = request_control_with(
+            &mut rig,
+            crate::control::InputGrant {
+                sign_in_screen: true,
+                ..crate::control::InputGrant::FULL
+            },
+        )
+        .await;
+        assert_eq!(verdict, ControlVerdict::Granted);
+        assert_eq!(next_notice(&mut rig).await, ControlNotice::PeerTookControl);
+        assert_eq!(rig.injector.permits().first().copied(), Some(sign_in));
+        // Health polls later the grant still stands.
+        tokio::time::sleep(super::CAPTURE_HEALTH_PERIOD * 2).await;
+        assert!(
+            timeout(Duration::from_millis(200), rig.commands.recv())
+                .await
+                .is_err(),
+            "a served secure desktop must keep the grant"
         );
     }
 
