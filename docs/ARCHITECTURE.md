@@ -216,7 +216,12 @@ Guidelines:
     cheap as `monitors()`, so a backend that resolves identity through a
     slower API (Windows' `DISPLAYCONFIG`) caches it, refreshing on a
     change of the live set and after a maximum age, and yields no id —
-    never a stale one — when a refresh fails.
+    never a stale one — when a refresh fails. *Proposed, not built:*
+    [ADR 0027](adr/0027-monitor-identity.md) would make the connection
+    only a hint, have this query report each monitor's EDID identity with
+    it, and leave a pure matcher in `crossover-topology` to decide the
+    layout id. A Thunderbolt-port change showed that the connection is not
+    stable.
   - `monitor_descriptions()` — adds what the platform *says about* a
     monitor rather than where it is: the human-readable name the editor
     captions with, and the panel's physical size in millimetres, which the
