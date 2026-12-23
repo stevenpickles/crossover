@@ -56,6 +56,13 @@
 > small follow-ups in other code, none blocking — all under Phase 8's
 > follow-ups.
 >
+> **Open, design proposed:** moving B's dock to another Thunderbolt port
+> renumbered its monitors' connection ids, so the drawn layout matched
+> none of them and B had no edge back to A (found 2026-12-23). [ADR
+> 0027](adr/0027-monitor-identity.md) (Proposed) recognises monitors by
+> EDID instead. It repairs a Phase 8 defect and is not a deviation; listed
+> under Phase 8's follow-ups.
+>
 > Keep this marker short: what the current phase is, what is next, what is
 > open. The history of how a phase was built and closed belongs in that
 > phase's own section, and the reasons for the phase order in *Sequencing
@@ -910,6 +917,20 @@ Carried out of the phase, none of them blocking:
     a changed tick within 500 ms of our last injection as ours and logs the
     timings (ADR 0009's 2026-12-04 amendment); awaiting hardware
     confirmation (SOAK.md, "Check: no false hand-back").
+- **Found on hardware 2026-12-23: the 2026-12-01 identity rule does not
+  survive a port change.** B's dock was moved to another Thunderbolt port
+  on the laptop, and Windows exchanged the `UID` suffixes of the two
+  monitors' PnP instances. Every drawn id on B went unknown. A could still
+  cross in, but B had no edge back, and the only sign was a WARN. The
+  user's redraw left the old ids in the layout as ghost screens. With two
+  monitors of the same model, the same move would have swapped their ids
+  silently. [ADR 0027](adr/0027-monitor-identity.md) (**Proposed**,
+  feature/222) recognises a monitor by its EDID identity and uses the
+  connection only as a hint. It closes the open follow-up above (no span
+  into a peer monitor the peer does not report), and it partly reopens the
+  inert-while-`Returning` residual. This is a Phase 8 defect, not a
+  deviation. Implementation waits for the maintainer's answers to the
+  ADR's open questions.
 
 ### How the phase was built
 
