@@ -147,9 +147,10 @@ matcher turns live evidence into ids by a fixed order of precedence. Where
 the evidence cannot tell monitors apart, the result is marked **weak** or
 **ambiguous** and the user is shown that. A silent swap of identical
 monitors without serials is **disclosed, not detected**: no software can
-detect it. The **controlled machine** enforces one invariant (stated below)
-so that a crossing never leaves the user on a machine that knows it has no
-way back.
+detect it. The **controlled machine** refuses a seam crossing it would
+have no way back from (the invariant below). If the way back disappears
+later, while the machine is controlled, the user is told; control is not
+taken away.
 
 Everything in this ADR that acts on identity applies only to a **drawn**
 layout (`Addressing::Drawn` in `crates/crossover-core/src/crossing.rs`). An
@@ -177,11 +178,11 @@ throughout:
 
 When identity is unavailable, monitors have no id, so crossing behaves as
 it does today: placement degrades and geometry is untouched. **Nothing else
-acts.** Only a *resolved* sweep may trigger the controlled-side refusal or
-release below, change the offline, weak, ambiguous, or duplicate marks,
-raise or clear a health entry, or write a binding. A secure desktop
-therefore never ends a grant, never raises a banner, and never rewrites
-`monitors.toml`.
+acts.** Only a *resolved* sweep may trigger the controlled-side refusal
+below, change the offline, weak, ambiguous, or duplicate marks, raise or
+clear a health entry, take over a binding for a replacement monitor, or
+write a binding. A secure desktop therefore never refuses on identity
+grounds, never raises a banner, and never rewrites `monitors.toml`.
 
 ### Identity evidence: what each platform reports
 
@@ -381,14 +382,16 @@ fingerprint:
 - **The model stays readable in the id on purpose.** It names a product,
   not a unit, and the peer already sees the same product through the label
   (`DELL U2720Q`). It also lets the matcher recover a desk by model alone
-  if the bindings are ever lost (below).
+  if the bindings are ever lost (below). Kept by maintainer decision 8.
 - **Bindings** live in a new worker-owned file,
   `~/.crossover/monitors.toml`. It has its own `version` and holds one
   record per id in **this machine's half** of the layout: the id, the
   model code and the built-in flag (each if known; see *Model* above),
   the fingerprint digest and whether it is strong (if known), the
   connection digest (if known), the OS rectangle where the
-  monitor was last seen (if ever seen), and an `unconfirmed` mark (below).
+  monitor was last seen (if ever seen), an `unconfirmed` mark (below), and
+  the superseded list of fingerprints a replacement took over from (tier
+  7).
   The digests are keyed HMACs. The file holds no raw serial (see
   *Privacy*) and no key.
 - **The monitor key** lives in its own file, `~/.crossover/monitor.key`:
@@ -399,10 +402,11 @@ fingerprint:
   on the ACL it inherits from the user's profile directory (the user,
   SYSTEM, and Administrators), which is the same assumption the config file
   already makes. The key protects privacy. It is not a credential (see
-  *Privacy*).
+  *Privacy*). This location is maintainer decision 11.
 - **When a binding is written.** A binding is written when the monitor is
   resolved while a layout naming its id is in force. It is updated when a
-  later resolution changes its connection or its last-seen rectangle. It is
+  later resolution changes its connection or its last-seen rectangle, or
+  when a replacement monitor takes it over (its fingerprint changes). It is
   removed when the id leaves the layout. At upgrade, bindings are
   synthesized in memory at once for every id, whether or not its monitor is
   present (see *Migration*). **Every write, the upgrade's included, waits
@@ -418,7 +422,7 @@ fingerprint:
   local-only facts that must survive the wholesale `[layout]` replacement
   every adoption performs (`crates/crossover-topology/src/config.rs`). A
   separate file leaves `config.toml`, its schema, and its writers as they
-  are (open question 1).
+  are (maintainer decision 1).
 
 ### Matching: the order of precedence
 
@@ -432,7 +436,10 @@ machine) it is trivially cheap.
 
 Two fingerprints **contradict** when both are known and they differ.
 Models contradict as defined under *Model* above. Contradicting
-fingerprints or models never match at any tier.
+fingerprints or models never *match* at tiers 1–6: a serial that disagrees
+means a different monitor. Tier 7 does not say otherwise. It hands a
+place in the layout to a different monitor, by maintainer decision, and
+records that it did.
 
 **An id in the layout with no binding.** An id can enter this machine's
 half after the upgrade without having been reported here:
@@ -482,6 +489,39 @@ else falls through to the next tier.
    monitor in order takes the first remaining binding whose fingerprint
    does not contradict its own. Every such pair is marked **ambiguous**.
    Any bindings left over stay offline.
+7. **Replacement** (maintainer decision 2). A new monitor takes over the
+   place of the one it replaced. A live monitor `L` takes over a binding
+   `B` when all of these hold:
+   - Both are still unmatched after tiers 1–6.
+   - Their models are equal (codes equal, built-in flags not
+     contradicting).
+   - Both fingerprints are known, and they contradict.
+   - **The model is unique on this machine**: `L` is the only live monitor
+     with that model code, and `B` is the only binding with it. Twins,
+     either live or drawn, therefore never trigger it.
+   - `L`'s fingerprint is not in `B`'s **superseded list** (below).
+
+   `L` is then reported under `B`'s id. `B`'s fingerprint becomes `L`'s,
+   and the old fingerprint is appended to `B`'s superseded list. Both are
+   written at the next resolved sweep, under the usual rate bound. The
+   takeover is logged at INFO with the ids, the model, and digest tags,
+   never a serial. An **informational** health entry ("a replacement
+   U2720Q took the old one's place") is raised, which the editor and
+   `crossover status` show.
+
+   **If the old monitor comes back, it counts as new.** Its fingerprint is
+   in `B`'s superseded list, so it is never eligible for tier 7 on `B`.
+   With both monitors live the model is not unique either. Either way the
+   old monitor is reported under its own derived id, as an unbound screen.
+   The superseded list is what stops a place flipping back and forth when
+   a laptop moves between two desks that each have one monitor of the
+   same model. At the second desk, the user draws that monitor once. After
+   that, each desk's monitor matches its own entry at tier 2.
+
+   **Ghosts are unaffected.** A fingerprint-less binding cannot
+   contradict, so it never takes part. A layout with a ghost and a redrawn
+   entry of the same model has two bindings of that model, so the model is
+   not unique.
 
 Then:
 
@@ -499,9 +539,10 @@ Then:
   exchange connections without notice. When they do, the match is wrong
   and nothing can tell. The weak mark is how the user is told in advance
   that this desk is exposed. It is **disclosure, not detection**.
-- **A replacement monitor of the same model** (a new serial) is a new
-  screen. It is reported under its own derived id, and the old binding
-  stays offline (open question 2).
+- **A replacement monitor of the same model** (a new serial) takes the
+  old one's place under tier 7 when the model is unique on this machine.
+  Otherwise it is a new screen, reported under its own derived id, and the
+  old binding stays offline.
 - **An unmatched live monitor** is reported under its derived id (or its
   connection id, per the collision rule). The editor shows it as a new
   screen.
@@ -514,8 +555,8 @@ Then:
   **never blocks a match**: a desk with the same model at two sites, or a
   serial-less twin that is unplugged, is legitimate and must keep working.
   A fingerprint-less offline binding of a model that is resolved is shown
-  as a *possible* duplicate, and is likewise advisory only (open question
-  12).
+  as a *possible* duplicate, and is likewise advisory only (maintainer
+  decision 12).
 - **Ghost suppression rests on tier order alone.** In the incident, the
   redrawn entries take the monitors' fingerprints at their first
   resolution. On the old port, tier 2 (or tier 3) then claims each monitor
@@ -527,7 +568,8 @@ Then:
   the remedy.
 - **The result is deterministic.** It does not depend on the order in which
   the OS lists monitors or the order bindings are stored. Uniqueness makes
-  tiers 1–5 independent of order, and tier 6 sorts by a total order.
+  tiers 1–5 and 7 independent of order, and tier 6 sorts by a total
+  order.
 
 **What "ambiguous" does, exactly.** An ambiguous pair *is* bound. The
 alternative is to leave both twins unbound. That would take their drawn
@@ -544,38 +586,47 @@ So ambiguous pairs are:
   editor can show them and offer to swap them. A swap is an ordinary layout
   edit that exchanges the two rectangles, so it needs no new channel to the
   worker;
-- cleared from `unconfirmed` when a layout revision saved from **this
-  machine's** editor (`origin` is this machine) is in force while the pair
-  is live. Saving is the user confirming what they see on screen. That
-  rule would not have fired for the incident's redraw, which was saved
-  from A's editor (open questions 3 and 7).
+- cleared from `unconfirmed` when a layout revision saved from **either
+  machine's** editor is in force while the pair is live (maintainer
+  decision 3). Saving is the user confirming what they see. A save from
+  the peer's editor counts even though, until v8, that editor cannot show
+  the mark (decision 7). The incident's redraw, saved from A's editor,
+  would have cleared it.
 
-### The way back: the controlled machine enforces it
+### The way back: the controlled machine refuses at grant
 
 **Invariant: a machine running this build, with a drawn layout and a
-resolved identity sweep, never holds a seam-crossing grant from a peer it
-has no span back to. It refuses such a grant, or gives it back, and it
-says so.** The controlled machine is the only party that knows its own
-resolution for certain. The peer's view is only as fresh as the last
-`MonitorTopology` it received, and that report cannot be withdrawn.
-`MonitorTopology::validate` rejects an empty list as malformed, and `send_monitor_topology`
+resolved identity sweep, accepts a seam-crossing grant only if it has a
+span back to the requesting peer at grant time.** Losing the way back
+*after* the grant, while controlled, is **disclosed, not enforced**
+(maintainer decision 4). Control stays where it is. The existing WARN and
+the new health entry say what happened, and the both-Control escape or
+the hand-back key returns the user. Phase 8's "inert-while-`Returning`"
+residual therefore stays parked ([ROADMAP.md](../ROADMAP.md), Phase 8).
+
+The controlled machine is the only party that knows its own resolution for
+certain. The peer's view is only as fresh as the last `MonitorTopology` it
+received, and that report cannot be withdrawn: `MonitorTopology::validate`
+rejects an empty list as malformed, and `send_monitor_topology`
 (`apps/crossover/src/topology_sync.rs`) sends nothing at all when there are
 no nameable monitors, when enumeration fails, when there are more than 16,
-or when encoding fails. So the enforcer has to be the controlled side.
+or when encoding fails. So the check belongs on the controlled side.
+`MonitorTopology` stays informational, as today. The controlling side does
+**not** suppress spans into peer monitors its copy of the report lacks
+(maintainer decision 10). That leaves the follow-up ADR 0018's 2026-12-01
+amendment raised closed as "not wanted".
 
-**What "a span back" means here.** Mechanisms 1 and 2 test **this
-machine's resolved monitors against the peer's drawn rectangles** in the
-layout in force. That is the adjacency `derive` computes before
-mechanism 3 is applied. They **never consult the peer's
-`MonitorTopology`.** Otherwise the enforcer would inherit the very
-staleness it exists to work around: B would deny every request from A
-until A's first report arrived, deny again whenever A's report went
-missing or stale, and release a live grant when one of A's monitors was
-unplugged. Three edge cases, stated so nobody has to infer them:
+**What "a span back" means here.** The test uses **this machine's resolved
+monitors against the peer's drawn rectangles** in the layout in force:
+the adjacency `derive` computes. It **never consults the peer's
+`MonitorTopology`.** Otherwise it would inherit the very staleness it
+exists to work around: B would deny every request from A until A's first
+report arrived, and deny again whenever A's report went missing or stale.
+Three edge cases, stated so nobody has to infer them:
 
 - **No layout is not "Drawn".** A machine with no drawn layout (seamless
-  off, or an implicit `--left`/`--right` layout) never applies mechanisms
-  1 or 2.
+  off, or an implicit `--left`/`--right` layout) never applies the
+  refusal.
 - **A revision mismatch costs placement, not control.** That is ADR
   0018's rule. The test uses the layout this machine holds.
 - **A request that races a fresh redraw** can arrive before the new
@@ -583,110 +634,85 @@ unplugged. Three edge cases, stated so nobody has to infer them:
   denied that way is a single transient denial. The controller's next
   crossing, after the adoption, succeeds.
 
-1. **Refusal at grant (the enforcer).** When a `ControlRequest` arrives,
-   the identity sweep is resolved, the layout is drawn, and no resolved
-   local monitor abuts any of the requesting peer's drawn rectangles, the
-   request is denied. That covers no live monitor matching at all, as in
-   the incident, and matched monitors none of which abut the peer.
-   - **Where it sits among the request rules**
-     (`crates/crossover-core/src/control.rs`, the request handler):
-     - It comes **after the `NotPermitted` check**, which PROTOCOL.md §6.1
-       places "ahead of every rule below". A peer with no input grant is
-       told that first.
-     - It comes **after the `AlreadyControlled` check** for a session that
-       is not the holder.
-     - **When the grant holder asks again**, the rule mirrors the existing
-       `!injectable` branch. It drops the held grant, releases whatever
-       that grant left held (`drain_releases` → `ReleaseHeld`), and then
-       denies. Refusing without dropping the grant would recreate the
-       2026-08-19 lockout, where both machines thought the other held
-       control. Dropping it without releasing could leave a key stuck.
-     - Otherwise it comes **before the outbound-state rules** (`Busy`
-       while controlling or requesting) and the secure-desktop refusal, so
-       that only one cause reports.
-   - **An explicit console transfer** (`entry: None`) is **exempt**. It is
-     the only remote way onto a machine whose layout is broken, and it
-     places no cursor, so it needs no seam to return through. The console
-     transfer back works regardless of the layout. It is exempt from
-     mechanism 2's release as well. That exemption is recommended and is
-     open question 14.
-   - **The wire reason is `Busy`**, because a new variant is an enum
-     extension that a 0.5.0 peer cannot decode ([PROTOCOL.md](../PROTOCOL.md)
-     §2). This **departs from two ADRs, deliberately**:
-     - [ADR 0021](0021-input-permissions-guard-the-controlled-machine.md)
-       rejected `Busy` for a refusal that lasts, as the misleading
-       diagnostic NFR-3 exists to prevent.
-     - [ADR 0024](0024-secure-desktop-input.md) accepted `Busy` for
-       feature/213 only because that condition *passes*: the prompt
-       closes, or the machine unlocks.
+**The refusal at grant.** When a `ControlRequest` arrives, the identity
+sweep is resolved, the layout is drawn, and no resolved local monitor
+abuts any of the requesting peer's drawn rectangles, the request is
+denied. That covers no live monitor matching at all, as in the incident,
+and matched monitors none of which abut the peer.
 
-     A no-way-back refusal lasts until the layout is redrawn or the
-     monitors return, yet the controller tells its user "it is busy … Try
-     again shortly" (`describe_notice`, `apps/crossover/src/commands.rs`).
-     It is accepted, for now, for three reasons:
-     - The refusing machine logs the real cause and raises it as a health
-       entry, which its editor and `crossover status` show.
-     - A **controller running this build** prints the no-way-back cause in
-       place of the generic `Busy` text whenever its own health finding
-       for that peer holds. Its `unreturnable_bridges` check, or the
-       peer's report, already names the missing screens.
-     - A dedicated reason can only arrive with a protocol bump. ADR 0024
-       already defers one dedicated `DenyReason` to the next bump (v8),
-       and this one would join it (open question 9).
+- **Where it sits among the request rules**
+  (`crates/crossover-core/src/control.rs`, the request handler):
+  - It comes **after the `NotPermitted` check**, which PROTOCOL.md §6.1
+    places "ahead of every rule below". A peer with no input grant is
+    told that first.
+  - It comes **after the `AlreadyControlled` check** for a session that
+    is not the holder.
+  - **When the grant holder asks again**, the rule mirrors the existing
+    `!injectable` branch. It drops the held grant, releases whatever
+    that grant left held (`drain_releases` → `ReleaseHeld`), and then
+    denies. Refusing without dropping the grant would recreate the
+    2026-08-19 lockout, where both machines thought the other held
+    control. Dropping it without releasing could leave a key stuck.
+  - Otherwise it comes **before the outbound-state rules** (`Busy`
+    while controlling or requesting) and the secure-desktop refusal, so
+    that only one cause reports.
+- **An explicit console transfer** (`entry: None`) is **exempt**. It is
+  the only remote way onto a machine whose layout is broken, and it
+  places no cursor, so it needs no seam to return through. The console
+  transfer back works regardless of the layout (maintainer decision
+  14).
+- **The wire reason is `Busy`**, because a new variant is an enum
+  extension that a 0.5.0 peer cannot decode ([PROTOCOL.md](../PROTOCOL.md)
+  §2). This **departs from two ADRs, deliberately**:
+  - [ADR 0021](0021-input-permissions-guard-the-controlled-machine.md)
+    rejected `Busy` for a refusal that lasts, as the misleading
+    diagnostic NFR-3 exists to prevent.
+  - [ADR 0024](0024-secure-desktop-input.md) accepted `Busy` for
+    feature/213 only because that condition *passes*: the prompt
+    closes, or the machine unlocks.
 
-     The `Busy` texts that would change on acceptance are listed under
-     *Consequences*.
-   - **The WARN and the health entry are latched.** They fire once when
-     the refusal starts, per peer, and again only after the condition has
-     cleared and returned. A controller retrying at the edge does not flood
-     the log.
-   - This closes the case of a new B under a 0.5.0 A: B refuses whatever
-     A's spans say. If identity is unavailable (a secure desktop), the
-     request is handled exactly as today.
-2. **Release while controlled.** If a machine that is being controlled
-   resolves a sweep (its own displays changed under the session), and no
-   resolved local monitor abuts any of the controlling peer's drawn
-   rectangles any more, it ends the grant after a settle interval
-   (proposed 2 s). It uses the same release path feature/195 uses when the
-   controlled machine's display turns off. The controller gets its cursor
-   back, and the event is logged. A change on the *peer's* side, such as
-   one of A's monitors being unplugged, cannot trigger this, because the
-   test does not read the peer's report. A sweep that is *unavailable*
-   (lock, UAC) never triggers it either, so ADR 0024's secure-desktop
-   driving is unaffected. This partly settles the "inert-while-`Returning`"
-   residual Phase 8 left open ([ROADMAP.md](../ROADMAP.md), Phase 8) (open
-   question 4). **A console grant (`entry: None`) is never released this
-   way.** It was granted without a seam, so losing every seam changes
-   nothing about how the user gets back. Releasing it would end a console
-   session on a broken-layout machine 2 s after its next display change,
-   which is exactly the session the exemption in mechanism 1 exists to
-   allow.
-3. **Best-effort refusal on the controlling side.** `derive` gains the
-   peer's most recent `MonitorTopology` ids as an input, and it produces no
-   span whose target is a peer monitor missing from them. This is the
-   follow-up the 2026-12-01 amendment left open. Because the report can be
-   stale (above), this mechanism is **best-effort**. It saves a round trip
-   and spares the user a refusal in the common case, but the invariant does
-   not rest on it. Whether it is wanted at all is open question 10: it also
-   means nothing crosses into the peer before its first report, normally
-   within a second of `Hello`.
-4. **The user is told.** When a connected pair has a drawn layout and a
-   resolved sweep leaves either direction with no crossing (offline
-   bindings, a refused grant, a peer reporting none of its drawn screens),
-   the WARN is kept and a **health entry** is added to the state file
-   (`~/.crossover/state/topology.json`,
-   `crates/crossover-topology/src/state.rs`, `TOPOLOGY_STATE_VERSION`
-   bumped). The editor shows it as a banner, and
-   `crossover status` prints it. Each names the screens and says what to
-   do. An OS notification needs a tray or notification surface. That is
-   Phase 10 work, so it is left out here (open question 5).
+  A no-way-back refusal lasts until the layout is redrawn or the
+  monitors return, yet the controller tells its user "it is busy … Try
+  again shortly" (`describe_notice`, `apps/crossover/src/commands.rs`).
+  The maintainer accepted it until v8 (decision 9), for three reasons:
+  - The refusing machine logs the real cause and raises it as a health
+    entry, which its editor and `crossover status` show.
+  - A **controller running this build** prints the no-way-back cause in
+    place of the generic `Busy` text whenever its own health finding
+    for that peer holds. Its `unreturnable_bridges` check, or the
+    peer's report, already names the missing screens.
+  - A dedicated reason can only arrive with a protocol bump. ADR 0024
+    already defers one dedicated `DenyReason` to the next bump (v8),
+    and this one joins it (maintainer decisions 7 and 9).
+
+  The `Busy` texts that would change on acceptance are listed under
+  *Consequences*.
+- **The WARN and the health entry are latched.** They fire once when
+  the refusal starts, per peer, and again only after the condition has
+  cleared and returned. A controller retrying at the edge does not flood
+  the log.
+- This closes the case of a new B under a 0.5.0 A: B refuses whatever
+  A's spans say. If identity is unavailable (a secure desktop), the
+  request is handled exactly as today.
+
+**The user is told** (maintainer decision 5). When a connected pair has a
+drawn layout and a resolved sweep leaves either direction with no crossing
+(offline bindings, a refused grant, a way back lost while controlled, a
+peer reporting none of its drawn screens), the WARN is kept and a
+**health entry** is added to the state file
+(`~/.crossover/state/topology.json`,
+`crates/crossover-topology/src/state.rs`, `TOPOLOGY_STATE_VERSION`
+bumped). The editor shows it as a banner, and `crossover status` prints
+it. Each names the screens and says what to do. A controller on this build
+also prints the cause of a refusal (above). There is no OS notification;
+that needs a tray, which stays in Phase 10.
 
 **Where the invariant does not reach:** a controlled machine still running
-0.5.0 (only mechanism 3 on a new controller helps there), and a controlled
-machine whose identity is unavailable. In both, behaviour is today's, and
-the both-Control escape remains. An explicit console transfer is outside
-the invariant by design: it is exempt from both the refusal and the
-release, and the console transfer back does not depend on the layout.
+0.5.0, and a controlled machine whose identity is unavailable. In both,
+behaviour is today's, and the both-Control escape remains. A way back lost
+during a grant is disclosed only, as above. An explicit console transfer
+is outside the invariant by design: it is exempt from the refusal, and the
+console transfer back does not depend on the layout.
 
 ### Privacy and security
 
@@ -719,10 +745,10 @@ It would not hold for raw serials. So:
   `monitors.toml` can be pasted into a report without revealing it. It is
   not in `SecureStorage`, because anything that can read it as this user
   can also read the raw EDID from the registry. Losing it costs the
-  bindings and nothing else (see *Migration*). Where it lives is open
-  question 11.
-- **The model code is readable** (open question 8 asks whether it should
-  be), for the reasons under *Ids*.
+  bindings and nothing else (see *Migration*). Its location is maintainer
+  decision 11.
+- **The model code is readable** (maintainer decision 8), for the reasons
+  under *Ids*.
 - **The connection hint** is the readable PnP instance already on the wire
   in today's ids. In `monitors.toml` it is stored only as a digest, because
   the matcher only tests it for equality.
@@ -734,15 +760,16 @@ It would not hold for raw serials. So:
   `MAX_MONITOR_ID_BYTES`. The existing caps (`MAX_MONITORS_PER_MACHINE`
   16, `MAX_LAYOUT_MONITORS` 32) and the encode-and-decode validation in
   `crates/crossover-protocol/src/layout.rs` are unchanged.
-- **`monitors.toml`**: at most `MAX_MONITORS_PER_MACHINE` records, one per
-  id in this machine's half of the layout. The file size is checked before
+- **`monitors.toml`**: at most `MAX_MONITORS_PER_MACHINE` records, one per id
+  in this machine's half of the layout. The file size is checked before
   reading (a cap of 16 KiB), as the state file is. It parses strictly with
   `deny_unknown_fields`, and every field is bounded by name: ids by the
-  `MonitorId` rule, the model as exactly 3 uppercase letters and 4 hex
-  digits, digests as exactly 32 hex characters, rectangles by
-  `LayoutRect::check_bounds`. A file that fails to parse is set aside to
-  `monitors.toml.invalid`, logged, and treated as no bindings (see
-  *Migration*). It is never parsed again.
+  `MonitorId` rule, the model as exactly 3 uppercase letters and 4 hex digits,
+  digests as exactly 32 hex characters, rectangles by
+  `LayoutRect::check_bounds`, and a binding's superseded list (tier 7) at most
+  `MAX_SUPERSEDED_FINGERPRINTS` (4) digests, oldest dropped first. A file that
+  fails to parse is set aside to `monitors.toml.invalid`, logged, and treated
+  as no bindings (see *Migration*). It is never parsed again.
 - **`monitor.key`**: exactly 32 bytes. Any other length is refused and
   logged, and a new key is generated (equivalent to key loss).
 - **EDID input**: the registry read is capped at `MAX_EDID_BYTES` (1 KiB),
@@ -833,54 +860,41 @@ layout.** The release notes for the version that ships this ADR say so.
 
 ### Protocol and interop
 
-**No protocol version bump. The argument has to account for mechanism 3**,
-because that is where the receiver starts *using* the peer's report:
-absence from `MonitorTopology` would come to mean "derive no span into
-this screen". It is today's report, with the same bytes, but the
-controlling side gives it a meaning it did not have before. That meaning
-can only **remove** crossings, never add one. So the question is when
-removing one is wrong: when the peer *could* take the cursor back but its
-latest report does not list the monitor. From what `send_monitor_topology`
-does, that happens only when the peer's live set
-changed and no fresh report followed, because:
+**No protocol version bump.** No byte on the wire changes shape, and the
+receiver's use of the peer's messages does not change either.
+`MonitorTopology` stays informational: the controlling side does not use
+it to suppress spans (maintainer decision 10), so PROTOCOL.md §6.2's
+"never changes crossing behaviour on its own" stays true. The only
+change of meaning is in a reported id. It becomes "the layout id this
+machine resolved for the monitor" instead of "this machine's connection
+name". The receiver never interprets the peer's ids beyond equality, so
+the change cannot lose anything silently, and it needs no bump for the
+same reason the 2026-12-01 amendment needed none. PROTOCOL.md §3.1's rule
+bumps for a change of meaning only when the change would lose something
+silently. v7 was such a bump: an empty image set read as "installs
+nothing".
 
-- no monitor was nameable;
-- enumeration failed;
-- it had more than 16 monitors;
-- encoding failed;
-- or the connection is younger than the first report.
+The refusal at grant is new behaviour on the wire, but it travels as an
+existing verdict (`Denied(Busy)`) that every protocol-7 peer already
+decodes and handles. **Queued for the next bump (v8)**, together with ADR
+0024's dedicated `DenyReason` (maintainer decisions 7, 9 and 13):
 
-In every one of these cases the controlling side refuses a crossing the
-peer could have honoured. That is a false refusal. It is observable (the
-health entry), and it is never a stranding. The opposite staleness (a
-report still listing a monitor the peer no longer resolves) lets the
-crossing through, and then a peer running this build refuses it
-(mechanism 1), while a 0.5.0 peer behaves as today. No case is worse than a
-refusal, so no peer needs to be excluded at `Hello`.
-
-What a bump *would* buy is a way to say "I now report nothing". An empty
-`MonitorTopology` is malformed and fatal to a 0.5.0 peer today, so
-allowing one needs v8. That is not proposed here (open question 13).
-
-PROTOCOL.md §3.1's rule bumps for a change of meaning when the change
-would lose something silently. v7 was such a bump: an empty image set read
-as "installs nothing". Here the new meaning can only cause a visible
-refusal. The meaning of a reported id changes too, to "the layout id this
-machine resolved", and that one the receiver still never interprets beyond
-equality, exactly as the 2026-12-01 amendment's change shipped without a
-bump.
+- a dedicated "no way back" `DenyReason`;
+- a per-monitor status (offline, weak, ambiguous, duplicate) in
+  `MonitorTopology`, so the peer's editor can show it;
+- an empty or "identity unavailable" `MonitorTopology`, which is
+  malformed and fatal to a 0.5.0 peer today.
 
 Interop with 0.5.0 peers (protocol 7 both ways):
 
 - **This build on B, 0.5.0 on A.** B reports resolved ids. For an
   upgraded layout those are the layout's existing ids, so A's spans match
-  as before. B refuses a grant it has no way back from (mechanism 1), so a
-  port change on B no longer strands the user on B, whatever A does.
+  as before. B refuses a grant it has no way back from, so a port change on
+  B no longer strands the user on B, whatever A does.
 - **This build on A, 0.5.0 on B.** B reports connection ids, as now. A
-  does not cross into screens B does not report (mechanism 3, best-effort)
-  and says so. A 0.5.0 B does not enforce mechanism 1, so a stale report
-  can still let A cross into a B that cannot return. That is today's
-  behaviour, and the escape remains.
+  0.5.0 B does not refuse, so A can still cross into a B that cannot
+  return. That is today's behaviour, and the escape remains. A on this
+  build prints the no-way-back cause from its own health finding.
 - **New monitors** drawn while one side runs 0.5.0 get `<MODEL>~…` ids from
   the upgraded side. The old side treats them as opaque, as it treats every
   peer id.
@@ -896,23 +910,24 @@ not change, and the absence of a change is part of the test plan.
   The trait stays tiered as ARCHITECTURE §4 describes. A sweep result
   distinguishes *resolved* from *unavailable*.
 - **`crossover-platform-windows`**: the EDID read in the identity sweep,
-  with evidence cached per device path and flushed on a live-set change;
+  with evidence cached per device path, refreshed by the description
+  sweep, and flushed on a live-set change and on resume;
   `outputTechnology` as built-in; the DisplayConfig model ids as the
   fallback.
 - **`crossover-platform-macos`** (9.1) and the Linux backend (9.2): the
   sources above, when those backends exist.
 - **`crossover-topology::identity`** (new module, pure, no new
   dependencies): the binding model and its bounds, legacy synthesis,
-  `resolve`, and the weak, ambiguous, and duplicate marks. The editor
+  `resolve` including the tier-7 takeover, and the weak, ambiguous, and
+  duplicate marks. The editor
   depends on this crate ([ADR 0019](0019-layout-editor-toolkit.md)), so it
   takes no crypto. It works on digests that it receives.
 - **`crossover-core`**: digesting with the monitor key; the resolver
   between `DisplayInfo` and the crossing source (live connection to
-  resolved id, rebuilt after a resolved sweep or an adoption); the
-  derivation rule against unreported peer monitors; the grant refusal and
-  the controlled-side release. All of it applies to `Addressing::Drawn`
-  only. `hmac` becomes a **new direct dependency** of `crossover-core`. It
-  is already a workspace dependency, and `sha2` is already a direct one.
+  resolved id, rebuilt after a resolved sweep or an adoption); and the
+  grant refusal. All of it applies to `Addressing::Drawn` only. `hmac`
+  becomes a **new direct dependency** of `crossover-core`. It is already a
+  workspace dependency, and `sha2` is already a direct one.
 - **`apps/crossover`**: `monitors.toml` and `monitor.key` I/O, the
   rate-bound persistence, and the health entry and its WARN in
   `topology_sync.rs`. `getrandom` becomes a **new direct dependency** of
@@ -930,12 +945,13 @@ them; this ADR does not design them:
 - **Removing an offline monitor** in the editor is an ordinary layout edit.
   Its binding goes with it.
 - **Duplicates and possible duplicates** are offered for removal in one
-  action. Whether to prune them automatically is open question 6.
+  action. Pruning stays manual (maintainer decision 6).
 - **Weak and ambiguous pairs** are marked, and the editor offers a swap
   (an exchange of rectangles, which is a layout edit).
-- **A replaced monitor** (same model, new serial, an old binding offline):
-  the editor can offer "put it where the old one was". That is an edit the
-  user makes, not a guess the matcher makes.
+- **A replaced monitor** takes the old place automatically under tier 7,
+  and the editor shows the informational health entry. Where tier 7 does
+  not apply (the model is not unique), the old binding is offline and the
+  new monitor is a new screen to draw.
 - **The notice when there is no way back** is the health entry above,
   shown by the editor and `crossover status`. A tray or OS notification
   waits for Phase 10's tray.
@@ -981,18 +997,29 @@ ROADMAP.md *Sequencing decisions*, as ADR 0024's was.
   keeps the layout still. Rejected.
 - **Bindings in `config.toml`.** A downgraded binary would refuse the
   config (`deny_unknown_fields`), the change would need config schema 3,
-  and adoption replaces `[layout]` wholesale on every write. Kept as open
-  question 1, not chosen.
+  and adoption replaces `[layout]` wholesale on every write. Rejected
+  (maintainer decision 1).
 - **Leaving ambiguous twins unbound** until the user decides. That is
   safe for placement, but it can delete the bridge to the peer and strand
   the user. Rejected in favour of a flagged provisional binding.
 - **Duplicates that block matching.** That would protect against ghosts,
   but it would break a desk with the same model at two sites, and a desk
   with a serial-less twin unplugged. Rejected: duplicates are advisory.
-- **The controlling side as the enforcer** (mechanism 3 alone). Its view
-  of the peer is a report that can be stale and cannot be withdrawn
-  without a protocol change. Rejected as the enforcer, kept as
-  best-effort.
+- **The controlling side suppressing spans** into peer monitors the
+  peer's report lacks, as enforcer or as a best-effort extra. Its view of
+  the peer is a report that can be stale and cannot be withdrawn without a
+  protocol change. It would refuse crossings for about a second after
+  connecting, and it would make `MonitorTopology` steer crossing for the
+  first time. Rejected (maintainer decision 10).
+- **Releasing control when the way back disappears mid-grant** (after a
+  settle interval). That would take control away from a user who is
+  actively working, on evidence that may be transient. Rejected
+  (maintainer decision 4): the loss is disclosed, and the both-Control
+  escape or the hand-back key returns the user.
+- **A replacement monitor as a new screen**, with the editor offering the
+  old place. Safer in principle, but it would make every monitor swap a
+  redraw. Rejected (maintainer decision 2) in favour of tier 7, which is
+  limited to a model that is unique on the machine.
 - **Matching by position: the OS arrangement or the drawn layout.** It is
   positional, the class of defect ADR 0018 exists to avoid. It is used
   only as the last tier, between candidates no evidence separates, and it
@@ -1007,8 +1034,7 @@ ROADMAP.md *Sequencing decisions*, as ADR 0024's was.
 - **A synthetic return edge** on the controlled side when it has no span
   back (cross back at the desktop edge facing the peer). It would invent a
   crossing the user never drew, which ADR 0018 forbids. Refusing the grant
-  and releasing control reach the same safety without inventing anything.
-  Rejected.
+  reaches the same safety at entry without inventing anything. Rejected.
 
 ## Consequences
 
@@ -1016,15 +1042,17 @@ ROADMAP.md *Sequencing decisions*, as ADR 0024's was.
   with a usable serial, and for every monitor whose model is unique on its
   machine. That covers most desks, including B's. The incident would have
   needed no redraw and no user action.
-- **Stranding by identity is closed where the controlled machine runs this
-  build and has resolved its screens.** It refuses a grant it cannot
-  return from, and it gives back one it has lost the way back from. Both
-  are observable. Elsewhere (a 0.5.0 controlled side, a secure desktop)
-  behaviour is today's, and the both-Control escape remains.
-- **A behaviour change on the controlling side** (mechanism 3, if kept): a
-  peer screen drawn in the layout but not reported by the peer no longer
-  takes a crossing. That includes the second or so after connecting,
-  before the first report, and the stale-report cases above.
+- **Stranding at entry is closed where the controlled machine runs this
+  build and has resolved its screens.** It refuses a seam crossing it
+  cannot return from, observably. A way back lost during a grant is
+  disclosed, not enforced. Elsewhere (a 0.5.0 controlled side, a secure
+  desktop) behaviour is today's. The both-Control escape remains
+  everywhere.
+- **The controlling side's behaviour does not change.** It crosses by the
+  layout as today, and `MonitorTopology` stays informational.
+- **A replaced monitor keeps its place** when its model is unique on the
+  machine. The cost is a takeover the matcher makes on the user's behalf,
+  logged and shown as an informational health entry.
 - **Serial-less twins remain a limit of physics, not of software.** No OS
   can tell two identical monitors apart if they exchange ports. Crossover
   now discloses the exposure (the weak mark) instead of hiding it, and a
@@ -1041,12 +1069,8 @@ ROADMAP.md *Sequencing decisions*, as ADR 0024's was.
 - **Docs that change on acceptance**:
   - [ADR 0018](0018-drawn-display-topology.md)'s status gains "identity
     superseded by 0027".
-  - [PROTOCOL.md](../PROTOCOL.md) §6.2: the id bullet, and the first
-    bullet's "never changes crossing behaviour on its own", which mechanism
-    3 would make untrue. Also §8's "Max monitor id" row, which describes
-    the id as a connection name.
-  - The matching doc comment on `MonitorTopology` in
-    `crates/crossover-protocol/src/layout.rs`, which says the same.
+  - [PROTOCOL.md](../PROTOCOL.md) §6.2's id bullet, and §8's "Max monitor
+    id" row, which describes the id as a connection name.
   - The `Busy` texts the refusal reuses: PROTOCOL.md §6.1's `Busy` bullet,
     the doc comment on `DenyReason::Busy` in
     `crates/crossover-protocol/src/control.rs`, and `describe_notice` in
@@ -1054,9 +1078,9 @@ ROADMAP.md *Sequencing decisions*, as ADR 0024's was.
     which gains the no-way-back cause.
   - [ADR 0021](0021-input-permissions-guard-the-controlled-machine.md) and
     [ADR 0024](0024-secure-desktop-input.md) each gain a **dated amendment**
-    recording that 0027 reuses `Busy` for a lasting refusal (see mechanism
-    1). They are Accepted and so immutable; dated amendments are how 0018
-    and 0024 have been changed before.
+    recording that 0027 reuses `Busy` for a lasting refusal (see *The
+    refusal at grant*). They are Accepted and so immutable; dated
+    amendments are how 0018 and 0024 have been changed before.
   - [ARCHITECTURE.md](../ARCHITECTURE.md) §4's `monitor_layout()` bullet.
   - [SECURITY.md](../SECURITY.md) T23 and the new T28.
   - [SOAK.md](../SOAK.md)'s identity check.
@@ -1081,8 +1105,19 @@ Pure and cross-platform first, on every CI OS:
     marked ambiguous. Tier 6 never pairs contradicting fingerprints, and it
     orders bindings with no last-seen rectangle last.
   - **`HASH:` bindings** match at tier 4 with an unknown model.
-  - **A replacement** (same model, new serial) gets a new id, and the old
-    binding goes offline.
+  - **Tier 7, replacement:** a monitor whose model is unique on the
+    machine, with a contradicting fingerprint, takes over the offline
+    binding. The binding's fingerprint changes, the old one goes to the
+    superseded list, and an informational health entry is raised. The INFO
+    log carries no serial.
+    - The old monitor coming back alone stays unbound under its own
+      derived id. A laptop moving between two single-monitor desks of the
+      same model does not flip the place back and forth.
+    - Tier 7 never fires when the model is not unique: two live monitors
+      of the model, or two bindings, including B's ghost-plus-redrawn
+      pair.
+    - A fingerprint-less binding never takes part.
+    - The superseded list is capped at 4.
   - **Legacy synthesis** for each id form.
   - **Key loss** (and `monitors.toml` loss) recovers by model.
   - **Derived-id collision:** both twins fall back to connection ids, and
@@ -1119,16 +1154,13 @@ Pure and cross-platform first, on every CI OS:
   - The fingerprint and the derived id of a monitor do not change when
     other, distinct monitors are added or removed.
 - **Derivation and control** (`crossover-core`):
-  - With mechanism 3, no span is derived into an unreported peer monitor.
-  - A peer report naming a monitor makes the matching span appear in both
-    machines' maps (two `derive` calls over one layout).
+  - `derive` does not consult the peer's `MonitorTopology`: the
+    controlling side's spans are unchanged from today.
   - A grant request with a resolved, spanless map is denied, and one with
     an unavailable sweep is not.
   - **A grant is accepted before the peer's first `MonitorTopology`**
     arrives. The span-back test reads only local resolution and the drawn
     layout, never the peer's report.
-  - Unplugging one of the *controller's* monitors does not release a
-    grant.
   - The refusal comes after `NotPermitted` and `AlreadyControlled` in rule
     order.
   - **A repeated request from the grant holder** drops the grant,
@@ -1139,12 +1171,13 @@ Pure and cross-platform first, on every CI OS:
     requests.
   - A controller on this build shows the no-way-back cause instead of the
     generic `Busy` text while its health finding holds.
-  - **A sweep failure while controlled neither releases the grant nor
-    raises a health entry, and it writes no binding.**
-  - The controlled-side release fires after the settle interval on a
-    resolved sweep, and not before.
-  - Implicit (`--left` / `--right`) layouts are untouched by every
-    mechanism.
+  - **A way back lost while controlled keeps control.** A resolved sweep
+    that leaves no span back raises the health entry and the WARN, and it
+    ends no grant.
+  - **A sweep failure while controlled** raises no health entry and
+    writes no binding.
+  - Implicit (`--left` / `--right`) layouts are untouched by the refusal
+    and by every mark.
 - **EDID identity parser**:
   - Fixtures built from real EDID bytes: B's U2720Q and U3225QE exported
     from the registry, **with the serial bytes replaced and the checksum
@@ -1173,8 +1206,14 @@ Pure and cross-platform first, on every CI OS:
     monitors' cables on the dock. Close and open the lid, reboot, and
     undock and re-dock. After each, no redraw is needed and every crossing
     works both ways.
-  - Lock B and raise a UAC prompt while A drives it. Control is not
-    released, and no banner appears.
+  - Lock B and raise a UAC prompt while A drives it. ADR 0024's driving
+    still works, and no banner appears.
+  - Move the dock to the other port while A drives B. Control stays on B.
+    B's editor and `crossover status` show the lost way back, and the
+    both-Control escape returns the user.
+  - Replace one external monitor with another of the same model (or
+    simulate it with a second unit) and confirm it takes the old place and
+    the informational entry shows.
   - Upgrade B with its current five-entry half and confirm the ghosts are
     flagged. Run the upgrade once while undocked.
   - With B upgraded and A not, break B's identity (port move with a
@@ -1191,79 +1230,53 @@ Pure and cross-platform first, on every CI OS:
   - On the lab Mac, check whether `CGDisplayCreateUUIDFromDisplayID`
     follows the port.
 
-## Open questions for the maintainer
+## Maintainer decisions (2026-12-23)
 
-1. **Where do bindings live?** Proposed: a separate worker-owned
-   `~/.crossover/monitors.toml`, so `config.toml`'s schema and writers are
-   untouched and a downgrade does not break the config. The alternative is
-   a `[display]` section in `config.toml` at schema 3.
-2. **A replacement monitor** (same model, different serial): proposed, it
-   is a new screen and the editor offers to put it in the old one's place.
-   Should the matcher take the old place automatically when the old
-   monitor is offline and the model is unique?
-3. **Ambiguous twins**: proposed, bind provisionally in OS arrangement
-   order, mark them, and clear the mark when a layout saved from this
-   machine's editor is in force. That rule would **not** have fired in the
-   incident, because the redraw was saved from A's editor. Is a local save
-   an adequate confirmation? Should a save from the peer's editor count
-   too, which needs question 7? Or should the editor ask explicitly?
-4. **The controlled side releases control** when a resolved sweep leaves
-   it no way back, after a settle interval of 2 s (proposed). Is the
-   release wanted, and is 2 s right? It partly reopens Phase 8's
-   "inert-while-`Returning`" residual, which was parked until a user
-   reported being unable to reclaim. This incident is that report, though
-   from a different cause.
-5. **The notice surface**: proposed now, a state-file health entry shown
-   by the editor and by `crossover status`, plus the existing WARN. Should
-   an OS notification be pulled forward from Phase 10 for this one case?
-   That would be a recorded deviation.
-6. **Pruning offline monitors**: proposed, removal is manual, with
-   duplicates offered in one action. Should certain duplicates (same
-   strong fingerprint) be pruned automatically, or offline monitors after
-   some number of days?
-7. **The peer's editor** cannot see that a monitor on the other machine is
-   weak, ambiguous, or a duplicate; it can only see that it is offline.
-   Carrying a per-monitor status in `MonitorTopology` would be a new
-   `Option` byte on every report, and so protocol v8. The incident's redraw
-   happened in the peer's editor, which raises the priority of this
-   question. Wanted now, later, or never?
-8. **The readable model prefix** in derived ids (`DEL41B7~…`): it names a
-   product rather than a unit, and it makes recovery by model possible. Is
-   it acceptable, or should ids be fully opaque, giving up recovery after
-   key loss?
-9. **The refusal's wire reason**: proposed, an existing `DenyReason`
-   (`Busy`), with the real reason logged and shown on the refusing machine,
-   and printed by a controller on this build when its own health finding
-   holds. This departs from ADR 0021, which rejected `Busy` for a lasting
-   refusal, and stretches ADR 0024's acceptance of it for a passing one. Is
-   that acceptable? ADR 0024 already queues a dedicated `DenyReason` for
-   the next bump (v8). Should a "no way back" reason join it?
-10. **Is mechanism 3 wanted at all?** That is the controlling side
-    refusing to derive spans into peer screens the peer does not report.
-    ADR 0018 left it open. It is best-effort, because the report can be
-    stale. It refuses crossings during the second or so before the peer's
-    first report, and it makes `MonitorTopology` affect crossing for the
-    first time. The invariant holds without it on a controlled side
-    running this build.
-11. **Where does the monitor key live?** Proposed: `~/.crossover/monitor.key`,
-    `0600` on Unix, with the profile's inherited ACL on Windows. The
-    alternatives are `SecureStorage` (DPAPI or the Keychain), which this
-    ADR judges unnecessary for a pepper, or an explicit ACL on Windows.
-12. **May a fingerprint-less possible duplicate ever block a match?**
-    Proposed: never, the mark is advisory only. Blocking would end ghost
-    resurrection for serial-less and EDID-less monitors, at the cost of
-    breaking legitimate desks.
-13. **What does "no report" mean?** A peer cannot today say "I now report
-    no monitors": an empty `MonitorTopology` is malformed and fatal to
-    0.5.0, and the sender stays silent instead, so its last report stands.
-    Should a later protocol (v8) allow an empty report, or an explicit
-    "identity unavailable" state, so the controlling side's view can
-    follow?
-14. **Is an explicit console transfer exempt from the refusal and the
-    release?** Recommended and proposed: yes, from both. A console transfer
-    (`entry: None`) places no cursor and needs no seam to return through,
-    and it is the only remote way onto a machine whose layout is broken,
-    for example to open its editor. Exempting it from the refusal alone
-    would not be enough: mechanism 2 would end it 2 s after the machine's
-    next resolved display change. The alternative refuses and releases it
-    too, for one uniform rule.
+The maintainer answered every open question of the draft on 2026-12-23.
+The Decision above already reflects each answer. The ADR stays
+**Proposed** until a final review.
+
+1. **Where bindings live:** a separate worker-owned
+   `~/.crossover/monitors.toml`, as proposed. `config.toml`, its schema,
+   and its writers are untouched.
+2. **A replacement monitor takes the old place automatically**, not
+   through an editor offer. Built as tier 7. It applies only when the
+   model is unique on the machine and the old binding's fingerprint
+   contradicts the new monitor's. It is logged at INFO without serials,
+   and raised as an informational health entry. The old monitor, if it
+   comes back, counts as new (the superseded list).
+3. **Ambiguous twins:** a layout save from **either** machine's editor
+   clears the mark. A save from the peer's editor counts even though,
+   until v8, that editor cannot show the mark.
+4. **No release while controlled.** The draft's mechanism 2 (giving
+   control back 2 s after the way back disappears) is dropped. Control
+   stays put. The WARN and the health entry disclose the loss, and the
+   both-Control escape or the hand-back key returns the user. The
+   invariant is stated at grant time only. Phase 8's
+   "inert-while-`Returning`" residual stays parked.
+5. **Notice surface:** as proposed. The state-file health entry is shown
+   by the editor and `crossover status`, the WARN stays, and a controller
+   on this build prints the refusal's cause. No OS notification; that
+   stays in Phase 10.
+6. **Pruning:** manual, with duplicates removed in one action, as
+   proposed.
+7. **A per-monitor status in `MonitorTopology`** is queued for the next
+   protocol bump (v8). It joins ADR 0024's dedicated `DenyReason`, the "no
+   way back" reason (9), and the empty or "identity unavailable" report
+   (13). It is not done now.
+8. **The readable model prefix** in derived ids (`DEL41B7~…`) is kept, as
+   proposed.
+9. **`Busy` on the wire** for the refusal, for now, as proposed. A
+   dedicated reason joins the v8 queue.
+10. **No controlling-side span suppression.** The draft's mechanism 3 is
+    dropped. `MonitorTopology` stays informational, as today, so PROTOCOL.md
+    §6.2's "never changes crossing behaviour on its own" stays true. The
+    controlled-side refusal at grant stays.
+11. **The monitor key** lives in `~/.crossover/monitor.key`, as proposed.
+12. **A possible duplicate never blocks a match.** It is advisory, as
+    proposed.
+13. **"No report"** (an empty or "identity unavailable"
+    `MonitorTopology`) is queued for v8, with 7.
+14. **Console transfers** (`entry: None`) are exempt from the refusal, as
+    proposed. With no release any more, there is nothing else to exempt
+    them from.
