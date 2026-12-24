@@ -48,11 +48,15 @@ every screen by that id. After the port change:
   is no edge back"), from `crossover_topology::unreturnable_bridges`
   (`crates/crossover-topology/src/health.rs`).
 - **Redrawing left ghosts.** The user redrew the layout in `crossover
-  layout`. The editor (`apps/crossover-layout/src/model.rs`) keeps a saved
-  monitor its machine does not currently report, so the old two ids stayed
-  in the layout as extra screens. That is what looked "wacky". Plugging the
-  dock back into the old port would bring them back to life at their old
-  places, beside the new entries for the same two physical monitors.
+  layout`, saving it from **A's** editor (the layout's `origin` is A). The
+  editor (`apps/crossover-layout/src/model.rs`) keeps a saved monitor its
+  machine does not currently report, so the old two ids stayed in the
+  layout as extra screens. That is what looked "wacky". B's half of the
+  layout (A's config, revision 3) now holds **five** entries: the laptop
+  panel (`SDC4196`, offline), the two ghosts, and the two redrawn
+  monitors. Plugging the dock back into the old port would bring the
+  ghosts back to life at their old places, beside the new entries for the
+  same two physical monitors.
 
 The user's question was: *is there no way to know which monitor is where
 despite cable locations? This seems like it should be obvious.*
@@ -140,11 +144,38 @@ and keeps naming that monitor when the monitor moves to another port, dock,
 or cable. Each machine keeps a **private binding** from every id in its own
 half of the layout to the evidence that recognises the monitor. A pure
 matcher turns live evidence into ids by a fixed order of precedence. Where
-the evidence cannot tell two monitors apart, the result is marked
-**ambiguous** and the user is told. It never silently picks one answer in a
-way that strands the user. Every outcome keeps one invariant, stated below:
-**while a peer is reachable, every way into it has a way back, or there is
-no way in and the user has been told why.**
+the evidence cannot tell monitors apart, the result is marked **weak** or
+**ambiguous** and the user is shown that. A silent swap of identical
+monitors without serials is **disclosed, not detected**: no software can
+detect it. The **controlled machine** enforces one invariant (stated below)
+so that a crossing never leaves the user on a machine that knows it has no
+way back.
+
+Everything in this ADR that acts on identity applies only to a **drawn**
+layout (`Addressing::Drawn` in `crates/crossover-core/src/crossing.rs`). An
+implicit `--left` / `--right` layout is built from scaffold ids that name
+no monitor (`Addressing::Implicit`), and it is untouched.
+
+### Resolved versus unavailable
+
+Every identity sweep has one of two outcomes, and the difference matters
+throughout:
+
+- **Resolved**: the platform answered for every live monitor. Each one
+  either has an `EdidIdentity` or definitely has none.
+- **Unavailable**: the platform could not answer. On Windows that happens
+  on the lock screen and on UAC's secure desktop, where `QueryDisplayConfig`
+  is denied and `monitor_layout()` already answers every id `None`
+  (`crates/crossover-platform-windows/src/display.rs`, `monitor_layout`).
+  [ADR 0024](0024-secure-desktop-input.md) drives exactly those screens.
+
+When identity is unavailable, monitors have no id, so crossing behaves as
+it does today: placement degrades and geometry is untouched. **Nothing else
+acts.** Only a *resolved* sweep may trigger the controlled-side refusal or
+release below, change the offline, weak, ambiguous, or duplicate marks,
+raise or clear a health entry, or write a binding. A secure desktop
+therefore never ends a grant, never raises a banner, and never rewrites
+`monitors.toml`.
 
 ### Identity evidence: what each platform reports
 
@@ -155,30 +186,40 @@ Each backend reports **facts**. It applies no policy. Per live monitor:
   unchanged. It names the path to the monitor and is now only a hint.
 - **`edid`**: an `EdidIdentity` when the platform can read one. Its fields
   are the manufacturer (the three-letter PnP id), the product code, the
-  32-bit serial, the descriptor serial string (descriptor tag `0xFF`,
-  at most 13 bytes), the week and year of manufacture, and whether the
-  panel is **built in**.
+  32-bit serial, the descriptor serial string (descriptor tag `0xFF`, at
+  most 13 bytes), the week and year of manufacture, and whether the panel
+  is **built in**.
 - The rectangle, as today. The matcher uses it only as the OS's own
   arrangement order (below).
 
-`connection` and `edid` are read **in the same sweep**. They describe the
-same target at the same moment, so a hint and an identity from different
-moments can never be paired. Both ride `monitor_layout()` and are cached by
-the backend's existing identity cache. A live-set change invalidates both
-together. Until the next sweep, the affected monitors have no evidence and
-therefore no id. That is the existing "unknown, never stale" rule.
+`connection` and `edid` are read **in the same sweep**, so a hint and an
+identity from different moments can never be paired. Both ride
+`monitor_layout()`. A live-set change invalidates both together, and until
+the next sweep the affected monitors have no id. That is the existing
+"unknown, never stale" rule.
 
 **Windows** (`crossover-platform-windows`):
 
 - **Primary: the EDID bytes in the registry**, under
   `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\<model>\<instance>\Device Parameters\EDID`.
   The backend reaches that key from the target's `monitorDevicePath`
-  through SetupAPI (`SetupDiOpenDeviceInterfaceW` → `SetupDiOpenDevRegKey`).
-  `display.rs` already does this to read the panel's physical size
-  (`panel_size_of`), so identity adds a second parse of bytes the backend
-  already fetches, not a new route. Moving the read into the identity sweep
-  costs one registry read per monitor on a live-set change only. Measured
-  at 0.31–0.52 ms for the size read.
+  through SetupAPI (`SetupDiOpenDeviceInterfaceW` → `SetupDiOpenDevRegKey`),
+  the route `panel_size_of` in `display.rs` already uses for physical size.
+  The read keeps the existing cap, `MAX_EDID_BYTES` (1 KiB, enough for a
+  base block and its extensions). Only the 128-byte base block is parsed.
+- **Cost, and where it runs.** Today the EDID read happens only on the
+  ~1 s description cadence. It is kept off the edge poll on purpose
+  (`display.rs`, `panel_size_of`: "Not on any hot path"). But the identity
+  sweep that `monitor_layout()` runs is on the edge-poll thread. It runs on
+  every live-set change and again every `IDENTITY_MAX_AGE` (2 s,
+  `monitor_identity.rs`). So **EDID evidence is cached per device path**.
+  The SetupAPI walk and registry read happen only for a device path the
+  cache does not hold. A live-set change flushes the cache, because after
+  a port change a path can name a different monitor (twins exchange
+  `UID`s). The 2 s refresh reuses cached evidence. The per-monitor cost of
+  the read has not been measured on its own. The existing 0.31–0.52 ms
+  figure is for the whole description sweep, EDID read included. Measuring
+  the read alone is part of the hardware plan.
 - **Fallback: `DISPLAYCONFIG_TARGET_DEVICE_NAME`'s `edidManufactureId` and
   `edidProductCodeId`**, when `flags.edidIdsValid` is set and the registry
   bytes cannot be read. This gives the model only, with no serial.
@@ -216,14 +257,15 @@ is a cross-check. Nothing here commits ADR 0025 to more than that.
 three backends read them. The pure parser in
 `crates/crossover-platform-windows/src/edid.rs` (today it reads physical
 size only) moves to `crossover-platform` and gains the identity fields.
-It remains total: bytes in, `Option` out, no panic, no allocation. Only the
-128-byte base block is read. A block with a bad header or checksum yields
-no identity, exactly as it yields no size today. DisplayID extension blocks
-are ignored.
+It remains total: bytes in, `Option` out, no panic, no allocation. A block
+with a bad header or checksum yields no identity, exactly as it yields no
+size today. DisplayID extension blocks are ignored.
 
 ### The EDID identity and its pitfalls
 
-The matcher builds two keys from an `EdidIdentity`:
+The matcher builds two keys from an `EdidIdentity`. **Both are pure
+functions of that monitor's EDID.** Neither depends on which other
+monitors are live.
 
 - **Model**: manufacturer, product code, and the built-in flag. A built-in
   panel and an external monitor of the same make never share a model.
@@ -231,30 +273,42 @@ The matcher builds two keys from an `EdidIdentity`:
   year. A fingerprint is **strong** when it includes a usable serial.
   Otherwise it is **weak**.
 
-A serial is usable only if it survives these rules, which come from
-pitfalls seen in practice:
+"Usable" is decided by **static filters only**, from pitfalls seen in
+practice:
 
 - **Placeholder 32-bit serials do not count**: `0`, `0x01010101`, and
   `0xFFFFFFFF`.
 - **An empty descriptor serial does not count**, nor one that is all
   spaces, all one repeated character, or a run of the digits in order
   (`0123456789…`).
-- **A serial is evidence only if it is unique among this machine's live
-  monitors.** Two live monitors with the same fingerprint (same model, and
-  a serial that is identical or missing) form an **indistinguishable
-  group**. Cheap panels that ship one serial for every unit fall here, and
-  so do two identical monitors with no serial.
+- **A manufacturer id with a letter outside A–Z** (a 5-bit value of 0, or
+  27–31) makes the whole block yield **no EDID identity**, as if it were
+  unreadable.
+
+The rest is handled by the matcher's uniqueness rule, not by the
+fingerprint:
+
+- **Shared serials.** Two monitors can carry equal fingerprints: cheap
+  panels that ship one serial for every unit, or two identical monitors
+  with no serial. Equal fingerprints then fail each tier's uniqueness test,
+  and the pair falls through to the connection or to the ordered tier.
 - **KVM switches and adapters that rewrite the EDID** usually present a
   constant, emulated EDID. Behind one, every monitor looks like the same
-  monitor. That forms an indistinguishable group, and the rules below
-  handle it without special cases. A KVM that replays the EDID of a monitor
-  it saw earlier can make a monitor look like another one. Nothing in
-  software can detect that, and this design is no worse than today's,
-  because in that case the connection hint is what decides.
+  monitor, so all of them have equal fingerprints and the case above
+  applies. A KVM that replays the EDID of a monitor it saw earlier can make
+  a monitor look like another one. Nothing in software can detect that, and
+  this design is no worse than today's, because in that case the connection
+  hint is what decides.
+- **One product code per input.** Many monitors, Dell's among them,
+  report a different product code on each input (DisplayPort, USB-C,
+  HDMI). Switching a monitor's input then changes its model. The matcher
+  sees a different monitor: the old binding goes offline and a new screen
+  appears. That outcome is unknown and observable, never a mis-match.
+  (Unverified on B's monitors; see the hardware plan.)
 - **Laptop panels** often carry serial 0 and sometimes no descriptor
   serial. They are still recognised reliably, because a machine has one
   built-in panel and the built-in flag sets it apart. With the lid closed
-  it is absent, which is an ordinary offline monitor.
+  the panel is absent, which is an ordinary offline monitor.
 
 ### Ids, bindings, and the key
 
@@ -267,18 +321,33 @@ pitfalls seen in practice:
   for a legacy connection id (`DEL41B7#4&DA1E7F2&0&UID20549`, `HASH:…`) as
   well as a new one. Recognising a monitor never rewrites its id, so
   rebinding never produces a new layout revision, a `LayoutSync`, or a
-  write to the peer.
+  write to the peer. One consequence: after a rebind, a legacy id's text
+  may no longer describe the monitor's connection. It is a name, not a
+  description.
 - **A monitor that no layout names yet** is reported under a **derived
   id** of the form `<MODEL>~<32 hex>`. `MODEL` is the PnP manufacturer and
   the four hex digits of the product code, for example `DEL41B7`. The hex
-  part is 128 bits of HMAC-SHA-256, keyed by this installation's monitor
-  key, over the fingerprint. If the fingerprint is not unique among live
-  monitors, the connection hint is added to the HMAC input. The id is 40
-  bytes. It contains `~` and never `#` or a `HASH:` prefix, so it cannot
-  collide with either connection-id form. It stays the same from sweep to
-  sweep without being stored, so the editor sees a stable id before the
-  user has drawn anything. A monitor with no readable EDID keeps reporting
-  its connection id, exactly as today.
+  part is 128 bits of HMAC-SHA-256 over the fingerprint, keyed by this
+  installation's monitor key. The id is 40 bytes. It contains `~` and never
+  `#` or a `HASH:` prefix, so it cannot collide with either connection-id
+  form. A monitor with no readable EDID keeps reporting its connection id,
+  exactly as today.
+- **When a derived id can change.** A bound id never changes. An unbound
+  monitor's derived id is a pure function of its EDID and the key, so it
+  changes only if the key changes or the monitor reports a different EDID
+  (for example, another input, above).
+- **When two live monitors would share a derived id** (equal
+  fingerprints), **both** fall back to their connection ids for as long as
+  the collision lasts. Connection ids are distinct, so the editor still
+  sees two screens it can draw. When one twin is unplugged, the other
+  returns to its derived id. That is the one case where an unbound id
+  depends on what else is live, and it is confined to monitors no layout
+  names yet. As a backstop, if two live monitors ever end up with the same
+  id anyway, the existing rules apply unchanged: `usable_identities`
+  (`crossing.rs`) blanks every claimant, so `derive` drops both, and
+  `MonitorTopology::validate` refuses a repeated id
+  (`crates/crossover-protocol/src/layout.rs`). The resolver must therefore
+  never emit a duplicate, and a property test pins that.
 - **The model stays readable in the id on purpose.** It names a product,
   not a unit, and the peer already sees the same product through the label
   (`DELL U2720Q`). It also lets the matcher recover a desk by model alone
@@ -286,20 +355,29 @@ pitfalls seen in practice:
 - **Bindings** live in a new worker-owned file,
   `~/.crossover/monitors.toml`. It has its own `version` and holds one
   record per id in **this machine's half** of the layout: the id, the
-  model, the fingerprint digest and whether it is strong, the connection
-  digest, the OS rectangle where the monitor was last seen, and an
-  `unconfirmed` mark (below). The digests are keyed HMACs. The file holds
-  no raw serial (see *Privacy*). It also holds the **monitor key**: 32
-  random bytes from `getrandom`, generated on first use. The key protects
-  privacy. It is not a credential (see *Privacy*).
-- **A binding is written when the monitor is resolved while a layout
-  naming its id is in force.** It is updated whenever a later resolution
-  changes its connection or its last-seen rectangle. It is removed when the
-  id leaves the layout. Writes happen only when the content changes, and
-  they share topology sync's `LAYOUT_PERSIST_INTERVAL` (5 s) rate bound,
-  because a layout adopted from the peer can trigger one. The file goes
-  through the same atomic writer as the config
-  (`crates/crossover-topology/src/atomic_write.rs`).
+  model (if known), the fingerprint digest and whether it is strong (if
+  known), the connection digest (if known), the OS rectangle where the
+  monitor was last seen (if ever seen), and an `unconfirmed` mark (below).
+  The digests are keyed HMACs. The file holds no raw serial (see
+  *Privacy*) and no key.
+- **The monitor key** lives in its own file, `~/.crossover/monitor.key`:
+  32 random bytes from `getrandom`, generated on first use. On Unix it is
+  created `0600` with `O_CREAT | O_EXCL`. That is necessary because the
+  shared atomic writer (`crates/crossover-topology/src/atomic_write.rs`)
+  sets no mode, so a file it creates is `0644`. On Windows the file relies
+  on the ACL it inherits from the user's profile directory (the user,
+  SYSTEM, and Administrators), which is the same assumption the config file
+  already makes. The key protects privacy. It is not a credential (see
+  *Privacy*).
+- **When a binding is written.** A binding is written when the monitor is
+  resolved while a layout naming its id is in force. It is updated when a
+  later resolution changes its connection or its last-seen rectangle. It is
+  removed when the id leaves the layout. At upgrade, synthesized bindings
+  are written for every id, whether or not its monitor is present (see
+  *Migration*). Writes happen only after a resolved sweep and only when the
+  content changes. They share topology sync's `LAYOUT_PERSIST_INTERVAL`
+  (5 s) rate bound, because a layout adopted from the peer can trigger one,
+  and they go through the atomic writer.
 - **This file, not `config.toml`.** `RunConfig`
   (`apps/crossover/src/config.rs`) uses `deny_unknown_fields`, so a new
   section would make a 0.5.0 binary refuse the whole config after a
@@ -314,9 +392,14 @@ pitfalls seen in practice:
 The pure function `crossover_topology::identity::resolve` takes this
 machine's bindings and its live evidence, both already digested. It returns
 an id for every live monitor, with how the id was decided, plus every
-binding that stayed offline. It runs on a live-set change, once per
-geometry change like `derive`, never per poll. At the caps (16 monitors
-per machine) it is trivially cheap.
+binding that stayed offline. It runs after every resolved sweep that
+changes the live set, and whenever a layout is adopted or loaded (the set
+of bindings changes then), never per poll. At the caps (16 monitors per
+machine) it is trivially cheap.
+
+Two fingerprints **contradict** when both are known and they differ. Two
+models contradict when both are known and they differ. Contradicting
+fingerprints never match at any tier.
 
 Tiers are applied in order. Each tier considers only monitors and bindings
 still unmatched on both sides. **A tier accepts a pair only if it is unique
@@ -330,45 +413,69 @@ else falls through to the next tier.
    differs or is unknown. This is the incident's case with serials: the
    monitor moved, and the binding's connection and rectangle are updated.
 3. **Weak identity.** Weak fingerprints equal (model, week, and year; no
-   usable serial), unique on both sides.
-4. **Connection.** Connection hints equal, and the models are equal or
-   both unknown. This is today's rule, kept as a fallback. A pair accepted
-   here inside an indistinguishable group is marked **weak**: the user is
-   shown that these monitors cannot be told apart if they swap ports. The
-   incident shows that they can swap without notice.
-5. **Model.** Models equal and unique on both sides, where **at least one
-   side has no fingerprint**: a legacy binding, a binding recovered after
-   key loss, or a live monitor whose EDID gave only the model. This is the
-   tier that would have fixed the incident with no new data from the
-   hardware: one live `DEL436E`, one unmatched binding of model `DEL436E`.
-6. **Ordered (ambiguous).** In each model group, the monitors left
-   unmatched on both sides are those no evidence can separate: twins that
-   are indistinguishable and that both moved. They are paired in the OS's
-   own arrangement order. Live monitors are sorted by their current OS
-   rectangle (left, then top). Bindings are sorted by their last-seen
-   rectangle (left, then top, then id). The two lists are paired by index.
-   Every such pair is marked **ambiguous**. Any extra bindings stay
-   offline.
+   usable serial).
+4. **Connection.** Connection hints equal, and the models do not
+   contradict (equal, or either unknown). This is today's rule, kept as a
+   fallback. "Either unknown" keeps `HASH:` bindings matching, since they
+   carry no model.
+5. **Model.** Models equal, where **at least one side has no
+   fingerprint**: a legacy binding, a binding recovered after key loss, or
+   a live monitor whose EDID gave only the model. With equal models and
+   fingerprints on both sides, the fingerprints are either equal (already
+   tried) or contradicting. This tier would have fixed the incident with
+   no new data from the hardware: one live `DEL436E`, one unmatched binding
+   of model `DEL436E`.
+6. **Ordered (ambiguous).** In each model group, what is left unmatched on
+   both sides is what no evidence can separate: twins with equal
+   fingerprints that both moved, or legacy twin bindings. Live monitors are
+   sorted by their current OS rectangle (left, then top). Bindings are
+   sorted by their last-seen rectangle (left, then top). Bindings with no
+   last-seen rectangle, which synthesized and recovered bindings start
+   without, sort after those with one. Ties are broken by id. Each live
+   monitor in order takes the first remaining binding whose fingerprint
+   does not contradict its own. Every such pair is marked **ambiguous**.
+   Any bindings left over stay offline.
 
 Then:
 
-- **A fingerprint that contradicts is a different monitor.** Two strong
-  fingerprints that differ never match at any tier, nor two weak ones that
-  differ. A replacement monitor of the same model (a new serial) is a new
+- **Weak is a property of the match, at any tier.** A pair is marked
+  **weak** when its fingerprint is not strong and **another binding or
+  live monitor of the same model on this machine has an equal fingerprint,
+  or none**. In other words, something else on this desk could be this
+  monitor. After the first run, serial-less twins match at tier 1, because
+  their bindings hold both fingerprint and connection. The mark still
+  applies, because it is computed from the bindings and the live set, not
+  from the tier. It is recomputed on every resolution, so it shows even
+  while one twin is unplugged. The incident shows that such twins can
+  exchange connections without notice. When they do, the match is wrong
+  and nothing can tell. The weak mark is how the user is told in advance
+  that this desk is exposed. It is **disclosure, not detection**.
+- **A replacement monitor of the same model** (a new serial) is a new
   screen. It is reported under its own derived id, and the old binding
   stays offline (open question 2).
-- **An unmatched live monitor** is reported under its derived id. The
-  editor shows it as a new screen.
+- **An unmatched live monitor** is reported under its derived id (or its
+  connection id, per the collision rule). The editor shows it as a new
+  screen.
 - **An unmatched binding is offline.** Its rectangle stays in the layout
-  and derives no spans, as an unreported id already does. If its
-  fingerprint equals that of a monitor resolved this time, it is marked a
-  **duplicate**. A legacy binding with no fingerprint is marked a
-  **probable duplicate** when its model is resolved and no live monitor of
-  that model is left over. Duplicates and probable duplicates never resolve
-  while the binding they duplicate exists. That is what keeps the ghosts in
-  this incident from coming back to life on the old port: the redrawn
-  entries hold the fingerprints, so tier 2 claims the monitor before tier 4
-  could match a ghost.
+  and derives no spans, as an unreported id already does.
+- **Duplicates are advisory.** An offline binding whose **strong**
+  fingerprint equals that of a binding resolved this time is marked a
+  **duplicate** in the state file, so the editor can offer to remove it.
+  The mark is recomputed on every resolution and never persisted. It
+  **never blocks a match**: a desk with the same model at two sites, or a
+  serial-less twin that is unplugged, is legitimate and must keep working.
+  A fingerprint-less offline binding of a model that is resolved is shown
+  as a *possible* duplicate, and is likewise advisory only (open question
+  12).
+- **Ghost suppression rests on tier order alone.** In the incident, the
+  redrawn entries take the monitors' fingerprints at their first
+  resolution. On the old port, tier 2 (or tier 3) then claims each monitor
+  for its redrawn entry before tier 4 could match a fingerprint-less ghost
+  by its old connection. **Where this does not hold:** monitors with no
+  readable EDID, and twins with equal fingerprints. In both cases tiers 2
+  and 3 cannot claim them, so a ghost with the old connection can win at
+  tier 4 on the old port. There the editor's removal of offline entries is
+  the remedy.
 - **The result is deterministic.** It does not depend on the order in which
   the OS lists monitors or the order bindings are stored. Uniqueness makes
   tiers 1–5 independent of order, and tier 6 sorts by a total order.
@@ -378,7 +485,7 @@ alternative is to leave both twins unbound. That would take their drawn
 rectangles out of derivation, and if one of them was the bridge to the
 peer, the way back would disappear. A guess that might swap two identical
 screens still leaves every drawn seam alive, so it never strands the user.
-Leaving them unbound can strand the user. So ambiguous pairs are:
+So ambiguous pairs are:
 
 - bound in arrangement order, and their bindings are persisted with the
   `unconfirmed` mark;
@@ -388,47 +495,69 @@ Leaving them unbound can strand the user. So ambiguous pairs are:
   editor can show them and offer to swap them. A swap is an ordinary layout
   edit that exchanges the two rectangles, so it needs no new channel to the
   worker;
-- cleared from `unconfirmed` when the user saves a layout from this
-  machine's editor (a layout revision whose `origin` is this machine)
-  while the pair is live. Saving is the user confirming what they see on
-  screen (open question 3).
+- cleared from `unconfirmed` when a layout revision saved from **this
+  machine's** editor (`origin` is this machine) is in force while the pair
+  is live. Saving is the user confirming what they see on screen. That
+  rule would not have fired for the incident's redraw, which was saved
+  from A's editor (open questions 3 and 7).
 
-### The way back: an invariant, not a diagnostic
+### The way back: the controlled machine enforces it
 
-**Invariant: while a peer is reachable, every crossing into it has a
-crossing back, or no crossing into it exists and the user has been told
-why.** Three mechanisms enforce it, and the both-Control escape remains
-underneath all of them:
+**Invariant: a machine running this build, with a drawn layout and a
+resolved identity sweep, never holds a grant from a peer it has no span
+back to. It refuses such a grant, or gives it back, and it says so.** The
+controlled machine is the only party that knows its own resolution for
+certain. The peer's view is only as fresh as the last `MonitorTopology`
+it received, and that report cannot be withdrawn. `MonitorTopology::validate`
+rejects an empty list as malformed, and `send_monitor_topology`
+(`apps/crossover/src/topology_sync.rs`) sends nothing at all when there are
+no nameable monitors, when enumeration fails, when there are more than 16,
+or when encoding fails. So the enforcer has to be the controlled side.
 
-1. **No span into a peer monitor the peer does not report.** `derive`
-   gains the peer's most recent `MonitorTopology` ids as an input, and it
-   produces no span whose target is a peer monitor missing from them. This
-   closes the follow-up the 2026-12-01 amendment left open. The peer
-   reports exactly the ids it resolved, and it derives its own spans from
-   the same resolution against the same layout revision. So a span in
-   means a span back, apart from the revision-propagation window ADR 0018
-   already accepts, during which entries degrade to desktop-bounds
-   placement. Before the peer's first report arrives (normally within a
-   second of `Hello`), nothing crosses into it. In the incident, A would
-   have refused to cross instead of stranding the user on B.
-2. **The controlled side gives control back when its way back
-   disappears.** If a machine that is being controlled re-derives its map
-   while controlled (its displays changed under the session) and has no
-   span left to the controlling peer, it ends the grant after a settle
-   interval (proposed 2 s). The controller gets its cursor back, and the
-   event is logged. This is the same fail-closed path feature/195 uses when
-   the controlled machine's display turns off. It also partly settles the
-   "inert-while-`Returning`" residual that Phase 8 left open
+1. **Refusal at grant (the enforcer).** When a `ControlRequest` arrives,
+   the identity sweep is resolved, and the derived map has **no span back
+   to the requesting peer**, the request is denied at once. That covers no
+   live monitor matching at all, as in the incident, and matched monitors
+   none of which abut the peer. The denial uses an existing `DenyReason`
+   (proposed: `Busy`), because a new variant is an enum extension that a
+   0.5.0 peer cannot decode ([PROTOCOL.md](../PROTOCOL.md) §2). The real
+   reason is logged on this machine and raised as a health entry (open
+   question 9). This closes the case of a new B under a 0.5.0 A: B refuses
+   whatever A's spans say. If identity is unavailable (a secure desktop),
+   the request is handled exactly as today.
+2. **Release while controlled.** If a machine that is being controlled
+   resolves a sweep (its displays changed under the session) and its map
+   has no span left to the controlling peer, it ends the grant after a
+   settle interval (proposed 2 s), through the same release path feature/195
+   uses when the controlled machine's display turns off. The controller
+   gets its cursor back, and the event is logged. A sweep that is
+   *unavailable* (lock, UAC) never triggers this, so ADR 0024's
+   secure-desktop driving is unaffected. This partly settles the
+   "inert-while-`Returning`" residual Phase 8 left open
    ([ROADMAP.md](../ROADMAP.md), Phase 8) (open question 4).
-3. **The user is told.** When a connected pair has a layout but identity
-   leaves either direction with no crossing (offline bindings, or a peer
-   reporting none of its drawn screens), the WARN is kept and a **health
-   entry** is added to the state file (`~/.crossover/state/topology.json`,
-   `crates/crossover-topology/src/state.rs`, `TOPOLOGY_STATE_VERSION`
-   bumped). The editor shows it as a banner, and `crossover status` prints
-   it. Each names the screens and says what to do. An OS notification
-   needs a tray or notification surface. That is Phase 10 work, so it is
-   left out here (open question 5).
+3. **Best-effort refusal on the controlling side.** `derive` gains the
+   peer's most recent `MonitorTopology` ids as an input, and it produces no
+   span whose target is a peer monitor missing from them. This is the
+   follow-up the 2026-12-01 amendment left open. Because the report can be
+   stale (above), this mechanism is **best-effort**. It saves a round trip
+   and spares the user a refusal in the common case, but the invariant does
+   not rest on it. Whether it is wanted at all is open question 10: it also
+   means nothing crosses into the peer before its first report, normally
+   within a second of `Hello`.
+4. **The user is told.** When a connected pair has a drawn layout and a
+   resolved sweep leaves either direction with no crossing (offline
+   bindings, a refused grant, a peer reporting none of its drawn screens),
+   the WARN is kept and a **health entry** is added to the state file
+   (`~/.crossover/state/topology.json`, `crates/crossover-topology/src/state.rs`,
+   `TOPOLOGY_STATE_VERSION` bumped). The editor shows it as a banner, and
+   `crossover status` prints it. Each names the screens and says what to
+   do. An OS notification needs a tray or notification surface. That is
+   Phase 10 work, so it is left out here (open question 5).
+
+**Where the invariant does not reach:** a controlled machine still running
+0.5.0 (only mechanism 3 on a new controller helps there), and a controlled
+machine whose identity is unavailable. In both, behaviour is today's, and
+the both-Control escape remains.
 
 ### Privacy and security
 
@@ -436,13 +565,12 @@ underneath all of them:
 unit. It survives an OS reinstall and a change of owner, and it can be tied
 to purchase and warranty records. Today `MonitorTopology` and `LayoutSync`
 carry ids to the peer. The peer writes them into its own `config.toml` and
-logs them, and users paste both into bug reports. SECURITY.md T23 justifies
-what `MonitorTopology` discloses by noting that all of it is "already
-written in clear to `~/.crossover/state/topology.json`" and that none of it
-is secret. That argument holds for geometry, labels, and sizes. It would
-not hold for raw serials, and invariant 7 (local first, FR-7.5: nothing
-leaves the user's machines beyond what the feature needs) points the same
-way. So:
+its logs, and users paste both into bug reports and issue threads. That is
+the exposure that matters: a serial in a pasted log is published. SECURITY.md
+T23 justifies what `MonitorTopology` discloses by noting that all of it is
+"already written in clear to `~/.crossover/state/topology.json`" and that
+none of it is secret. That argument holds for geometry, labels, and sizes.
+It would not hold for raw serials. So:
 
 - **Raw serials never leave the memory of the machine that read them.**
   They are not sent, not persisted, not written to the state file, and not
@@ -457,11 +585,13 @@ way. So:
   matcher only ever compares digests for equality, so it needs nothing
   else. Logs carry an 8-hex tag of the digest when a diagnostic has to tell
   two monitors apart.
-- **The key is a privacy pepper, not a credential.** It is stored in
-  `monitors.toml` with user-only permissions. It is not in `SecureStorage`,
-  because anything that can read it as this user can also read the raw EDID
-  from the registry. Losing it costs the bindings and nothing else (see
-  *Migration*).
+- **The key is a privacy pepper, not a credential.** It sits in its own
+  file with owner-only access (above), apart from the digests it keys, so
+  `monitors.toml` can be pasted into a report without revealing it. It is
+  not in `SecureStorage`, because anything that can read it as this user
+  can also read the raw EDID from the registry. Losing it costs the
+  bindings and nothing else (see *Migration*). Where it lives is open
+  question 11.
 - **The model code is readable** (open question 8 asks whether it should
   be), for the reasons under *Ids*.
 - **The connection hint** is the readable PnP instance already on the wire
@@ -484,20 +614,24 @@ way. So:
   `LayoutRect::check_bounds`. A file that fails to parse is set aside to
   `monitors.toml.invalid`, logged, and treated as no bindings (see
   *Migration*). It is never parsed again.
-- **EDID input**: only the 128-byte base block, with the descriptor serial
-  at most 13 bytes, as the format defines. The registry read is capped at
-  one block.
+- **`monitor.key`**: exactly 32 bytes. Any other length is refused and
+  logged, and a new key is generated (equivalent to key loss).
+- **EDID input**: the registry read is capped at `MAX_EDID_BYTES` (1 KiB),
+  as today. Only the 128-byte base block is parsed, with the descriptor
+  serial at most 13 bytes, as the format defines.
 - **The filesystem write that network input can trigger.** A peer layout
   that names one of this machine's reported ids leads to a binding write.
   The write goes to a fixed path, is rate-bound, and records only **local**
-  evidence for ids **this machine itself reported**. An id that arrives
-  from the peer, names this machine's half, and was never reported here
-  gets no binding. It stays unknown and inert, as today. In particular,
-  the legacy and recovery rules below apply only to this machine's own
-  persisted layout at the moment of upgrade or recovery, never to ids that
-  arrive later. A peer therefore cannot make a live monitor here answer to
-  an id the peer invented. SECURITY.md gains threat T28 (Proposed) for this
-  surface, alongside this ADR, as [adr/README.md](README.md) requires.
+  evidence. After the upgrade, bindings are created only for ids **this
+  machine itself reported**. An id that arrives later from the peer, names
+  this machine's half, and was never reported here gets no binding. It
+  stays unknown and inert, as today. **At the upgrade itself**, legacy
+  synthesis binds every id in this machine's persisted half, and some of
+  those ids may have been written by the peer (any layout drawn on the
+  peer and adopted here). The impact is low: a trusted peer can already
+  redraw this machine's half however it likes (T23). SECURITY.md gains
+  threat T28 (Proposed) for this surface and for the key file, alongside
+  this ADR, as [adr/README.md](README.md) requires.
 
 ### Configuration and migration
 
@@ -505,64 +639,111 @@ way. So:
 config schema stays at 2, and no layout is rewritten.
 
 **Upgrading in place** (first run of a build with this ADR, or any run
-without `monitors.toml`): for each id in this machine's half of its
-persisted layout, the worker builds a binding from the id itself:
+without `monitors.toml`): for **every** id in this machine's half of its
+persisted layout, whether or not its monitor is attached, the worker
+synthesizes a binding from the id itself and **persists it at once**:
 
 - **A readable connection id** (`<HWID>#<INSTANCE>`): the connection is
   the id, and if `HWID` has the shape of a PnP model (3 uppercase letters
-  and 4 hex digits) the model comes from it. There is no fingerprint yet.
+  and 4 hex digits) the model comes from it. There is no fingerprint and no
+  last-seen rectangle yet.
 - **A `HASH:` id**: connection only. The live side computes the same
-  `HASH:` value from its own device path, so tier 4 matches exactly as
-  today.
+  `HASH:` value from its own device path, and tier 4 accepts an unknown
+  model, so it matches exactly as today.
 - **A derived id** (`<MODEL>~…`, which only happens after key loss): model
   only.
 - **A `\\.\DISPLAYn` id**: no binding. `stale_legacy_ids` keeps flagging
   it to be redrawn. That is the 2026-12-01 amendment's no-guessing rule,
   unchanged.
 
-Then the ordinary matcher runs. Where it binds a monitor unambiguously
-(tiers 4 and 5), the binding takes that monitor's fingerprint, and the
-upgrade is complete for that monitor without the user doing anything. From
-then on, tiers 1–3 recognise it on any port. In the incident, B's
-four-entry layout (two ghosts and two redrawn entries) resolves the two
-live monitors to the redrawn entries at tier 4. The ghosts stay offline,
-are marked probable duplicates, and are offered for removal. Twins with no
-serial that never moved resolve at tier 4 exactly as they do today, marked
-weak. There is no regression from today on any desk.
+Persisting at once matters for B, whose normal state is undocked. An
+upgrade that runs with every external monitor unplugged still records
+their bindings. When the dock returns, they resolve as if the upgrade had
+happened with them attached.
+
+**No regression at upgrade.** At upgrade, no binding has a fingerprint, so
+tiers 1–3 cannot fire. Tier 4 is uniqueness-gated equality of connection
+with non-contradicting models, and connection ids are unique on a machine.
+That is the same answer as today's exact id match. So every monitor that
+today's rule matches, the upgrade matches to the same id. Monitors today's
+rule misses can then match at tier 5. After a monitor's first resolution,
+its binding holds its fingerprint, and tiers 1–3 recognise it on any port.
+
+**B's five-entry half, worked through.** At upgrade, with the dock on the
+new port: the two live monitors match their redrawn entries at tier 4 and
+take their fingerprints. The two ghosts stay offline and show as possible
+duplicates. `SDC4196` stays offline until the lid opens, and then it
+matches at tier 4 (or tier 5 if its connection changed). If the dock goes
+back to the old port, tier 2 claims both monitors for their redrawn
+entries, because U2720Q and U3225QE have different models and Dell
+monitors carry serials. The ghosts stay offline.
 
 **Losing `monitors.toml`** (deleted, set aside as unparseable, or a new
-profile with a copied `config.toml`) runs the same upgrade. Legacy and
-derived ids both carry the model, so a desk of distinct models recovers
-completely. Only twins become ambiguous until the user confirms.
+profile with a copied `config.toml`) runs the same upgrade. Losing
+`monitor.key` is handled the same way, because digests under the old key
+match nothing. Legacy and derived ids both carry the model, so a desk of
+distinct models recovers completely. Only twins become ambiguous until the
+user confirms.
 
-**Downgrading** to 0.5.0 ignores `monitors.toml`. Legacy ids work as they
-did. A `<MODEL>~…` id is unknown to the old build, which reports connection
-ids, so that half derives inert, and the user redraws once. Downgrade is
-not supported beyond that.
+**Downgrading** to 0.5.0 ignores `monitors.toml`, and 0.5.0 matches by
+connection text again. After any rebind, the text of a legacy id may no
+longer describe its monitor's connection. For monitors of different models,
+a stale id just fails to match, so that monitor is unknown. For same-model
+twins whose connections were exchanged, the old texts may now name each
+other's monitors, and **0.5.0 would swap them silently**. A
+`<MODEL>~…` id is unknown to 0.5.0. So: **after a downgrade, redraw the
+layout.** The release notes for the version that ships this ADR say so.
 
 ### Protocol and interop
 
-**No protocol version bump.** No byte on the wire changes shape. The
-*meaning* of a reported id changes again: it becomes "the layout id this
-machine resolved for the monitor" instead of "this machine's connection
-name". PROTOCOL.md §3.1's rule bumps for a change of meaning when the
-change would lose something silently. v7 was such a bump: an empty image
-set read as "installs nothing". Here the peer never interprets the other
-side's ids, so the change cannot lose anything silently. The 2026-12-01
-amendment shipped without a bump for the same reason.
+**No protocol version bump. The argument has to account for mechanism 3**,
+because that is where the receiver starts *using* the peer's report:
+absence from `MonitorTopology` would come to mean "derive no span into
+this screen". It is today's report, with the same bytes, but the
+controlling side gives it a meaning it did not have before. That meaning
+can only **remove** crossings, never add one. So the question is when
+removing one is wrong: when the peer *could* take the cursor back but its
+latest report does not list the monitor. From what `send_monitor_topology`
+does, that happens only when the peer's live set
+changed and no fresh report followed, because:
+
+- no monitor was nameable;
+- enumeration failed;
+- it had more than 16 monitors;
+- encoding failed;
+- or the connection is younger than the first report.
+
+In every one of these cases the controlling side refuses a crossing the
+peer could have honoured. That is a false refusal. It is observable (the
+health entry), and it is never a stranding. The opposite staleness (a
+report still listing a monitor the peer no longer resolves) lets the
+crossing through, and then a peer running this build refuses it
+(mechanism 1), while a 0.5.0 peer behaves as today. No case is worse than a
+refusal, so no peer needs to be excluded at `Hello`.
+
+What a bump *would* buy is a way to say "I now report nothing". An empty
+`MonitorTopology` is malformed and fatal to a 0.5.0 peer today, so
+allowing one needs v8. That is not proposed here (open question 13).
+
+PROTOCOL.md §3.1's rule bumps for a change of meaning when the change
+would lose something silently. v7 was such a bump: an empty image set read
+as "installs nothing". Here the new meaning can only cause a visible
+refusal. The meaning of a reported id changes too, to "the layout id this
+machine resolved", and that one the receiver still never interprets beyond
+equality, exactly as the 2026-12-01 amendment's change shipped without a
+bump.
 
 Interop with 0.5.0 peers (protocol 7 both ways):
 
 - **This build on B, 0.5.0 on A.** B reports resolved ids. For an
   upgraded layout those are the layout's existing ids, so A's spans match
-  as before. B never strands on a port change. A still does not suppress
-  spans into unreported B screens, so a B that cannot resolve at all can
-  still strand the user. That is the old behaviour, now confined to the old
-  side.
+  as before. B refuses a grant it has no way back from (mechanism 1), so a
+  port change on B no longer strands the user on B, whatever A does.
 - **This build on A, 0.5.0 on B.** B reports connection ids, as now. A
-  refuses to cross into screens B does not report, and it says so. In this
-  incident, A would have stopped at the edge with a notice instead of
-  stranding the user on B.
+  does not cross into screens B does not report (mechanism 3, best-effort)
+  and says so. A 0.5.0 B does not enforce mechanism 1, so a stale report
+  can still let A cross into a B that cannot return. That is today's
+  behaviour, and the escape remains.
 - **New monitors** drawn while one side runs 0.5.0 get `<MODEL>~…` ids from
   the upgraded side. The old side treats them as opaque, as it treats every
   peer id.
@@ -575,26 +756,30 @@ not change, and the absence of a change is part of the test plan.
 - **`crossover-platform`**: `EdidIdentity` and the `MonitorInfo` evidence
   fields (`connection`, `edid`), which replace today's `id` in meaning, and
   the shared pure EDID parser (moved from `crossover-platform-windows`).
-  The trait stays tiered as ARCHITECTURE §4 describes. Evidence rides
-  `monitor_layout()` because it is constant for a given monitor and cached
-  with the connection.
-- **`crossover-platform-windows`**: the EDID read folded into the identity
-  sweep, `outputTechnology` as built-in, and the DisplayConfig model ids as
-  the fallback.
+  The trait stays tiered as ARCHITECTURE §4 describes. A sweep result
+  distinguishes *resolved* from *unavailable*.
+- **`crossover-platform-windows`**: the EDID read in the identity sweep,
+  with evidence cached per device path and flushed on a live-set change;
+  `outputTechnology` as built-in; the DisplayConfig model ids as the
+  fallback.
 - **`crossover-platform-macos`** (9.1) and the Linux backend (9.2): the
   sources above, when those backends exist.
 - **`crossover-topology::identity`** (new module, pure, no new
-  dependencies): the binding model and its bounds, legacy synthesis, and
-  `resolve`. The editor depends on this crate
-  ([ADR 0019](0019-layout-editor-toolkit.md)), so it takes no crypto. It
-  works on digests that it receives.
-- **`crossover-core`**: digesting with the monitor key (`hmac` and `sha2`,
-  both already workspace dependencies), the resolver between `DisplayInfo`
-  and the crossing source (live connection to resolved id, rebuilt on a
-  live-set change), the derivation rule against unreported peer monitors,
-  and the controlled-side release.
-- **`apps/crossover`**: `monitors.toml` I/O and the key, the rate-bound
-  persistence, and the health entry and its WARN in `topology_sync.rs`.
+  dependencies): the binding model and its bounds, legacy synthesis,
+  `resolve`, and the weak, ambiguous, and duplicate marks. The editor
+  depends on this crate ([ADR 0019](0019-layout-editor-toolkit.md)), so it
+  takes no crypto. It works on digests that it receives.
+- **`crossover-core`**: digesting with the monitor key; the resolver
+  between `DisplayInfo` and the crossing source (live connection to
+  resolved id, rebuilt after a resolved sweep or an adoption); the
+  derivation rule against unreported peer monitors; the grant refusal and
+  the controlled-side release. All of it applies to `Addressing::Drawn`
+  only. `hmac` becomes a **new direct dependency** of `crossover-core`. It
+  is already a workspace dependency, and `sha2` is already a direct one.
+- **`apps/crossover`**: `monitors.toml` and `monitor.key` I/O, the
+  rate-bound persistence, and the health entry and its WARN in
+  `topology_sync.rs`. `getrandom` becomes a **new direct dependency** of
+  `apps/crossover`. It is already a workspace dependency.
 
 No crate is created or removed. No core library is replaced.
 
@@ -607,9 +792,9 @@ them; this ADR does not design them:
   drawn differently, and labelled with when they were last seen.
 - **Removing an offline monitor** in the editor is an ordinary layout edit.
   Its binding goes with it.
-- **Duplicates and probable duplicates** are offered for removal in one
+- **Duplicates and possible duplicates** are offered for removal in one
   action. Whether to prune them automatically is open question 6.
-- **Ambiguous and weak pairs** are marked, and the editor offers a swap
+- **Weak and ambiguous pairs** are marked, and the editor offers a swap
   (an exchange of rectangles, which is a layout edit).
 - **A replaced monitor** (same model, new serial, an old binding offline):
   the editor can offer "put it where the old one was". That is an edit the
@@ -632,22 +817,26 @@ ROADMAP.md *Sequencing decisions*, as ADR 0024's was.
 
 - **Keep the instance id and only warn louder.** This keeps the defect and
   adds noise. Every port, dock, or Thunderbolt-port change would mean a
-  redraw. Ghosts would pile up and come back on the old port. Worst, the
-  hazard the incident narrowly missed would stay: same-model monitors
-  swapping ids silently. A louder warning cannot detect that hazard,
-  because every id would still be reported. Rejected.
+  redraw. Ghosts would pile up and come back on the old port. A same-model
+  swap would remain silent. Neither a louder warning nor this design can
+  *detect* such a swap, but a warning would not even disclose that a desk
+  is exposed to one, and this design's weak mark does. Rejected.
 - **The EDID serial alone as the id**, the alternative the 2026-12-01
   amendment rejected. It was right to reject it on its own: twins without
   serials would collide. This design does not use it alone. The
   fingerprint is primary, the connection separates twins that stay put,
-  and the order rule plus the ambiguous flag cover twins that move. The
-  objection holds against "the serial alone" and not against this design.
+  and the order rule plus the weak and ambiguous marks cover twins that
+  move. The objection holds against "the serial alone" and not against
+  this design.
 - **Raw EDID fields in the id or on the wire.** That would put a hardware
   serial into the peer's config and logs (see *Privacy*). It would also
   need a wire field, and therefore a protocol bump, to buy what local
   matching already provides. Rejected.
 - **An unkeyed hash of the serial.** It can be brute-forced: there are
   2^32 serials for each known model. Rejected for the keyed digest.
+- **The key in the bindings file.** That would put the pepper beside the
+  digests it protects, in a file users may paste, and the shared writer
+  would leave it `0644` on Unix. Rejected for a separate owner-only file.
 - **Rewriting layout ids on a port change** (mint a new id and edit the
   layout). Every port change would cost a layout revision, a sync, and a
   write to the peer's config. A mixed pair would churn, and two machines
@@ -659,12 +848,18 @@ ROADMAP.md *Sequencing decisions*, as ADR 0024's was.
   question 1, not chosen.
 - **Leaving ambiguous twins unbound** until the user decides. That is
   safe for placement, but it can delete the bridge to the peer and strand
-  the user, which the invariant forbids. Rejected in favour of a flagged
-  provisional binding.
+  the user. Rejected in favour of a flagged provisional binding.
+- **Duplicates that block matching.** That would protect against ghosts,
+  but it would break a desk with the same model at two sites, and a desk
+  with a serial-less twin unplugged. Rejected: duplicates are advisory.
+- **The controlling side as the enforcer** (mechanism 3 alone). Its view
+  of the peer is a report that can be stale and cannot be withdrawn
+  without a protocol change. Rejected as the enforcer, kept as
+  best-effort.
 - **Matching by position: the OS arrangement or the drawn layout.** It is
   positional, the class of defect ADR 0018 exists to avoid. It is used
-  only as the last tier, between candidates already proven to be the same
-  model with nothing else separating them, and it is always flagged.
+  only as the last tier, between candidates no evidence separates, and it
+  is always flagged.
 - **`WmiMonitorID` as the Windows source.** It carries the same data
   through WMI (COM) in the worker, more slowly. Rejected. It remains a
   cross-check for probe scripts.
@@ -674,97 +869,151 @@ ROADMAP.md *Sequencing decisions*, as ADR 0024's was.
   without localisation. Rejected again.
 - **A synthetic return edge** on the controlled side when it has no span
   back (cross back at the desktop edge facing the peer). It would invent a
-  crossing the user never drew, which ADR 0018 forbids. Refusing the way
-  in (mechanism 1) and releasing control (mechanism 2) reach the same
-  safety without inventing anything. Rejected.
+  crossing the user never drew, which ADR 0018 forbids. Refusing the grant
+  and releasing control reach the same safety without inventing anything.
+  Rejected.
 
 ## Consequences
 
 - **A drawing survives port, dock, and cable changes** for every monitor
   with a usable serial, and for every monitor whose model is unique on its
-  machine, which covers most desks including B's. The incident would have
+  machine. That covers most desks, including B's. The incident would have
   needed no redraw and no user action.
-- **Stranding by identity is closed by construction.** A peer refuses to
-  cross into screens the other side does not report, and a controlled
-  machine gives control back when it loses its way back. Both are
-  observable. The both-Control escape becomes a backstop that should never
-  be needed for this cause.
-- **A behaviour change on the controlling side**: a peer screen drawn in
-  the layout but not reported by the peer no longer takes a crossing. That
-  includes the second or so after connecting before the first report. In
-  return, no crossing lands anywhere it cannot leave.
-- **Twins with no serial remain a limit of physics, not of software.** No
-  OS can tell two identical monitors apart if they swap ports. Crossover
-  now says so (weak and ambiguous marks) instead of hiding it, and a swap
-  in the editor fixes it.
-- **A new local file and key** to own: `monitors.toml`, its bounds, its
-  set-aside, and its log-content test. Losing it degrades gracefully, to a
-  recovery by model.
+- **Stranding by identity is closed where the controlled machine runs this
+  build and has resolved its screens.** It refuses a grant it cannot
+  return from, and it gives back one it has lost the way back from. Both
+  are observable. Elsewhere (a 0.5.0 controlled side, a secure desktop)
+  behaviour is today's, and the both-Control escape remains.
+- **A behaviour change on the controlling side** (mechanism 3, if kept): a
+  peer screen drawn in the layout but not reported by the peer no longer
+  takes a crossing. That includes the second or so after connecting,
+  before the first report, and the stale-report cases above.
+- **Serial-less twins remain a limit of physics, not of software.** No OS
+  can tell two identical monitors apart if they exchange ports. Crossover
+  now discloses the exposure (the weak mark) instead of hiding it, and a
+  swap in the editor fixes a wrong match. A silent swap itself is still
+  not detected.
+- **Two new local files** to own: `monitors.toml` with its bounds and
+  set-aside, and `monitor.key` with its mode, plus the log-content test.
+  Losing either degrades gracefully, to a recovery by model.
+- **Downgrade needs a redraw**, and can swap same-model twins silently
+  until the user does it.
 - **The `MonitorInfo` contract changes** for every backend: evidence in
-  place of a single id. The Windows backend gains an EDID read in its
-  identity sweep, which runs only on a live-set change.
-- **Docs that change on acceptance**: ADR 0018's status gains
-  "identity superseded by 0027". [PROTOCOL.md](../PROTOCOL.md) §6.2's id
-  bullet, [ARCHITECTURE.md](../ARCHITECTURE.md) §4's `monitor_layout()`
-  bullet, [SECURITY.md](../SECURITY.md) T23 and the new T28,
-  [SOAK.md](../SOAK.md)'s identity check, and the ROADMAP Phase 8
-  follow-ups. Pointers to this proposal are added now.
+  place of a single id, and resolved versus unavailable. The Windows
+  backend gains an EDID read in its identity sweep, cached per device path.
+- **Docs that change on acceptance**:
+  - [ADR 0018](0018-drawn-display-topology.md)'s status gains "identity
+    superseded by 0027".
+  - [PROTOCOL.md](../PROTOCOL.md) §6.2: the id bullet, and the first
+    bullet's "never changes crossing behaviour on its own", which mechanism
+    3 would make untrue. Also §8's "Max monitor id" row, which describes
+    the id as a connection name.
+  - The matching doc comment on `MonitorTopology` in
+    `crates/crossover-protocol/src/layout.rs`, which says the same.
+  - [ARCHITECTURE.md](../ARCHITECTURE.md) §4's `monitor_layout()` bullet.
+  - [SECURITY.md](../SECURITY.md) T23 and the new T28.
+  - [SOAK.md](../SOAK.md)'s identity check.
+  - The ROADMAP Phase 8 follow-ups.
+
+  Pointers to this proposal are added now.
 
 ### Test plan
 
 Pure and cross-platform first, on every CI OS:
 
-- **`resolve` unit tests, one or more per tier and outcome.** The
-  incident as a fixture: two models, UIDs exchanged, both resolve at tier 2
-  with their old ids and no layout change. The same incident with serials
-  absent resolves at tier 5. Same-model twins with serials and exchanged
-  connections resolve correctly at tier 2. Twins without serials resolve at
-  tier 4 marked weak, and at tier 6 marked ambiguous when both moved. A
-  replacement (same model, new serial) gives a new id and an offline
-  binding. Legacy synthesis for each id form. Key loss recovers by model.
-  **B's real four-entry layout**: the ghosts stay offline, are marked
-  probable duplicates, and are not resurrected when the old connections
-  come back.
+- **`resolve` unit tests, one or more per tier and outcome.**
+  - **The incident as a fixture:** two models, UIDs exchanged. Both resolve
+    at tier 2 with their old ids, and the layout does not change.
+  - **The same incident without serials:** resolves at tier 3 once
+    fingerprints are held, or at tier 5 for fingerprint-less bindings.
+  - **Same-model twins with serials** and exchanged connections resolve
+    correctly at tier 2.
+  - **Serial-less twins:** at upgrade they resolve at tier 4, and from then
+    on at tier 1. They are marked weak in both cases, and still marked weak
+    while one twin is unplugged. When both moved, they resolve at tier 6,
+    marked ambiguous. Tier 6 never pairs contradicting fingerprints, and it
+    orders bindings with no last-seen rectangle last.
+  - **`HASH:` bindings** match at tier 4 with an unknown model.
+  - **A replacement** (same model, new serial) gets a new id, and the old
+    binding goes offline.
+  - **Legacy synthesis** for each id form.
+  - **Key loss** (and `monitors.toml` loss) recovers by model.
+  - **Derived-id collision:** both twins fall back to connection ids, and
+    return to derived ids when one is unplugged.
+  - **B's real five-entry half:** the ghosts stay offline and are flagged
+    possible duplicates. They are not resurrected when the old connections
+    come back. `SDC4196` resolves when it returns.
+  - **Upgrade with every external monitor offline:** bindings are
+    persisted for all ids. When the monitors are attached later, they
+    resolve as in an attached upgrade.
+  - **Duplicates never block** a same-model desk at a second site.
 - **Property tests (`proptest`, already a dev-dependency of
-  `crossover-topology`).** For any desk of at most 16 monitors with
-  distinct strong fingerprints, under any permutation of connection hints
-  and any subset unplugged, every live monitor resolves to the id it was
-  bound to. Output does not depend on input order (shuffle both sides). No
-  two live monitors ever get the same id. Contradicting fingerprints never
-  bind. Adding an indistinguishable group never changes how monitors
-  outside it resolve. Every unmatched binding is reported offline, never
-  dropped.
-- **Derivation**: no span into an unreported peer monitor. A peer report
-  that names a monitor makes the matching span appear in both machines'
-  maps (the way-back pairing, tested across two `derive` calls over one
-  layout). The controlled-side release fires after the settle interval and
-  not before.
-- **EDID identity parser**: fixtures built from real EDID bytes, B's
-  U2720Q and U3225QE exported from the registry, **with the serial bytes
-  replaced and the checksum recomputed**, because a public repository must
-  not publish the maintainer's serials. Synthetic blocks for each pitfall
-  (serial `0`, `0x01010101`, `0xFFFFFFFF`, empty or junk descriptor
-  strings, an identical KVM-style EDID, an internal panel with serial 0).
-  A fuzz target alongside the existing ones: arbitrary bytes never panic.
-- **Privacy**: a log-content test that drives a resolution with known
-  serials and asserts that neither form appears in the captured logs, the
-  state file, `monitors.toml`, or encoded `MonitorTopology` bytes.
-  `Debug` redaction is tested directly.
-- **Compatibility**: the `MonitorTopology` and `LayoutSync` goldens are
-  unchanged. `monitors.toml` bounds: oversized, overlong, unknown field,
-  more than 16 records; each is set aside, never panics, and leaves the
-  layout untouched.
-- **Hardware** (SOAK.md, a new check beside 2.6, on B): move the dock
-  between the laptop's Thunderbolt ports, swap the two monitors' cables
-  on the dock, close and open the lid, reboot, undock and re-dock. After
-  each, no redraw is needed and every crossing works both ways. Upgrade B
-  with its current four-entry layout and confirm the ghosts are flagged.
-  With A upgraded and B not, confirm A refuses to cross with a notice
-  instead of stranding the user. Read
-  `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration`
-  before and after the port move to confirm, informally, that Windows
-  keys its own arrangement on the EDID. The lab Mac checks whether
-  `CGDisplayCreateUUIDFromDisplayID` follows the port.
+  `crossover-topology`).**
+  - For any desk of at most 16 monitors with distinct strong fingerprints,
+    under any permutation of connection hints and any subset unplugged,
+    every live monitor resolves to the id it was bound to.
+  - Output does not depend on input order (shuffle both sides).
+  - No two live monitors ever get the same id, derived ids included.
+  - Contradicting fingerprints never bind.
+  - Adding an equal-fingerprint group never changes how monitors outside
+    it resolve.
+  - Every unmatched binding is reported offline, never dropped.
+  - The fingerprint and the derived id of a monitor do not change when
+    other, distinct monitors are added or removed.
+- **Derivation and control** (`crossover-core`):
+  - With mechanism 3, no span is derived into an unreported peer monitor.
+  - A peer report naming a monitor makes the matching span appear in both
+    machines' maps (two `derive` calls over one layout).
+  - A grant request with a resolved, spanless map is denied, and one with
+    an unavailable sweep is not.
+  - **A sweep failure while controlled neither releases the grant nor
+    raises a health entry, and it writes no binding.**
+  - The controlled-side release fires after the settle interval on a
+    resolved sweep, and not before.
+  - Implicit (`--left` / `--right`) layouts are untouched by every
+    mechanism.
+- **EDID identity parser**:
+  - Fixtures built from real EDID bytes: B's U2720Q and U3225QE exported
+    from the registry, **with the serial bytes replaced and the checksum
+    recomputed**, because a public repository must not publish the
+    maintainer's serials.
+  - Synthetic blocks for each pitfall: serial `0`, `0x01010101`,
+    `0xFFFFFFFF`, empty or junk descriptor strings, a manufacturer letter
+    out of range, an identical KVM-style EDID, and an internal panel with
+    serial 0.
+  - A fuzz target alongside the existing ones: arbitrary bytes never
+    panic.
+- **Privacy**:
+  - A log-content test drives a resolution with known serials. It asserts
+    that neither serial form appears in the captured logs, the state file,
+    `monitors.toml`, or the encoded `MonitorTopology` bytes. `Debug`
+    redaction is tested directly.
+  - The key is not in `monitors.toml`, and on Unix `monitor.key` is
+    created `0600`.
+- **Compatibility**:
+  - The `MonitorTopology` and `LayoutSync` goldens are unchanged.
+  - `monitors.toml` bounds: oversized, overlong, an unknown field, more
+    than 16 records. Each is set aside, never panics, and leaves the layout
+    untouched. A `monitor.key` of the wrong length is replaced.
+- **Hardware** (SOAK.md, a new check beside 2.6, on B):
+  - Move the dock between the laptop's Thunderbolt ports. Swap the two
+    monitors' cables on the dock. Close and open the lid, reboot, and
+    undock and re-dock. After each, no redraw is needed and every crossing
+    works both ways.
+  - Lock B and raise a UAC prompt while A drives it. Control is not
+    released, and no banner appears.
+  - Upgrade B with its current five-entry half and confirm the ghosts are
+    flagged. Run the upgrade once while undocked.
+  - With B upgraded and A not, break B's identity (port move with a
+    legacy-only layout) and confirm that B refuses the crossing.
+  - Switch a monitor's input (DisplayPort to USB-C) and record whether its
+    product code changes.
+  - Measure the per-monitor EDID read.
+  - Read `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration`
+    before and after the port move, to confirm informally that Windows
+    keys its own arrangement on the EDID.
+  - On the lab Mac, check whether `CGDisplayCreateUUIDFromDisplayID`
+    follows the port.
 
 ## Open questions for the maintainer
 
@@ -777,14 +1026,17 @@ Pure and cross-platform first, on every CI OS:
    Should the matcher take the old place automatically when the old
    monitor is offline and the model is unique?
 3. **Ambiguous twins**: proposed, bind provisionally in OS arrangement
-   order, mark them, and clear the mark when the user saves from this
-   machine. Is a save an adequate confirmation, or should the editor ask
-   explicitly?
-4. **The controlled side releases control** when its way back disappears,
-   after a settle interval of 2 s (proposed). Is the release wanted, and is
-   2 s right? It partly reopens Phase 8's "inert-while-`Returning`"
-   residual, which was parked until a user reported being unable to
-   reclaim. This incident is that report, though from a different cause.
+   order, mark them, and clear the mark when a layout saved from this
+   machine's editor is in force. That rule would **not** have fired in the
+   incident, because the redraw was saved from A's editor. Is a local save
+   an adequate confirmation? Should a save from the peer's editor count
+   too, which needs question 7? Or should the editor ask explicitly?
+4. **The controlled side releases control** when a resolved sweep leaves
+   it no way back, after a settle interval of 2 s (proposed). Is the
+   release wanted, and is 2 s right? It partly reopens Phase 8's
+   "inert-while-`Returning`" residual, which was parked until a user
+   reported being unable to reclaim. This incident is that report, though
+   from a different cause.
 5. **The notice surface**: proposed now, a state-file health entry shown
    by the editor and by `crossover status`, plus the existing WARN. Should
    an OS notification be pulled forward from Phase 10 for this one case?
@@ -794,10 +1046,37 @@ Pure and cross-platform first, on every CI OS:
    strong fingerprint) be pruned automatically, or offline monitors after
    some number of days?
 7. **The peer's editor** cannot see that a monitor on the other machine is
-   ambiguous or a duplicate; it can only see that it is offline. Carrying a
-   per-monitor status in `MonitorTopology` would be a new `Option` byte on
-   every report, and so protocol v8. Wanted now, later, or never?
+   weak, ambiguous, or a duplicate; it can only see that it is offline.
+   Carrying a per-monitor status in `MonitorTopology` would be a new
+   `Option` byte on every report, and so protocol v8. The incident's redraw
+   happened in the peer's editor, which raises the priority of this
+   question. Wanted now, later, or never?
 8. **The readable model prefix** in derived ids (`DEL41B7~…`): it names a
    product rather than a unit, and it makes recovery by model possible. Is
    it acceptable, or should ids be fully opaque, giving up recovery after
    key loss?
+9. **The refusal's wire reason**: proposed, an existing `DenyReason`
+   (`Busy`), with the real reason logged and shown on the refusing machine.
+   Is that acceptable? Or should a dedicated reason wait for a v8 that a
+   0.5.0 peer is refused at `Hello`?
+10. **Is mechanism 3 wanted at all?** That is the controlling side
+    refusing to derive spans into peer screens the peer does not report.
+    ADR 0018 left it open. It is best-effort, because the report can be
+    stale. It refuses crossings during the second or so before the peer's
+    first report, and it makes `MonitorTopology` affect crossing for the
+    first time. The invariant holds without it on a controlled side
+    running this build.
+11. **Where does the monitor key live?** Proposed: `~/.crossover/monitor.key`,
+    `0600` on Unix, with the profile's inherited ACL on Windows. The
+    alternatives are `SecureStorage` (DPAPI or the Keychain), which this
+    ADR judges unnecessary for a pepper, or an explicit ACL on Windows.
+12. **May a fingerprint-less possible duplicate ever block a match?**
+    Proposed: never, the mark is advisory only. Blocking would end ghost
+    resurrection for serial-less and EDID-less monitors, at the cost of
+    breaking legitimate desks.
+13. **What does "no report" mean?** A peer cannot today say "I now report
+    no monitors": an empty `MonitorTopology` is malformed and fatal to
+    0.5.0, and the sender stays silent instead, so its last report stands.
+    Should a later protocol (v8) allow an empty report, or an explicit
+    "identity unavailable" state, so the controlling side's view can
+    follow?
