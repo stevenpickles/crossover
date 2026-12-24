@@ -613,6 +613,15 @@ LayoutSync        { revision, origin,                              // type 18
   absent from the reporting side's `MonitorTopology` is unknown and
   derives inert, exactly as before; what the amendment removes is the way
   a *present* id could silently name a different screen.
+  *Proposed, not built:* [ADR 0027](adr/0027-monitor-identity.md) would
+  change once more what a reported id means, to the layout id the
+  reporting machine resolved from the monitor's EDID identity. It would
+  change no byte and need no version bump, because the receiver never
+  interprets the peer's ids beyond equality. `MonitorTopology` would stay
+  informational: the first bullet's "never changes crossing behaviour on
+  its own" still holds. The one new behaviour is on the controlled side,
+  which would refuse a seam-crossing `ControlRequest` with `Busy` when it
+  has no way back, an existing verdict every v7 peer decodes.
 - **`label` is optional, and is a caption rather than a name** (added at
   v5). It is the monitor's human-readable name — `DELL U2720Q`, from its
   EDID — so the receiver's editor can label a rectangle with what the user
