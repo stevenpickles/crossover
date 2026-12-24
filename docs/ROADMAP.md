@@ -858,7 +858,8 @@ Carried out of the phase, none of them blocking:
   once after upgrading, and both machines must be upgraded together (no
   protocol bump). Open follow-up: whether derivation should suppress spans
   onto peer monitors the peer does not report; today only a warning marks a
-  crossing with no way back.
+  crossing with no way back. *Closed 2026-12-23 as not wanted; see the
+  2026-12-23 entry below.*
   **Verified on hardware 2026-12-01** on the 0.4.0-dev.732 build (SOAK.md,
   "Check 2.6 on hardware"): B's three ids held across lid, sleep and wake,
   reboot, undock and re-dock, lock and UAC, and an unplanned dock failure.
