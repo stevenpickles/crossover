@@ -541,8 +541,8 @@ else falls through to the next tier.
    A binding's accepted list is **seeded with its first fingerprint**,
    the one it learns at its first resolution. `L`'s fingerprint is then
    **added** to `B`'s accepted list and made current. Nothing is removed
-   or overwritten. `L` is reported under `B`'s id, and the change is written at the next resolved sweep, under the
-   usual rate bound. The takeover is logged at INFO with the ids, the
+   or overwritten. `L` is reported under `B`'s id, and the change is
+   written at the next resolved sweep, under the usual rate bound. The takeover is logged at INFO with the ids, the
    model, and digest tags, never a serial. An **informational** health
    entry ("a replacement U2720Q took the old one's place") is raised, which
    the editor and `crossover status` show.
