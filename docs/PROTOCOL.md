@@ -617,13 +617,11 @@ LayoutSync        { revision, origin,                              // type 18
   change once more what a reported id means, to the layout id the
   reporting machine resolved from the monitor's EDID identity. It would
   change no byte and need no version bump, because the receiver never
-  interprets the peer's ids beyond equality. It would also stop a sender,
-  best-effort, from deriving a span into a peer monitor that the peer's
-  latest `MonitorTopology` does not list. That would make the first
-  bullet's "never changes crossing behaviour on its own" untrue, and it
-  would make absence from the report meaningful. The ADR argues why that
-  meaning can only cause a refusal, never a stranding, and so still needs
-  no bump.
+  interprets the peer's ids beyond equality. `MonitorTopology` would stay
+  informational: the first bullet's "never changes crossing behaviour on
+  its own" still holds. The one new behaviour is on the controlled side,
+  which would refuse a seam-crossing `ControlRequest` with `Busy` when it
+  has no way back, an existing verdict every v7 peer decodes.
 - **`label` is optional, and is a caption rather than a name** (added at
   v5). It is the monitor's human-readable name — `DELL U2720Q`, from its
   EDID — so the receiver's editor can label a rectangle with what the user
