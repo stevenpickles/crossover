@@ -389,9 +389,10 @@ fingerprint:
   model code and the built-in flag (each if known; see *Model* above),
   the fingerprint digest and whether it is strong (if known), the
   connection digest (if known), the OS rectangle where the
-  monitor was last seen (if ever seen), an `unconfirmed` mark (below), and
-  the superseded list of fingerprints a replacement took over from (tier
-  7).
+  monitor was last seen (if ever seen), an `unconfirmed` mark with the
+  layout revision it was set under (below), and the **accepted list** of
+  fingerprints this place accepts (tier 7). The fingerprint field holds
+  the *current* one: the fingerprint that matched most recently.
   The digests are keyed HMACs. The file holds no raw serial (see
   *Privacy*) and no key.
 - **The monitor key** lives in its own file, `~/.crossover/monitor.key`:
@@ -406,7 +407,8 @@ fingerprint:
 - **When a binding is written.** A binding is written when the monitor is
   resolved while a layout naming its id is in force. It is updated when a
   later resolution changes its connection or its last-seen rectangle, or
-  when a replacement monitor takes it over (its fingerprint changes). It is
+  when a replacement monitor takes it over or a known unit returns (its
+  current fingerprint changes, or its accepted list grows). It is
   removed when the id leaves the layout. At upgrade, bindings are
   synthesized in memory at once for every id, whether or not its monitor is
   present (see *Migration*). **Every write, the upgrade's included, waits
@@ -435,11 +437,24 @@ of bindings changes then), never per poll. At the caps (16 monitors per
 machine) it is trivially cheap.
 
 Two fingerprints **contradict** when both are known and they differ.
-Models contradict as defined under *Model* above. Contradicting
-fingerprints or models never *match* at tiers 1–6: a serial that disagrees
-means a different monitor. Tier 7 does not say otherwise. It hands a
-place in the layout to a different monitor, by maintainer decision, and
-records that it did.
+Models contradict as defined under *Model* above. A live monitor's
+fingerprint contradicts a binding when it differs from the binding's
+current fingerprint **and is not on its accepted list**. Contradicting
+fingerprints or models never *match* at tiers 1–6: a serial that
+disagrees means a different monitor. Tier 7 does not say otherwise. It
+admits a different monitor to a place in the layout, by maintainer
+decision, and records that it did.
+
+**The accepted list, at tiers 1–3.** A binding's *current* fingerprint
+matches at tiers 1–3 as described. Any **other** fingerprint on its
+accepted list matches at the tier its strength gives (tier 2 if strong,
+tier 3 if weak) **only while the model is unique on this machine**: one
+live monitor with that model code, and one binding with it. The match then
+makes that fingerprint current. It is logged at INFO ("a known U2720Q
+returned to its place") and raises no health entry. With both units
+live, the model is not unique, so the current holder keeps the place
+(it still matches by its current fingerprint), and the other unit is
+reported as a new screen.
 
 **An id in the layout with no binding.** An id can enter this machine's
 half after the upgrade without having been reported here:
@@ -489,39 +504,54 @@ else falls through to the next tier.
    monitor in order takes the first remaining binding whose fingerprint
    does not contradict its own. Every such pair is marked **ambiguous**.
    Any bindings left over stay offline.
-7. **Replacement** (maintainer decision 2). A new monitor takes over the
-   place of the one it replaced. A live monitor `L` takes over a binding
-   `B` when all of these hold:
+7. **Replacement** (maintainer decision 2, revised 2026-12-24). A new
+   monitor takes over the place of the one it replaced. A live monitor `L`
+   is admitted to a binding `B` when all of these hold:
    - Both are still unmatched after tiers 1–6.
    - Their models are equal (codes equal, built-in flags not
      contradicting).
-   - Both fingerprints are known, and they contradict.
+   - Both fingerprints are known, and `L`'s is not on `B`'s accepted list
+     (otherwise tiers 2–3 would already have matched it).
    - **The model is unique on this machine**: `L` is the only live monitor
      with that model code, and `B` is the only binding with it. Twins,
      either live or drawn, therefore never trigger it.
-   - `L`'s fingerprint is not in `B`'s **superseded list** (below).
+   - **`L` has just appeared, and the layout is unchanged.** `L` was not
+     live at the previous resolved sweep, and this machine's half of the
+     layout (its set of bindings and their ids) is the same as it was then.
+     Deleting or editing a layout entry, locally or by adoption from the
+     peer, therefore never causes a takeover. A deletion can make a model
+     unique, but the monitor left unmatched by it was already live.
+   - `B`'s accepted list has room: fewer than
+     `MAX_ACCEPTED_FINGERPRINTS` (8) entries.
 
-   `L` is then reported under `B`'s id. `B`'s fingerprint becomes `L`'s,
-   and the old fingerprint is appended to `B`'s superseded list. Both are
-   written at the next resolved sweep, under the usual rate bound. The
-   takeover is logged at INFO with the ids, the model, and digest tags,
-   never a serial. An **informational** health entry ("a replacement
-   U2720Q took the old one's place") is raised, which the editor and
-   `crossover status` show.
+   `L`'s fingerprint is then **added** to `B`'s accepted list and made
+   current. Nothing is removed or overwritten. `L` is reported under `B`'s
+   id, and the change is written at the next resolved sweep, under the
+   usual rate bound. The takeover is logged at INFO with the ids, the
+   model, and digest tags, never a serial. An **informational** health
+   entry ("a replacement U2720Q took the old one's place") is raised, which
+   the editor and `crossover status` show.
 
-   **If the old monitor comes back, it counts as new.** Its fingerprint is
-   in `B`'s superseded list, so it is never eligible for tier 7 on `B`.
-   With both monitors live the model is not unique either. Either way the
-   old monitor is reported under its own derived id, as an unbound screen.
-   The superseded list is what stops a place flipping back and forth when
-   a laptop moves between two desks that each have one monitor of the
-   same model. At the second desk, the user draws that monitor once. After
-   that, each desk's monitor matches its own entry at tier 2.
+   **Both count as the same place.** Every unit a place has accepted keeps
+   matching it while its model is unique on the machine. Consider a laptop
+   that moves between two desks, each with one monitor of the same model.
+   - At the office, the office unit is admitted to the home unit's place.
+   - Back home, the home unit is still on the list, so it matches at tier
+     2. No redraw is needed and nothing flips.
+   - Moving one unit from A to B and back is harmless for the same reason.
+   - With both units live at once, the model is not unique. The current
+     holder keeps the place, and the other is reported as a new screen.
 
-   **Ghosts are unaffected.** A fingerprint-less binding cannot
-   contradict, so it never takes part. A layout with a ghost and a redrawn
-   entry of the same model has two bindings of that model, so the model is
-   not unique.
+   **When the list is full**, no further takeover happens. The new
+   monitor is reported as a new screen. A health entry says that the
+   place has accepted its maximum number of monitors, and the editor
+   offers to move the new screen into the old one's place, an ordinary
+   layout edit the user makes. Earlier units keep matching.
+
+   **Ghosts are unaffected.** A fingerprint-less binding has no current
+   fingerprint and no accepted list, so it never takes part. A layout with
+   a ghost and a redrawn entry of the same model has two bindings of that
+   model, so the model is not unique.
 
 Then:
 
@@ -540,9 +570,10 @@ Then:
   and nothing can tell. The weak mark is how the user is told in advance
   that this desk is exposed. It is **disclosure, not detection**.
 - **A replacement monitor of the same model** (a new serial) takes the
-  old one's place under tier 7 when the model is unique on this machine.
-  Otherwise it is a new screen, reported under its own derived id, and the
-  old binding stays offline.
+  old one's place under tier 7 when the model is unique on this machine,
+  the monitor has just appeared, the layout is unchanged, and the place's
+  accepted list has room. Otherwise it is a new screen, reported under its
+  own derived id, and the old binding stays offline.
 - **An unmatched live monitor** is reported under its derived id (or its
   connection id, per the collision rule). The editor shows it as a new
   screen.
@@ -579,19 +610,20 @@ screens still leaves every drawn seam alive, so it never strands the user.
 So ambiguous pairs are:
 
 - bound in arrangement order, and their bindings are persisted with the
-  `unconfirmed` mark;
+  `unconfirmed` mark and the layout revision in force when it was set;
 - logged at WARN once per change, naming the ids and the model (never a
   serial);
 - reported to the editor through the state file as ambiguous, so the
   editor can show them and offer to swap them. A swap is an ordinary layout
   edit that exchanges the two rectangles, so it needs no new channel to the
   worker;
-- cleared from `unconfirmed` when a layout revision saved from **either
-  machine's** editor is in force while the pair is live (maintainer
-  decision 3). Saving is the user confirming what they see. A save from
-  the peer's editor counts even though, until v8, that editor cannot show
-  the mark (decision 7). The incident's redraw, saved from A's editor,
-  would have cleared it.
+- cleared from `unconfirmed` when a layout revision **newer than the one
+  recorded with the mark**, saved from **either machine's** editor, is in
+  force while the pair is live (maintainer decision 3). Saving is the user
+  confirming what they see. A save from the peer's editor counts even
+  though, until v8, that editor cannot show the mark (decision 7). The
+  revision recorded with the mark is what stops the layout already in
+  force at marking time from clearing it at once.
 
 ### The way back: the controlled machine refuses at grant
 
@@ -766,10 +798,12 @@ It would not hold for raw serials. So:
   `deny_unknown_fields`, and every field is bounded by name: ids by the
   `MonitorId` rule, the model as exactly 3 uppercase letters and 4 hex digits,
   digests as exactly 32 hex characters, rectangles by
-  `LayoutRect::check_bounds`, and a binding's superseded list (tier 7) at most
-  `MAX_SUPERSEDED_FINGERPRINTS` (4) digests, oldest dropped first. A file that
-  fails to parse is set aside to `monitors.toml.invalid`, logged, and treated
-  as no bindings (see *Migration*). It is never parsed again.
+  `LayoutRect::check_bounds`, and a binding's accepted list (tier 7) at
+  most `MAX_ACCEPTED_FINGERPRINTS` (8) digests. The list only grows by
+  takeover and is never trimmed: when full, takeovers stop (tier 7). A
+  file that fails to parse is set aside to `monitors.toml.invalid`,
+  logged, and treated as no bindings (see *Migration*). It is never parsed
+  again.
 - **`monitor.key`**: exactly 32 bytes. Any other length is refused and
   logged, and a new key is generated (equivalent to key loss).
 - **EDID input**: the registry read is capped at `MAX_EDID_BYTES` (1 KiB),
@@ -950,8 +984,9 @@ them; this ADR does not design them:
   (an exchange of rectangles, which is a layout edit).
 - **A replaced monitor** takes the old place automatically under tier 7,
   and the editor shows the informational health entry. Where tier 7 does
-  not apply (the model is not unique), the old binding is offline and the
-  new monitor is a new screen to draw.
+  not apply (the model is not unique, or the place's accepted list is
+  full), the old binding is offline and the new monitor is a new screen.
+  When the list is full, the editor offers to move it into the old place.
 - **The notice when there is no way back** is the health entry above,
   shown by the editor and `crossover status`. A tray or OS notification
   waits for Phase 10's tray.
@@ -1051,8 +1086,11 @@ ROADMAP.md *Sequencing decisions*, as ADR 0024's was.
 - **The controlling side's behaviour does not change.** It crosses by the
   layout as today, and `MonitorTopology` stays informational.
 - **A replaced monitor keeps its place** when its model is unique on the
-  machine. The cost is a takeover the matcher makes on the user's behalf,
-  logged and shown as an informational health entry.
+  machine, and every unit a place has accepted keeps matching it, so a
+  laptop shared between two desks of the same model needs no redraw. The
+  cost is a takeover the matcher makes on the user's behalf. It is logged
+  and shown as an informational health entry, it never overwrites a
+  binding, and it is bounded at 8 units per place.
 - **Serial-less twins remain a limit of physics, not of software.** No OS
   can tell two identical monitors apart if they exchange ports. Crossover
   now discloses the exposure (the weak mark) instead of hiding it, and a
@@ -1105,19 +1143,29 @@ Pure and cross-platform first, on every CI OS:
     marked ambiguous. Tier 6 never pairs contradicting fingerprints, and it
     orders bindings with no last-seen rectangle last.
   - **`HASH:` bindings** match at tier 4 with an unknown model.
-  - **Tier 7, replacement:** a monitor whose model is unique on the
-    machine, with a contradicting fingerprint, takes over the offline
-    binding. The binding's fingerprint changes, the old one goes to the
-    superseded list, and an informational health entry is raised. The INFO
-    log carries no serial.
-    - The old monitor coming back alone stays unbound under its own
-      derived id. A laptop moving between two single-monitor desks of the
-      same model does not flip the place back and forth.
+  - **Tier 7, replacement:** a newly appeared monitor whose model is
+    unique on the machine, with a contradicting fingerprint, is admitted to
+    the offline binding. Its fingerprint is added to the accepted list and
+    made current, and nothing is removed. An informational health entry is
+    raised, and the INFO log carries no serial.
+    - **The two-desk round trip:** home unit, office unit, home again, and
+      office again. Every visit matches the same id with no redraw. The
+      accepted list holds exactly two entries throughout. The home unit's
+      return is a tier-2 match on the accepted list, with no health entry.
+    - **Both units live:** the current holder keeps the place, and the
+      other is reported under its own derived id. Unplugging the holder and
+      replugging the other then matches it to the place.
+    - **A deletion triggers no takeover:** with one unit live on entry Y
+      and the other's entry X offline, deleting Y (locally, or by adopting
+      a peer layout without it) leaves the live unit unbound. X's accepted
+      list is unchanged.
+    - **A full list:** with 8 entries, a ninth unit is reported as a new
+      screen, the list-full health entry is raised, and all 8 earlier
+      units still match.
     - Tier 7 never fires when the model is not unique: two live monitors
       of the model, or two bindings, including B's ghost-plus-redrawn
       pair.
     - A fingerprint-less binding never takes part.
-    - The superseded list is capped at 4.
   - **Legacy synthesis** for each id form.
   - **Key loss** (and `monitors.toml` loss) recovers by model.
   - **Derived-id collision:** both twins fall back to connection ids, and
@@ -1147,7 +1195,7 @@ Pure and cross-platform first, on every CI OS:
     every live monitor resolves to the id it was bound to.
   - Output does not depend on input order (shuffle both sides).
   - No two live monitors ever get the same id, derived ids included.
-  - Contradicting fingerprints never bind.
+  - Contradicting fingerprints never bind at tiers 1–6.
   - Adding an equal-fingerprint group never changes how monitors outside
     it resolve.
   - Every unmatched binding is reported offline, never dropped.
@@ -1213,7 +1261,8 @@ Pure and cross-platform first, on every CI OS:
     both-Control escape returns the user.
   - Replace one external monitor with another of the same model (or
     simulate it with a second unit) and confirm it takes the old place and
-    the informational entry shows.
+    the informational entry shows. Swap the original unit back in and
+    confirm it matches the same place without a redraw.
   - Upgrade B with its current five-entry half and confirm the ghosts are
     flagged. Run the upgrade once while undocked.
   - With B upgraded and A not, break B's identity (port move with a
@@ -1243,11 +1292,27 @@ The Decision above already reflects each answer. The ADR stays
    through an editor offer. Built as tier 7. It applies only when the
    model is unique on the machine and the old binding's fingerprint
    contradicts the new monitor's. It is logged at INFO without serials,
-   and raised as an informational health entry. The old monitor, if it
-   comes back, counts as new (the superseded list).
+   and raised as an informational health entry.
+
+   **Revised 2026-12-24 (maintainer): "Both count as the same place."**
+   The first draft of tier 7 kept a blocklist of superseded fingerprints,
+   so that a returning old unit counted as new. Fable's review showed that
+   this breaks a laptop shared between two desks with one monitor of the
+   same model each. After an office visit, the home unit is barred at
+   tiers 1–6 by the contradiction and at tier 7 by the blocklist, so B has
+   no edge back until a redraw. And once the list rolled past its bound,
+   the place flipped back. The blocklist is replaced by its inverse, an
+   accepted list. A takeover adds a fingerprint and never removes one.
+   Any accepted unit matches while the model is unique, and with both
+   units live the current holder keeps the place. The list is bounded at
+   8; when it is full there is no further takeover, and the editor offers
+   the move instead. Tier 7 also fires only for a monitor that has just
+   appeared under an unchanged layout, so deleting or editing an entry can
+   never cause a takeover.
 3. **Ambiguous twins:** a layout save from **either** machine's editor
-   clears the mark. A save from the peer's editor counts even though,
-   until v8, that editor cannot show the mark.
+   clears the mark, once it produces a revision newer than the one in
+   force when the mark was set. A save from the peer's editor counts even
+   though, until v8, that editor cannot show the mark.
 4. **No release while controlled.** The draft's mechanism 2 (giving
    control back 2 s after the way back disappears) is dropped. Control
    stays put. The WARN and the health entry disclose the loss, and the
