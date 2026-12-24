@@ -926,9 +926,11 @@ Carried out of the phase, none of them blocking:
   monitors of the same model, the same move would have swapped their ids
   silently. [ADR 0027](adr/0027-monitor-identity.md) (**Proposed**,
   feature/222) recognises a monitor by its EDID identity and uses the
-  connection only as a hint. It closes the open follow-up above (no span
-  into a peer monitor the peer does not report), and it partly reopens the
-  inert-while-`Returning` residual. This is a Phase 8 defect, not a
+  connection only as a hint. The controlled machine refuses, or gives
+  back, a grant it has no way back from. It proposes the open follow-up
+  above (no span into a peer monitor the peer does not report) only as a
+  best-effort measure, and asks whether it is wanted. It partly reopens
+  the inert-while-`Returning` residual. This is a Phase 8 defect, not a
   deviation. Implementation waits for the maintainer's answers to the
   ADR's open questions.
 
