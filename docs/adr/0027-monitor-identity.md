@@ -521,12 +521,27 @@ else falls through to the next tier.
      Deleting or editing a layout entry, locally or by adoption from the
      peer, therefore never causes a takeover. A deletion can make a model
      unique, but the monitor left unmatched by it was already live.
+     Precisely:
+     - **"Was live" is judged by fingerprint**, not by connection. A
+       monitor whose EDID changes in place (the same connection, a
+       different unit) counts as having appeared.
+     - **Across a worker restart**, the first resolved sweep after start
+       counts every live monitor as just appeared. "Layout unchanged" is
+       then compared against the set of ids persisted in `monitors.toml`,
+       so a monitor swapped while the machine was off is admitted at boot
+       when the layout has not changed meanwhile.
+     - **Admission is one-shot.** If a replacement first appears in the
+       same sweep as a layout change (an adoption, a save, or a layout that
+       differs from `monitors.toml` at start), it is not admitted, and it
+       stays a new screen until it is re-plugged. The editor's "move into
+       the old place" offer (below) covers this case.
    - `B`'s accepted list has room: fewer than
      `MAX_ACCEPTED_FINGERPRINTS` (8) entries.
 
-   `L`'s fingerprint is then **added** to `B`'s accepted list and made
-   current. Nothing is removed or overwritten. `L` is reported under `B`'s
-   id, and the change is written at the next resolved sweep, under the
+   A binding's accepted list is **seeded with its first fingerprint**,
+   the one it learns at its first resolution. `L`'s fingerprint is then
+   **added** to `B`'s accepted list and made current. Nothing is removed
+   or overwritten. `L` is reported under `B`'s id, and the change is written at the next resolved sweep, under the
    usual rate bound. The takeover is logged at INFO with the ids, the
    model, and digest tags, never a serial. An **informational** health
    entry ("a replacement U2720Q took the old one's place") is raised, which
@@ -546,12 +561,14 @@ else falls through to the next tier.
    monitor is reported as a new screen. A health entry says that the
    place has accepted its maximum number of monitors, and the editor
    offers to move the new screen into the old one's place, an ordinary
-   layout edit the user makes. Earlier units keep matching.
+   layout edit the user makes. Earlier units keep matching. The same offer
+   covers a replacement that missed its one-shot admission (above).
 
-   **Ghosts are unaffected.** A fingerprint-less binding has no current
-   fingerprint and no accepted list, so it never takes part. A layout with
-   a ghost and a redrawn entry of the same model has two bindings of that
-   model, so the model is not unique.
+   **Ghosts never take part in tier 7.** A fingerprint-less binding has
+   no current fingerprint and no accepted list. They can still capture a
+   replacement at an earlier tier; see *Where this does not hold* below.
+   A layout with a ghost and a redrawn entry of the same model has two
+   bindings of that model, so the model is not unique.
 
 Then:
 
@@ -595,8 +612,13 @@ Then:
   by its old connection. **Where this does not hold:** monitors with no
   readable EDID, and twins with equal fingerprints. In both cases tiers 2
   and 3 cannot claim them, so a ghost with the old connection can win at
-  tier 4 on the old port. There the editor's removal of offline entries is
-  the remedy.
+  tier 4 on the old port. **A replacement unit** can also be captured by
+  a fingerprint-less ghost of its model, before tier 7 is reached. At tier
+  5 that happens when the ghost is the only binding without a
+  contradicting fingerprint, and the unit lands at the ghost's stale
+  rectangle. At tier 4 it happens if the unit lands on the ghost's old
+  connection. The remedy in every case is to **remove the flagged
+  ghosts** (the one-click removal of possible duplicates).
 - **The result is deterministic.** It does not depend on the order in which
   the OS lists monitors or the order bindings are stored. Uniqueness makes
   tiers 1–5 and 7 independent of order, and tier 6 sorts by a total
@@ -985,8 +1007,9 @@ them; this ADR does not design them:
 - **A replaced monitor** takes the old place automatically under tier 7,
   and the editor shows the informational health entry. Where tier 7 does
   not apply (the model is not unique, or the place's accepted list is
-  full), the old binding is offline and the new monitor is a new screen.
-  When the list is full, the editor offers to move it into the old place.
+  full, or its one-shot admission was missed), the old binding is offline
+  and the new monitor is a new screen. In the last two cases the editor
+  offers to move it into the old place.
 - **The notice when there is no way back** is the health entry above,
   shown by the editor and `crossover status`. A tray or OS notification
   waits for Phase 10's tray.
@@ -1162,6 +1185,19 @@ Pure and cross-platform first, on every CI OS:
     - **A full list:** with 8 entries, a ninth unit is reported as a new
       screen, the list-full health entry is raised, and all 8 earlier
       units still match.
+    - **Power-off swap:** a unit swapped while the worker is stopped is
+      admitted on the first resolved sweep after start, when the layout
+      matches `monitors.toml`. It is not admitted when the layout changed
+      meanwhile.
+    - **An EDID that changes in place** on the same connection counts as
+      an appearance.
+    - **One-shot:** a replacement that first appears in the same sweep as
+      an adoption stays a new screen, and it is admitted after a re-plug.
+    - **The accepted list is seeded** with the first fingerprint.
+    - **Ghost capture:** with a fingerprint-less ghost and a redrawn entry
+      of the same model, a replacement unit is captured by the ghost at
+      tier 5 (or at tier 4 on the ghost's old connection). Removing the
+      ghost lets it be admitted after a re-plug.
     - Tier 7 never fires when the model is not unique: two live monitors
       of the model, or two bindings, including B's ghost-plus-redrawn
       pair.
