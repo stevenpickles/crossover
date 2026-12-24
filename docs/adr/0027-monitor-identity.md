@@ -371,8 +371,9 @@ fingerprint:
   monitor's derived id equals any bound id** in this machine's bindings.
   That happens when a twin with the same fingerprint as a drawn monitor
   appears. These are the only cases where an unbound id depends on what
-  else is live, and they are confined to monitors no layout names yet. As a backstop, if two live monitors ever end up with the same
-  id anyway, the existing rules apply unchanged: `usable_identities`
+  else is live, and they are confined to monitors no layout names yet. As
+  a backstop, if two live monitors ever end up with the same id anyway,
+  the existing rules apply unchanged: `usable_identities`
   (`crossing.rs`) blanks every claimant, so `derive` drops both, and
   `MonitorTopology::validate` refuses a repeated id
   (`crates/crossover-protocol/src/layout.rs`). The resolver must therefore
@@ -384,8 +385,9 @@ fingerprint:
 - **Bindings** live in a new worker-owned file,
   `~/.crossover/monitors.toml`. It has its own `version` and holds one
   record per id in **this machine's half** of the layout: the id, the
-  model code and the built-in flag (each if known; see *Model* above), the fingerprint digest and whether it is strong (if
-  known), the connection digest (if known), the OS rectangle where the
+  model code and the built-in flag (each if known; see *Model* above),
+  the fingerprint digest and whether it is strong (if known), the
+  connection digest (if known), the OS rectangle where the
   monitor was last seen (if ever seen), and an `unconfirmed` mark (below).
   The digests are keyed HMACs. The file holds no raw serial (see
   *Privacy*) and no key.
@@ -552,11 +554,11 @@ So ambiguous pairs are:
 
 **Invariant: a machine running this build, with a drawn layout and a
 resolved identity sweep, never holds a seam-crossing grant from a peer it
-has no span back to. It refuses such a grant, or gives it back, and it says so.** The
-controlled machine is the only party that knows its own resolution for
-certain. The peer's view is only as fresh as the last `MonitorTopology`
-it received, and that report cannot be withdrawn. `MonitorTopology::validate`
-rejects an empty list as malformed, and `send_monitor_topology`
+has no span back to. It refuses such a grant, or gives it back, and it
+says so.** The controlled machine is the only party that knows its own
+resolution for certain. The peer's view is only as fresh as the last
+`MonitorTopology` it received, and that report cannot be withdrawn.
+`MonitorTopology::validate` rejects an empty list as malformed, and `send_monitor_topology`
 (`apps/crossover/src/topology_sync.rs`) sends nothing at all when there are
 no nameable monitors, when enumeration fails, when there are more than 16,
 or when encoding fails. So the enforcer has to be the controlled side.
@@ -605,8 +607,9 @@ unplugged. Three edge cases, stated so nobody has to infer them:
    - **An explicit console transfer** (`entry: None`) is **exempt**. It is
      the only remote way onto a machine whose layout is broken, and it
      places no cursor, so it needs no seam to return through. The console
-     transfer back works regardless of the layout. That exemption is
-     recommended and is open question 14.
+     transfer back works regardless of the layout. It is exempt from
+     mechanism 2's release as well. That exemption is recommended and is
+     open question 14.
    - **The wire reason is `Busy`**, because a new variant is an enum
      extension that a 0.5.0 peer cannot decode ([PROTOCOL.md](../PROTOCOL.md)
      §2). This **departs from two ADRs, deliberately**:
@@ -652,7 +655,12 @@ unplugged. Three edge cases, stated so nobody has to infer them:
    (lock, UAC) never triggers it either, so ADR 0024's secure-desktop
    driving is unaffected. This partly settles the "inert-while-`Returning`"
    residual Phase 8 left open ([ROADMAP.md](../ROADMAP.md), Phase 8) (open
-   question 4).
+   question 4). **A console grant (`entry: None`) is never released this
+   way.** It was granted without a seam, so losing every seam changes
+   nothing about how the user gets back. Releasing it would end a console
+   session on a broken-layout machine 2 s after its next display change,
+   which is exactly the session the exemption in mechanism 1 exists to
+   allow.
 3. **Best-effort refusal on the controlling side.** `derive` gains the
    peer's most recent `MonitorTopology` ids as an input, and it produces no
    span whose target is a peer monitor missing from them. This is the
@@ -666,8 +674,9 @@ unplugged. Three edge cases, stated so nobody has to infer them:
    resolved sweep leaves either direction with no crossing (offline
    bindings, a refused grant, a peer reporting none of its drawn screens),
    the WARN is kept and a **health entry** is added to the state file
-   (`~/.crossover/state/topology.json`, `crates/crossover-topology/src/state.rs`,
-   `TOPOLOGY_STATE_VERSION` bumped). The editor shows it as a banner, and
+   (`~/.crossover/state/topology.json`,
+   `crates/crossover-topology/src/state.rs`, `TOPOLOGY_STATE_VERSION`
+   bumped). The editor shows it as a banner, and
    `crossover status` prints it. Each names the screens and says what to
    do. An OS notification needs a tray or notification surface. That is
    Phase 10 work, so it is left out here (open question 5).
@@ -676,8 +685,8 @@ unplugged. Three edge cases, stated so nobody has to infer them:
 0.5.0 (only mechanism 3 on a new controller helps there), and a controlled
 machine whose identity is unavailable. In both, behaviour is today's, and
 the both-Control escape remains. An explicit console transfer is outside
-the invariant by design: it is exempt from the refusal, and the console
-transfer back does not depend on the layout.
+the invariant by design: it is exempt from both the refusal and the
+release, and the console transfer back does not depend on the layout.
 
 ### Privacy and security
 
@@ -782,8 +791,8 @@ write:
 
 Synthesizing every id, attached or not, matters for B, whose normal state
 is undocked. An upgrade that runs with every external monitor unplugged
-still records their bindings at the first resolved sweep. When the dock returns, they resolve as if the upgrade had
-happened with them attached.
+still records their bindings at the first resolved sweep. When the dock
+returns, they resolve as if the upgrade had happened with them attached.
 
 **No regression at upgrade.** At upgrade, no binding has a fingerprint, so
 tiers 1–3 cannot fire. Tier 4 is uniqueness-gated equality of connection
@@ -1044,8 +1053,10 @@ ROADMAP.md *Sequencing decisions*, as ADR 0024's was.
     `apps/crossover/src/commands.rs` ("it is busy … Try again shortly"),
     which gains the no-way-back cause.
   - [ADR 0021](0021-input-permissions-guard-the-controlled-machine.md) and
-    [ADR 0024](0024-secure-desktop-input.md) gain a note that 0027 reuses
-    `Busy` for a lasting refusal (see mechanism 1).
+    [ADR 0024](0024-secure-desktop-input.md) each gain a **dated amendment**
+    recording that 0027 reuses `Busy` for a lasting refusal (see mechanism
+    1). They are Accepted and so immutable; dated amendments are how 0018
+    and 0024 have been changed before.
   - [ARCHITECTURE.md](../ARCHITECTURE.md) §4's `monitor_layout()` bullet.
   - [SECURITY.md](../SECURITY.md) T23 and the new T28.
   - [SOAK.md](../SOAK.md)'s identity check.
@@ -1248,8 +1259,11 @@ Pure and cross-platform first, on every CI OS:
     Should a later protocol (v8) allow an empty report, or an explicit
     "identity unavailable" state, so the controlling side's view can
     follow?
-14. **Is an explicit console transfer exempt from the refusal?**
-    Recommended and proposed: yes. A console transfer (`entry: None`)
-    places no cursor and needs no seam to return through, and it is the
-    only remote way onto a machine whose layout is broken, for example to
-    open its editor. The alternative refuses it too, for one uniform rule.
+14. **Is an explicit console transfer exempt from the refusal and the
+    release?** Recommended and proposed: yes, from both. A console transfer
+    (`entry: None`) places no cursor and needs no seam to return through,
+    and it is the only remote way onto a machine whose layout is broken,
+    for example to open its editor. Exempting it from the refusal alone
+    would not be enough: mechanism 2 would end it 2 s after the machine's
+    next resolved display change. The alternative refuses and releases it
+    too, for one uniform rule.
