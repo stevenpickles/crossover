@@ -72,7 +72,7 @@ ed25519-dalek = { version = "3", features = ["pkcs8", "alloc"] }
 # OFL-1.1 and Ubuntu-font-1.0, neither of which this MIT-only tree allows
 # (deny.toml); the editor embeds the BSD-3-Clause Go fonts from
 # `assets/fonts/` instead, which is a license the policy already accepts.
-eframe = { version = "0.36", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "wayland",
     "x11",
